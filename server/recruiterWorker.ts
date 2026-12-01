@@ -77,12 +77,15 @@ function ingestLeadsResponse(
       liveDurationSec > 300 ? Math.round((liveDurationSec / 3600) * 100) / 100 : liveDurationSec;
     const isApplied = Boolean(item.IsApplied);
     const invType = Number(authData.InvitationType ?? 0);
+    const ownerObj = (item.Owner as Record<string, unknown>) || {};
+    const ownerAgentName = String(ownerObj.AgentName || '').trim();
 
     const prev = map.get(key);
     map.set(key, {
       username: prev?.username || username,
       userId: hostId || prev?.userId,
       nickname: String(userObj.nickname || prev?.nickname || username),
+      ownerAgentName: ownerAgentName || prev?.ownerAgentName,
       isApplied: isApplied || Boolean(prev?.isApplied),
       followers: Math.max(followers, prev?.followers ?? 0),
       likes: Math.max(likes, prev?.likes ?? 0),
@@ -143,6 +146,98 @@ async function closeAnyModal(page: Page) {
   await page.waitForTimeout(400);
 }
 
+async function assignLeadToAgent(params: {
+  page: Page;
+  candidate: RecruiterLeadCandidate;
+  config: AutoRecruiterConfig;
+  dryRun: boolean;
+}): Promise<{ assigned: boolean; reason: string }> {
+  const { page, candidate, config, dryRun } = params;
+  const targetAgent = (config.assignToAgent || '').trim();
+  if (!config.autoAssignBeforeOutreach || !targetAgent) {
+    return { assigned: false, reason: 'Bỏ qua chỉ định đại diện (đang tắt)' };
+  }
+  if (
+    candidate.ownerAgentName &&
+    candidate.ownerAgentName.toLowerCase().includes(targetAgent.toLowerCase().split('@')[0])
+  ) {
+    return { assigned: false, reason: `Đã thuộc sở hữu ${candidate.ownerAgentName}` };
+  }
+
+  const row = page
+    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
+    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+    .first();
+  if ((await row.count()) === 0) return { assigned: false, reason: 'Không thấy dòng để chỉ định' };
+
+  const assignBtn = row.locator('button').filter({ hasText: /^Chỉ định$/i }).first();
+  if ((await assignBtn.count()) === 0 || !(await assignBtn.isVisible().catch(() => false))) {
+    return { assigned: false, reason: 'Không có nút Chỉ định trên dòng' };
+  }
+
+  await assignBtn.click({ force: true });
+  await page.waitForTimeout(900);
+
+  const modal = page.locator('div.semi-modal-wrap.semi-modal-wrap-center').first();
+  if ((await modal.count()) === 0) {
+    return { assigned: false, reason: 'Không mở được hộp thoại Chọn một đại diện mới' };
+  }
+
+  const selectTrigger = modal.locator('.semi-select').first();
+  if ((await selectTrigger.count()) === 0) {
+    await closeAnyModal(page);
+    return { assigned: false, reason: 'Không thấy ô Chọn đại diện' };
+  }
+  await selectTrigger.click({ force: true });
+  await page.waitForTimeout(600);
+
+  const option = page
+    .locator('[role="option"].semi-select-option')
+    .filter({ hasText: new RegExp(targetAgent.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+    .first();
+  const fallbackOption = page
+    .locator('[role="option"].semi-select-option')
+    .filter({ hasText: new RegExp(targetAgent.split('@')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+    .first();
+
+  const chosenOpt = (await option.count()) > 0 ? option : fallbackOption;
+  if ((await chosenOpt.count()) === 0) {
+    await closeAnyModal(page);
+    return { assigned: false, reason: `Không tìm thấy đại diện "${targetAgent}" trong danh sách` };
+  }
+
+  await chosenOpt.click({ force: true });
+  await page.waitForTimeout(500);
+
+  const confirmBtn = modal
+    .locator('.semi-modal-footer button')
+    .filter({ hasText: /Xác nhận/i })
+    .first();
+  const cancelBtn = modal
+    .locator('.semi-modal-footer button')
+    .filter({ hasText: /Hủy/i })
+    .first();
+
+  if (dryRun) {
+    if ((await cancelBtn.count()) > 0) {
+      await cancelBtn.click({ force: true }).catch(() => {});
+    } else {
+      await closeAnyModal(page);
+    }
+    await page.waitForTimeout(400);
+    return { assigned: true, reason: `DRY-RUN OK: Sẵn sàng phân bổ cho ${targetAgent}` };
+  }
+
+  if ((await confirmBtn.count()) > 0 && !(await confirmBtn.isDisabled().catch(() => true))) {
+    await confirmBtn.click({ force: true });
+    await page.waitForTimeout(1600);
+    return { assigned: true, reason: `Đã phân bổ ứng viên về ${targetAgent}` };
+  }
+
+  await closeAnyModal(page);
+  return { assigned: false, reason: 'Nút Xác nhận chỉ định chưa sáng' };
+}
+
 /**
  * Executes Stage 2 (Formal 2-Year Standard Contract Invite for "Đã đăng ký" Applied leads — NO 6-letter InviteCode needed!)
  * Strictly respects dryRun, Premium Invite lock (only Standard type 3), and CAPTCHA stop!
@@ -163,6 +258,24 @@ async function processAppliedLeadFormalInvite(params: {
 
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
+
+  // Step 0: Auto-assign unassigned lead to samedia2312@gmail.com first (if configured)
+  const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
+  if (assignRes.assigned && !dryRun) {
+    // Assigned lead moves from "Chưa chỉ định" -> "Đã sở hữu"; re-locate cleanly if row moved!
+    const stillVisible = await page
+      .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
+      .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+      .count();
+    if (stillVisible === 0) {
+      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+      if ((await ownedTab.count()) > 0) {
+        await ownedTab.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(1500);
+        await searchCreatorOnScoutPage(page, candidate.username);
+      }
+    }
+  }
 
   // Open creator detail drawer ("Xem chi tiết" via "..." menu or clicking creator row)
   let openedInviteWizard = false;
@@ -423,6 +536,23 @@ async function processDiscoveryLeadOutreach(params: {
 
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
+
+  // Step 0: Auto-assign unassigned Discovery lead to samedia2312@gmail.com before sending IM card!
+  const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
+  if (assignRes.assigned && !dryRun) {
+    const stillVisible = await page
+      .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
+      .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+      .count();
+    if (stillVisible === 0) {
+      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+      if ((await ownedTab.count()) > 0) {
+        await ownedTab.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(1500);
+        await searchCreatorOnScoutPage(page, candidate.username);
+      }
+    }
+  }
 
   const row = page
     .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')

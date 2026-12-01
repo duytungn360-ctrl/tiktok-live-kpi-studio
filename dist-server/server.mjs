@@ -2378,6 +2378,8 @@ function getDefaultRecruiterConfig() {
     allowTrialLiveChallenge: true,
     onlyStandardInvites: true,
     prioritizeAppliedLeads: true,
+    autoAssignBeforeOutreach: true,
+    assignToAgent: "samedia2312@gmail.com",
     alertZaloSummary: true
   };
 }
@@ -3664,11 +3666,14 @@ function ingestLeadsResponse(json, map) {
     const liveHours30d = liveDurationSec > 300 ? Math.round(liveDurationSec / 3600 * 100) / 100 : liveDurationSec;
     const isApplied = Boolean(item.IsApplied);
     const invType = Number(authData.InvitationType ?? 0);
+    const ownerObj = item.Owner || {};
+    const ownerAgentName = String(ownerObj.AgentName || "").trim();
     const prev = map.get(key);
     map.set(key, {
       username: prev?.username || username,
       userId: hostId || prev?.userId,
       nickname: String(userObj.nickname || prev?.nickname || username),
+      ownerAgentName: ownerAgentName || prev?.ownerAgentName,
       isApplied: isApplied || Boolean(prev?.isApplied),
       followers: Math.max(followers, prev?.followers ?? 0),
       likes: Math.max(likes, prev?.likes ?? 0),
@@ -3723,12 +3728,82 @@ async function closeAnyModal(page) {
   });
   await page.waitForTimeout(400);
 }
+async function assignLeadToAgent(params) {
+  const { page, candidate, config, dryRun } = params;
+  const targetAgent = (config.assignToAgent || "").trim();
+  if (!config.autoAssignBeforeOutreach || !targetAgent) {
+    return { assigned: false, reason: "B\u1ECF qua ch\u1EC9 \u0111\u1ECBnh \u0111\u1EA1i di\u1EC7n (\u0111ang t\u1EAFt)" };
+  }
+  if (candidate.ownerAgentName && candidate.ownerAgentName.toLowerCase().includes(targetAgent.toLowerCase().split("@")[0])) {
+    return { assigned: false, reason: `\u0110\xE3 thu\u1ED9c s\u1EDF h\u1EEFu ${candidate.ownerAgentName}` };
+  }
+  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  if (await row.count() === 0) return { assigned: false, reason: "Kh\xF4ng th\u1EA5y d\xF2ng \u0111\u1EC3 ch\u1EC9 \u0111\u1ECBnh" };
+  const assignBtn = row.locator("button").filter({ hasText: /^Chỉ định$/i }).first();
+  if (await assignBtn.count() === 0 || !await assignBtn.isVisible().catch(() => false)) {
+    return { assigned: false, reason: "Kh\xF4ng c\xF3 n\xFAt Ch\u1EC9 \u0111\u1ECBnh tr\xEAn d\xF2ng" };
+  }
+  await assignBtn.click({ force: true });
+  await page.waitForTimeout(900);
+  const modal = page.locator("div.semi-modal-wrap.semi-modal-wrap-center").first();
+  if (await modal.count() === 0) {
+    return { assigned: false, reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c h\u1ED9p tho\u1EA1i Ch\u1ECDn m\u1ED9t \u0111\u1EA1i di\u1EC7n m\u1EDBi" };
+  }
+  const selectTrigger = modal.locator(".semi-select").first();
+  if (await selectTrigger.count() === 0) {
+    await closeAnyModal(page);
+    return { assigned: false, reason: "Kh\xF4ng th\u1EA5y \xF4 Ch\u1ECDn \u0111\u1EA1i di\u1EC7n" };
+  }
+  await selectTrigger.click({ force: true });
+  await page.waitForTimeout(600);
+  const option = page.locator('[role="option"].semi-select-option').filter({ hasText: new RegExp(targetAgent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  const fallbackOption = page.locator('[role="option"].semi-select-option').filter({ hasText: new RegExp(targetAgent.split("@")[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  const chosenOpt = await option.count() > 0 ? option : fallbackOption;
+  if (await chosenOpt.count() === 0) {
+    await closeAnyModal(page);
+    return { assigned: false, reason: `Kh\xF4ng t\xECm th\u1EA5y \u0111\u1EA1i di\u1EC7n "${targetAgent}" trong danh s\xE1ch` };
+  }
+  await chosenOpt.click({ force: true });
+  await page.waitForTimeout(500);
+  const confirmBtn = modal.locator(".semi-modal-footer button").filter({ hasText: /Xác nhận/i }).first();
+  const cancelBtn = modal.locator(".semi-modal-footer button").filter({ hasText: /Hủy/i }).first();
+  if (dryRun) {
+    if (await cancelBtn.count() > 0) {
+      await cancelBtn.click({ force: true }).catch(() => {
+      });
+    } else {
+      await closeAnyModal(page);
+    }
+    await page.waitForTimeout(400);
+    return { assigned: true, reason: `DRY-RUN OK: S\u1EB5n s\xE0ng ph\xE2n b\u1ED5 cho ${targetAgent}` };
+  }
+  if (await confirmBtn.count() > 0 && !await confirmBtn.isDisabled().catch(() => true)) {
+    await confirmBtn.click({ force: true });
+    await page.waitForTimeout(1600);
+    return { assigned: true, reason: `\u0110\xE3 ph\xE2n b\u1ED5 \u1EE9ng vi\xEAn v\u1EC1 ${targetAgent}` };
+  }
+  await closeAnyModal(page);
+  return { assigned: false, reason: "N\xFAt X\xE1c nh\u1EADn ch\u1EC9 \u0111\u1ECBnh ch\u01B0a s\xE1ng" };
+}
 async function processAppliedLeadFormalInvite(params) {
   const { page, candidate, config, dryRun, latestBatchCheckRef } = params;
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: "auth_required", reason: authBefore };
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
+  if (assignRes.assigned && !dryRun) {
+    const stillVisible = await page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).count();
+    if (stillVisible === 0) {
+      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+      if (await ownedTab.count() > 0) {
+        await ownedTab.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(1500);
+        await searchCreatorOnScoutPage(page, candidate.username);
+      }
+    }
+  }
   let openedInviteWizard = false;
   const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
   if (await row.count() === 0) {
@@ -3918,6 +3993,19 @@ async function processDiscoveryLeadOutreach(params) {
   if (authBefore) return { outcome: "auth_required", reason: authBefore };
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
+  if (assignRes.assigned && !dryRun) {
+    const stillVisible = await page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).count();
+    if (stillVisible === 0) {
+      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+      if (await ownedTab.count() > 0) {
+        await ownedTab.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(1500);
+        await searchCreatorOnScoutPage(page, candidate.username);
+      }
+    }
+  }
   const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
   if (await row.count() === 0) {
     return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y @${candidate.username} tr\xEAn danh s\xE1ch` };
@@ -5395,6 +5483,8 @@ app.put("/api/recruiter/config", (req, res) => {
     // Always default to true unless explicitly toggled
     onlyStandardInvites: p.onlyStandardInvites !== void 0 ? Boolean(p.onlyStandardInvites) : true,
     prioritizeAppliedLeads: p.prioritizeAppliedLeads !== void 0 ? Boolean(p.prioritizeAppliedLeads) : cur.prioritizeAppliedLeads,
+    autoAssignBeforeOutreach: p.autoAssignBeforeOutreach !== void 0 ? Boolean(p.autoAssignBeforeOutreach) : cur.autoAssignBeforeOutreach,
+    assignToAgent: typeof p.assignToAgent === "string" && p.assignToAgent.trim() ? p.assignToAgent.trim() : cur.assignToAgent,
     alertZaloSummary: p.alertZaloSummary !== void 0 ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary
   };
   saveRecruiterConfig(next);

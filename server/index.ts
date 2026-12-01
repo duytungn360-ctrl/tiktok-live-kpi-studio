@@ -1437,6 +1437,14 @@ app.put('/api/recruiter/config', (req, res) => {
       p.prioritizeAppliedLeads !== undefined
         ? Boolean(p.prioritizeAppliedLeads)
         : cur.prioritizeAppliedLeads,
+    autoAssignBeforeOutreach:
+      p.autoAssignBeforeOutreach !== undefined
+        ? Boolean(p.autoAssignBeforeOutreach)
+        : cur.autoAssignBeforeOutreach,
+    assignToAgent:
+      typeof p.assignToAgent === 'string' && p.assignToAgent.trim()
+        ? p.assignToAgent.trim()
+        : cur.assignToAgent,
     alertZaloSummary:
       p.alertZaloSummary !== undefined ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary,
   };

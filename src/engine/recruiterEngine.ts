@@ -31,6 +31,8 @@ export function getDefaultRecruiterConfig(): AutoRecruiterConfig {
     allowTrialLiveChallenge: true,
     onlyStandardInvites: true,
     prioritizeAppliedLeads: true,
+    autoAssignBeforeOutreach: true,
+    assignToAgent: 'samedia2312@gmail.com',
     alertZaloSummary: true,
   };
 }

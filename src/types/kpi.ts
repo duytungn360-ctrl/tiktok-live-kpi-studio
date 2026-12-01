@@ -433,6 +433,8 @@ export interface AutoRecruiterConfig {
   allowTrialLiveChallenge: boolean; // default true ("Tiếp tục mời")
   onlyStandardInvites: boolean; // default true (HARD LOCK protecting 7 Premium invites!)
   prioritizeAppliedLeads: boolean; // default true ("Đã đăng ký" first)
+  autoAssignBeforeOutreach: boolean; // default true (assign unassigned leads to assignToAgent first)
+  assignToAgent: string; // default "samedia2312@gmail.com"
   alertZaloSummary: boolean; // default true
 }
 
@@ -440,6 +442,7 @@ export interface RecruiterLeadCandidate {
   username: string;
   userId?: string;
   nickname?: string;
+  ownerAgentName?: string;
   isApplied: boolean; // true = "Đã đăng ký", false = "Khám phá nhà sáng tạo"
   followers: number;
   likes: number;

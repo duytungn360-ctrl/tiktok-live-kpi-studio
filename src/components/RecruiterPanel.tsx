@@ -328,6 +328,28 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
         </label>
       </div>
 
+      {/* Auto-Assign Target Agent */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs items-center rounded-xl bg-slate-900/60 border border-slate-800 p-3">
+        <label className="flex items-center gap-2 text-slate-200 font-semibold cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.autoAssignBeforeOutreach}
+            onChange={(e) =>
+              setConfig({ ...config, autoAssignBeforeOutreach: e.target.checked })
+            }
+            className="accent-violet-500 h-4 w-4"
+          />
+          <span>Tự động phân bổ (Chỉ định) ứng viên về đại diện trước khi nhắn/mời</span>
+        </label>
+        <input
+          type="text"
+          value={config.assignToAgent}
+          onChange={(e) => setConfig({ ...config, assignToAgent: e.target.value })}
+          placeholder="samedia2312@gmail.com"
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-cyan-300"
+        />
+      </div>
+
       {/* Guardrail Checkboxes */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs text-slate-300">
         <label className="flex items-center gap-2 cursor-pointer">
