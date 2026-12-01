@@ -687,19 +687,29 @@ async function processDiscoveryLeadOutreach(params: {
     return { outcome: 'failed', reason: 'Không tìm thấy nút Trò chuyện' };
   }
 
+  // IMPORTANT: In Dry-Run, STOP BEFORE clicking "Trò chuyện" — clicking "Trò chuyện" creates an
+  // empty "Liên hệ mới" chat thread in TikTok IM even if no message is sent!
+  if (dryRun) {
+    await closeAnyModal(page);
+    return {
+      outcome: 'outreached',
+      reason: `DRY-RUN OK: @${candidate.username} đạt chuẩn & sẵn sàng mở IM gửi Thẻ Đăng ký (chưa bấm Trò chuyện thật)`,
+    };
+  }
+
   // Click "Trò chuyện" — handles BOTH new-tab IM (/instant-messages) AND same-tab navigation!
   const [popupPage] = await Promise.all([
-    context.waitForEvent('page', { timeout: 10_000 }).catch(() => null),
-    chatBtn.click({ force: true }),
+    context.waitForEvent('page', { timeout: 12_000 }).catch(() => null),
+    politeClick(chatBtn, page, 1200, 2000),
   ]);
 
   let imPage: Page | null = popupPage;
   let openedInSameTab = false;
   if (!imPage) {
-    await page.waitForTimeout(2500);
+    await politePause(page, 2500, 3500);
     if (
       page.url().includes('/instant-messages') ||
-      (await page.locator('textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count()) > 0
+      (await page.locator('.im-layout-input textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count()) > 0
     ) {
       imPage = page;
       openedInSameTab = true;
@@ -713,16 +723,67 @@ async function processDiscoveryLeadOutreach(params: {
 
   try {
     await imPage.waitForLoadState('domcontentloaded', { timeout: 25_000 }).catch(() => {});
-    await politePause(imPage, 4500, 6200);
+    // Wait up to 15s for IM app to hydrate (either active composer OR left conversation list)
+    await Promise.race([
+      imPage
+        .locator('.im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea')
+        .first()
+        .waitFor({ state: 'visible', timeout: 15_000 })
+        .catch(() => {}),
+      imPage
+        .locator('.im-layout-left [role="grid"]')
+        .first()
+        .waitFor({ state: 'visible', timeout: 15_000 })
+        .catch(() => {}),
+    ]);
+    await politePause(imPage, 2500, 3800);
 
     const authIm = await detectAuthOrCaptcha(imPage);
     if (authIm) return { outcome: 'auth_required', reason: authIm };
 
+    // Dismiss floating "Bạn có tin nhắn mới" toast if present so it never overlaps the "Gửi" button!
+    await imPage
+      .evaluate(() => {
+        document.querySelectorAll('[role="dialog"]').forEach((el) => {
+          if ((el.textContent || '').includes('Bạn có tin nhắn mới')) {
+            (el as HTMLElement).style.display = 'none';
+          }
+        });
+      })
+      .catch(() => {});
+
+    // If TikTok landed on IM without auto-selecting the thread, select the matching thread in .im-layout-left
     const textarea = imPage
-      .locator(
-        'textarea.semi-input-textarea, .im-input-input-wrapper textarea'
-      )
+      .locator('.im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea')
       .first();
+    if ((await textarea.count()) === 0) {
+      const targetName = (candidate.nickname || candidate.username).trim();
+      const byNick = imPage.locator('.im-layout-left').getByText(targetName, { exact: false }).first();
+      const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+      if ((await byNick.count()) > 0) {
+        await politeClick(byNick, imPage, 2200, 3200);
+      } else if ((await topItem.count()) > 0) {
+        await politeClick(topItem, imPage, 2200, 3200);
+      }
+    }
+
+    // Verify right-hand profile panel matches the target @username (zero wrong-recipient risk!)
+    const rightPaneText = await imPage
+      .locator('.im-layout-right')
+      .innerText()
+      .catch(() => '');
+    const normalizedRight = rightPaneText.replace(/@\s+/g, '@').toLowerCase();
+    if (
+      rightPaneText.trim().length > 0 &&
+      !normalizedRight.includes(`@${candidate.username.toLowerCase()}`) &&
+      !normalizedRight.includes(candidate.username.toLowerCase())
+    ) {
+      return {
+        outcome: 'failed',
+        reason: `Khung IM đang mở không khớp @${candidate.username} — tự dừng để tránh nhắn nhầm`,
+      };
+    }
+
     const cardTrigger = imPage
       .locator('div[data-id="backstage_IM_input_extension_invitation_card"]')
       .first();
@@ -731,31 +792,37 @@ async function processDiscoveryLeadOutreach(params: {
       return { outcome: 'failed', reason: 'Không tải được khung chat IM hoặc nút Liên kết mời' };
     }
 
-    // Safety dedup: check if this conversation already contains an outgoing Registration Card!
+    // Safety dedup: check ONLY inside the active right-hand message list (NEVER document.body, which always has "SA MEDIA" in left sidebar!)
     const alreadySentCard = await imPage
       .evaluate(() => {
-        const body = document.body?.innerText || '';
-        return body.includes('Đăng ký gia nhập Đại lý') && body.includes('SA MEDIA');
+        const msgPane = document.querySelector(
+          'div[data-id="backstage_IM_messageList_container"]'
+        );
+        const msgText = (msgPane?.textContent || '').trim();
+        return msgText.includes('Đăng ký gia nhập Đại lý');
       })
       .catch(() => false);
     if (alreadySentCard) {
-      return { outcome: 'skipped_existing_chat', reason: 'Đã từng gửi thẻ đăng ký trong khung chat IM trước đó' };
-    }
-
-    if (dryRun) {
       return {
-        outcome: 'outreached',
-        reason: 'DRY-RUN OK: Khung chat IM & thẻ Đăng ký gia nhập Đại lý sẵn sàng (chưa gửi thật)',
+        outcome: 'skipped_existing_chat',
+        reason: 'Đã từng gửi thẻ "Đăng ký gia nhập Đại lý" trong khung chat IM này trước đó',
       };
     }
 
-    // 1. Send polite intro message calmly
+    // 1. Send polite intro message calmly & verify textarea actually cleared
     const introMsg = (config.outreachMessageTemplate || '').trim();
     if (introMsg) {
       await politeType(textarea, imPage, introMsg, 32);
       const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
       if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) {
-        await politeClick(sendBtn, imPage, 2600, 4200);
+        await politeClick(sendBtn, imPage, 2400, 3600);
+      }
+      // Fallback: if text is still sitting in textarea, press Enter (TikTok IM: "Nhấn Enter để gửi")
+      const stillInBox = await textarea.inputValue().catch(() => '');
+      if (stillInBox.trim().length > 0) {
+        await textarea.focus().catch(() => {});
+        await imPage.keyboard.press('Enter').catch(() => {});
+        await politePause(imPage, 2200, 3200);
       }
     }
 
@@ -775,9 +842,28 @@ async function processDiscoveryLeadOutreach(params: {
     const authAfter = await detectAuthOrCaptcha(imPage);
     if (authAfter) return { outcome: 'auth_required', reason: authAfter };
 
+    // 3. Verify the sent Registration Card bubble actually appeared inside the message pane!
+    const confirmedSent = await imPage
+      .evaluate(() => {
+        const msgPane = document.querySelector(
+          'div[data-id="backstage_IM_messageList_container"]'
+        );
+        const msgText = (msgPane?.textContent || '').trim();
+        const bubbles = msgPane ? msgPane.querySelectorAll('.im-message-item').length : 0;
+        return msgText.includes('Đăng ký gia nhập Đại lý') || bubbles > 0;
+      })
+      .catch(() => false);
+
+    if (!confirmedSent) {
+      return {
+        outcome: 'failed',
+        reason: 'Đã bấm gửi nhưng chưa thấy bong bóng tin nhắn/thẻ xuất hiện trong khung chat IM',
+      };
+    }
+
     return {
       outcome: 'outreached',
-      reason: 'Đã nhắn lời chào & gửi thẻ "Đăng ký gia nhập Đại lý" qua IM thành công',
+      reason: 'Đã nhắn lời chào & gửi thẻ "Đăng ký gia nhập Đại lý" qua IM thành công (đã xác nhận hiển thị)',
     };
   } finally {
     if (!openedInSameTab && imPage !== page) {

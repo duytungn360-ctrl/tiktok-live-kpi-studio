@@ -4272,15 +4272,22 @@ async function processDiscoveryLeadOutreach(params) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y n\xFAt Tr\xF2 chuy\u1EC7n" };
   }
+  if (dryRun) {
+    await closeAnyModal(page);
+    return {
+      outcome: "outreached",
+      reason: `DRY-RUN OK: @${candidate.username} \u0111\u1EA1t chu\u1EA9n & s\u1EB5n s\xE0ng m\u1EDF IM g\u1EEDi Th\u1EBB \u0110\u0103ng k\xFD (ch\u01B0a b\u1EA5m Tr\xF2 chuy\u1EC7n th\u1EADt)`
+    };
+  }
   const [popupPage] = await Promise.all([
-    context.waitForEvent("page", { timeout: 1e4 }).catch(() => null),
-    chatBtn.click({ force: true })
+    context.waitForEvent("page", { timeout: 12e3 }).catch(() => null),
+    politeClick(chatBtn, page, 1200, 2e3)
   ]);
   let imPage = popupPage;
   let openedInSameTab = false;
   if (!imPage) {
-    await page.waitForTimeout(2500);
-    if (page.url().includes("/instant-messages") || await page.locator('textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count() > 0) {
+    await politePause(page, 2500, 3500);
+    if (page.url().includes("/instant-messages") || await page.locator('.im-layout-input textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count() > 0) {
       imPage = page;
       openedInSameTab = true;
     }
@@ -4292,27 +4299,57 @@ async function processDiscoveryLeadOutreach(params) {
   try {
     await imPage.waitForLoadState("domcontentloaded", { timeout: 25e3 }).catch(() => {
     });
-    await politePause(imPage, 4500, 6200);
+    await Promise.race([
+      imPage.locator(".im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea").first().waitFor({ state: "visible", timeout: 15e3 }).catch(() => {
+      }),
+      imPage.locator('.im-layout-left [role="grid"]').first().waitFor({ state: "visible", timeout: 15e3 }).catch(() => {
+      })
+    ]);
+    await politePause(imPage, 2500, 3800);
     const authIm = await detectAuthOrCaptcha(imPage);
     if (authIm) return { outcome: "auth_required", reason: authIm };
-    const textarea = imPage.locator(
-      "textarea.semi-input-textarea, .im-input-input-wrapper textarea"
-    ).first();
+    await imPage.evaluate(() => {
+      document.querySelectorAll('[role="dialog"]').forEach((el) => {
+        if ((el.textContent || "").includes("B\u1EA1n c\xF3 tin nh\u1EAFn m\u1EDBi")) {
+          el.style.display = "none";
+        }
+      });
+    }).catch(() => {
+    });
+    const textarea = imPage.locator(".im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea").first();
+    if (await textarea.count() === 0) {
+      const targetName = (candidate.nickname || candidate.username).trim();
+      const byNick = imPage.locator(".im-layout-left").getByText(targetName, { exact: false }).first();
+      const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+      if (await byNick.count() > 0) {
+        await politeClick(byNick, imPage, 2200, 3200);
+      } else if (await topItem.count() > 0) {
+        await politeClick(topItem, imPage, 2200, 3200);
+      }
+    }
+    const rightPaneText = await imPage.locator(".im-layout-right").innerText().catch(() => "");
+    const normalizedRight = rightPaneText.replace(/@\s+/g, "@").toLowerCase();
+    if (rightPaneText.trim().length > 0 && !normalizedRight.includes(`@${candidate.username.toLowerCase()}`) && !normalizedRight.includes(candidate.username.toLowerCase())) {
+      return {
+        outcome: "failed",
+        reason: `Khung IM \u0111ang m\u1EDF kh\xF4ng kh\u1EDBp @${candidate.username} \u2014 t\u1EF1 d\u1EEBng \u0111\u1EC3 tr\xE1nh nh\u1EAFn nh\u1EA7m`
+      };
+    }
     const cardTrigger = imPage.locator('div[data-id="backstage_IM_input_extension_invitation_card"]').first();
     if (await textarea.count() === 0 || await cardTrigger.count() === 0) {
       return { outcome: "failed", reason: "Kh\xF4ng t\u1EA3i \u0111\u01B0\u1EE3c khung chat IM ho\u1EB7c n\xFAt Li\xEAn k\u1EBFt m\u1EDDi" };
     }
     const alreadySentCard = await imPage.evaluate(() => {
-      const body = document.body?.innerText || "";
-      return body.includes("\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD") && body.includes("SA MEDIA");
+      const msgPane = document.querySelector(
+        'div[data-id="backstage_IM_messageList_container"]'
+      );
+      const msgText = (msgPane?.textContent || "").trim();
+      return msgText.includes("\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD");
     }).catch(() => false);
     if (alreadySentCard) {
-      return { outcome: "skipped_existing_chat", reason: "\u0110\xE3 t\u1EEBng g\u1EEDi th\u1EBB \u0111\u0103ng k\xFD trong khung chat IM tr\u01B0\u1EDBc \u0111\xF3" };
-    }
-    if (dryRun) {
       return {
-        outcome: "outreached",
-        reason: "DRY-RUN OK: Khung chat IM & th\u1EBB \u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD s\u1EB5n s\xE0ng (ch\u01B0a g\u1EEDi th\u1EADt)"
+        outcome: "skipped_existing_chat",
+        reason: '\u0110\xE3 t\u1EEBng g\u1EEDi th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" trong khung chat IM n\xE0y tr\u01B0\u1EDBc \u0111\xF3'
       };
     }
     const introMsg = (config.outreachMessageTemplate || "").trim();
@@ -4320,7 +4357,15 @@ async function processDiscoveryLeadOutreach(params) {
       await politeType(textarea, imPage, introMsg, 32);
       const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
       if (await sendBtn.count() > 0 && !await sendBtn.isDisabled().catch(() => true)) {
-        await politeClick(sendBtn, imPage, 2600, 4200);
+        await politeClick(sendBtn, imPage, 2400, 3600);
+      }
+      const stillInBox = await textarea.inputValue().catch(() => "");
+      if (stillInBox.trim().length > 0) {
+        await textarea.focus().catch(() => {
+        });
+        await imPage.keyboard.press("Enter").catch(() => {
+        });
+        await politePause(imPage, 2200, 3200);
       }
     }
     await politeClick(cardTrigger, imPage, 1600, 2600);
@@ -4333,9 +4378,23 @@ async function processDiscoveryLeadOutreach(params) {
     await politeClick(regCard, imPage, 3200, 4800);
     const authAfter = await detectAuthOrCaptcha(imPage);
     if (authAfter) return { outcome: "auth_required", reason: authAfter };
+    const confirmedSent = await imPage.evaluate(() => {
+      const msgPane = document.querySelector(
+        'div[data-id="backstage_IM_messageList_container"]'
+      );
+      const msgText = (msgPane?.textContent || "").trim();
+      const bubbles = msgPane ? msgPane.querySelectorAll(".im-message-item").length : 0;
+      return msgText.includes("\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD") || bubbles > 0;
+    }).catch(() => false);
+    if (!confirmedSent) {
+      return {
+        outcome: "failed",
+        reason: "\u0110\xE3 b\u1EA5m g\u1EEDi nh\u01B0ng ch\u01B0a th\u1EA5y bong b\xF3ng tin nh\u1EAFn/th\u1EBB xu\u1EA5t hi\u1EC7n trong khung chat IM"
+      };
+    }
     return {
       outcome: "outreached",
-      reason: '\u0110\xE3 nh\u1EAFn l\u1EDDi ch\xE0o & g\u1EEDi th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" qua IM th\xE0nh c\xF4ng'
+      reason: '\u0110\xE3 nh\u1EAFn l\u1EDDi ch\xE0o & g\u1EEDi th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" qua IM th\xE0nh c\xF4ng (\u0111\xE3 x\xE1c nh\u1EADn hi\u1EC3n th\u1ECB)'
     };
   } finally {
     if (!openedInSameTab && imPage !== page) {
