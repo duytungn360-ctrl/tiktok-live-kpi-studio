@@ -443,8 +443,20 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
 
       {/* Latest Status + Preview Candidates + Premium Hold List */}
       {state.lastMessage && (
-        <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-300">
-          <strong className="text-slate-200">Trạng thái gần nhất:</strong> {state.lastMessage}
+        <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-300 space-y-1.5">
+          <div>
+            <strong className="text-slate-200">Trạng thái gần nhất:</strong> {state.lastMessage}
+          </div>
+          {state.history[0]?.failedDetails && state.history[0].failedDetails.length > 0 && (
+            <div className="text-[11px] text-amber-300/90 border-t border-slate-800/80 pt-1.5 space-y-0.5">
+              <div className="font-semibold">Chi tiết hồ sơ bỏ qua/lỗi đợt vừa rồi:</div>
+              {state.history[0].failedDetails.slice(0, 5).map((f) => (
+                <div key={f.username} className="truncate">
+                  • <span className="font-mono">@{f.username}</span>: {f.reason}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -488,7 +500,12 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
                   <span className="font-mono text-white truncate">@{c.username}</span>
                 </div>
                 <span className="text-slate-400 shrink-0">
-                  {c.videos} video · {c.followers.toLocaleString('vi-VN')} FL
+                  {c.videos > 0
+                    ? `${c.videos} video · `
+                    : c.likes > 0
+                    ? `${c.likes.toLocaleString('vi-VN')} thích · `
+                    : ''}
+                  {c.followers.toLocaleString('vi-VN')} FL
                   {c.diamonds30d > 0 ? ` · ${c.diamonds30d.toLocaleString('vi-VN')} KC` : ''}
                 </span>
               </div>

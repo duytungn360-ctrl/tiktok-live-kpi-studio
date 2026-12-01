@@ -2560,10 +2560,31 @@ function evaluateCandidateForAutoInvite(candidate, config, state) {
       reason: "Thi\u1EBFu l\u1ECBch s\u1EED ph\xE1t l\u1EA1i (c\u1EA7n th\u1EED th\xE1ch LIVE 10p/30p)"
     };
   }
+  if (candidate.hasJoinedAgency) {
+    return {
+      action: "skip",
+      skipCode: "skipped_ineligible",
+      reason: "Nh\xE0 s\xE1ng t\u1EA1o \u0111\xE3 thu\u1ED9c \u0111\u1EA1i l\xFD kh\xE1c"
+    };
+  }
+  if (candidate.inviteCheckStatus !== void 0 && candidate.inviteCheckStatus !== 0) {
+    return {
+      action: "skip",
+      skipCode: "skipped_ineligible",
+      reason: `TikTok \u0111\xE1nh d\u1EA5u Kh\xF4ng th\u1EC3 m\u1EDDi (InviteCheckStatus=${candidate.inviteCheckStatus})`
+    };
+  }
   if (candidate.isApplied) {
     return {
       action: "invite",
       reason: "\u0110\xE3 \u0111\u0103ng k\xFD gia nh\u1EADp \xB7 S\u1EB5n s\xE0ng g\u1EEDi L\u1EDDi m\u1EDDi th\u01B0\u1EDDng (kh\xF4ng c\u1EA7n m\xE3 6 k\xFD t\u1EF1)"
+    };
+  }
+  if (candidate.sourceTab === "contacted") {
+    return {
+      action: "skip",
+      skipCode: "already_processed",
+      reason: "\u0110\xE3 li\xEAn h\u1EC7 tr\u01B0\u1EDBc \u0111\xF3 \u2014 ch\u1EDD nh\xE0 s\xE1ng t\u1EA1o b\u1EA5m th\u1EBB \u0110\u0103ng k\xFD"
     };
   }
   if (!config.outreachDiscoveryEnabled) {
@@ -2573,11 +2594,11 @@ function evaluateCandidateForAutoInvite(candidate, config, state) {
       reason: "\u0110ang t\u1EAFt t\u1EF1 \u0111\u1ED9ng nh\u1EAFn th\u1EBB \u0111\u0103ng k\xFD cho nh\xF3m Kh\xE1m ph\xE1"
     };
   }
-  if (config.requireVideos && candidate.videos <= 0 && candidate.liveSessions30d <= 0) {
+  if (config.requireVideos && candidate.videos <= 0 && candidate.likes <= 0 && candidate.liveSessions30d <= 0) {
     return {
       action: "skip",
       skipCode: "skipped_filter",
-      reason: "T\xE0i kho\u1EA3n tr\u1EAFng (0 video & 0 phi\xEAn LIVE)"
+      reason: "T\xE0i kho\u1EA3n tr\u1EAFng (0 video, 0 l\u01B0\u1EE3t th\xEDch & 0 phi\xEAn LIVE)"
     };
   }
   if (config.minFollowers > 0 && candidate.followers < config.minFollowers) {
@@ -2596,7 +2617,7 @@ function evaluateCandidateForAutoInvite(candidate, config, state) {
   }
   return {
     action: "outreach",
-    reason: `Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n (${candidate.videos} video \xB7 ${candidate.followers.toLocaleString("vi-VN")} FL) \xB7 G\u1EEDi th\u1EBB \u0110\u0103ng k\xFD qua IM`
+    reason: `Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n (${candidate.followers.toLocaleString("vi-VN")} FL \xB7 ${candidate.likes.toLocaleString("vi-VN")} th\xEDch) \xB7 G\u1EEDi th\u1EBB \u0110\u0103ng k\xFD qua IM`
   };
 }
 function rankRecruiterCandidates(candidates, prioritizeApplied = true) {
@@ -2607,6 +2628,7 @@ function rankRecruiterCandidates(candidates, prioritizeApplied = true) {
     if (b.diamonds30d !== a.diamonds30d) return b.diamonds30d - a.diamonds30d;
     if (b.liveSessions30d !== a.liveSessions30d) return b.liveSessions30d - a.liveSessions30d;
     if (b.videos !== a.videos) return b.videos - a.videos;
+    if (b.likes !== a.likes) return b.likes - a.likes;
     return b.followers - a.followers;
   });
 }
@@ -3792,7 +3814,10 @@ function parseNumericIndicator(obj) {
   const n = Number(raw);
   return Number.isFinite(n) ? n : 0;
 }
-function ingestLeadsResponse(json, map) {
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function ingestLeadsResponse(json, map, fallbackTab) {
   const data = json.data || json;
   const baseMap = data.HostBaseInfoMap || {};
   const list = Array.isArray(data.LeadList) ? data.LeadList : [];
@@ -3815,14 +3840,26 @@ function ingestLeadsResponse(json, map) {
     const liveHours30d = liveDurationSec > 300 ? Math.round(liveDurationSec / 3600 * 100) / 100 : liveDurationSec;
     const isApplied = Boolean(item.IsApplied);
     const invType = Number(authData.InvitationType ?? 0);
+    const leadStage = Number(item.LeadStage ?? 0);
+    const inviteCheckStatus = item.InviteCheckStatus !== void 0 ? Number(item.InviteCheckStatus) : void 0;
+    const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
     const ownerObj = item.Owner || {};
     const ownerAgentName = String(ownerObj.AgentName || "").trim();
+    let sourceTab = fallbackTab;
+    if (leadStage === 2) {
+      sourceTab = "contacted";
+    } else if (leadStage === 1) {
+      sourceTab = ownerAgentName ? "owned" : "unassigned";
+    }
     const prev = map.get(key);
     map.set(key, {
       username: prev?.username || username,
       userId: hostId || prev?.userId,
       nickname: String(userObj.nickname || prev?.nickname || username),
       ownerAgentName: ownerAgentName || prev?.ownerAgentName,
+      sourceTab: prev?.sourceTab === "contacted" ? "contacted" : sourceTab,
+      inviteCheckStatus: inviteCheckStatus !== void 0 ? inviteCheckStatus : prev?.inviteCheckStatus,
+      hasJoinedAgency: hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
       isApplied: isApplied || Boolean(prev?.isApplied),
       followers: Math.max(followers, prev?.followers ?? 0),
       likes: Math.max(likes, prev?.likes ?? 0),
@@ -3836,19 +3873,68 @@ function ingestLeadsResponse(json, map) {
   }
 }
 async function ensureListViewOnScoutPage(page) {
-  await page.evaluate(() => {
-    const buttons = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"]'));
-    const listToggle = buttons.find((el) => {
-      const al = (el.getAttribute("aria-label") || el.getAttribute("data-id") || "").toLowerCase();
-      return al.includes("list") || al.includes("table");
+  const listLabel = page.locator('div[data-id="switch-display-mode"] label').nth(1);
+  if (await listLabel.count() > 0) {
+    const cls = await listLabel.getAttribute("class").catch(() => "") || "";
+    if (!cls.includes("semi-radio-checked")) {
+      await listLabel.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1600);
+    }
+  }
+}
+async function clearSearchOnScoutPage(page) {
+  const input = page.locator('input[placeholder*="T\xEAn ng\u01B0\u1EDDi d\xF9ng" i], input[placeholder*="username" i]').first();
+  if (await input.count() === 0) return;
+  const val = await input.inputValue().catch(() => "");
+  if (val.trim()) {
+    await input.click({ force: true }).catch(() => {
     });
-    if (listToggle) listToggle.click();
-  }).catch(() => {
-  });
-  await page.waitForTimeout(800);
+    await input.fill("").catch(() => {
+    });
+    await input.press("Enter").catch(() => {
+    });
+    await page.waitForTimeout(1e3);
+  }
+}
+async function navigateToScoutTab(page, tab) {
+  await clearSearchOnScoutPage(page);
+  if (tab === "contacted") {
+    const t = page.getByRole("tab", { name: /Đã liên hệ/i }).first();
+    if (await t.count() > 0) {
+      await t.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1800);
+    }
+    return;
+  }
+  const reviewTab = page.getByRole("tab", { name: /Cần đánh giá/i }).first();
+  if (await reviewTab.count() > 0) {
+    const sel = await reviewTab.getAttribute("aria-selected").catch(() => "");
+    if (sel !== "true") {
+      await reviewTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1200);
+    }
+  }
+  const subTab = page.getByRole("tab", { name: tab === "owned" ? /Đã sở hữu/i : /Chưa chỉ định/i }).first();
+  if (await subTab.count() > 0) {
+    const sel = await subTab.getAttribute("aria-selected").catch(() => "");
+    if (sel !== "true") {
+      await subTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1800);
+    }
+  }
+}
+function findCreatorRow(page, username) {
+  return page.locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]').filter({ hasText: new RegExp(escapeRegex(username), "i") }).first();
 }
 async function searchCreatorOnScoutPage(page, username) {
-  const input = page.locator('input[placeholder*="T\xEAn ng\u01B0\u1EDDi d\xF9ng"], input[placeholder*="username" i]').first();
+  if (await findCreatorRow(page, username).count() > 0) {
+    return true;
+  }
+  const input = page.locator('input[placeholder*="T\xEAn ng\u01B0\u1EDDi d\xF9ng" i], input[placeholder*="username" i]').first();
   if (await input.count() === 0) return false;
   await input.click({ force: true }).catch(() => {
   });
@@ -3857,7 +3943,7 @@ async function searchCreatorOnScoutPage(page, username) {
   await input.fill(username);
   await input.press("Enter").catch(() => {
   });
-  await page.waitForTimeout(2200);
+  await page.waitForTimeout(2400);
   return true;
 }
 async function closeAnyModal(page) {
@@ -3886,15 +3972,15 @@ async function assignLeadToAgent(params) {
   if (candidate.ownerAgentName && candidate.ownerAgentName.toLowerCase().includes(targetAgent.toLowerCase().split("@")[0])) {
     return { assigned: false, reason: `\u0110\xE3 thu\u1ED9c s\u1EDF h\u1EEFu ${candidate.ownerAgentName}` };
   }
-  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  const row = findCreatorRow(page, candidate.username);
   if (await row.count() === 0) return { assigned: false, reason: "Kh\xF4ng th\u1EA5y d\xF2ng \u0111\u1EC3 ch\u1EC9 \u0111\u1ECBnh" };
-  const assignBtn = row.locator("button").filter({ hasText: /^Chỉ định$/i }).first();
+  const assignBtn = row.locator('button[data-id="assign-lead"], button:has-text("Ch\u1EC9 \u0111\u1ECBnh")').first();
   if (await assignBtn.count() === 0 || !await assignBtn.isVisible().catch(() => false)) {
     return { assigned: false, reason: "Kh\xF4ng c\xF3 n\xFAt Ch\u1EC9 \u0111\u1ECBnh tr\xEAn d\xF2ng" };
   }
   await assignBtn.click({ force: true });
   await page.waitForTimeout(900);
-  const modal = page.locator("div.semi-modal-wrap.semi-modal-wrap-center").first();
+  const modal = page.locator("div.semi-modal-wrap.semi-modal-wrap-center, div.semi-modal-wrap").first();
   if (await modal.count() === 0) {
     return { assigned: false, reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c h\u1ED9p tho\u1EA1i Ch\u1ECDn m\u1ED9t \u0111\u1EA1i di\u1EC7n m\u1EDBi" };
   }
@@ -3938,46 +4024,56 @@ async function processAppliedLeadFormalInvite(params) {
   const { page, candidate, config, dryRun, latestBatchCheckRef } = params;
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: "auth_required", reason: authBefore };
+  await navigateToScoutTab(page, candidate.sourceTab || "owned");
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  if (await findCreatorRow(page, candidate.username).count() === 0) {
+    const altTab = candidate.sourceTab === "contacted" ? "owned" : "contacted";
+    await navigateToScoutTab(page, altTab);
+    await searchCreatorOnScoutPage(page, candidate.username);
+  }
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
   if (assignRes.assigned && !dryRun) {
-    const stillVisible = await page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).count();
-    if (stillVisible === 0) {
-      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-      if (await ownedTab.count() > 0) {
-        await ownedTab.click({ force: true }).catch(() => {
-        });
-        await page.waitForTimeout(1500);
-        await searchCreatorOnScoutPage(page, candidate.username);
-      }
+    if (await findCreatorRow(page, candidate.username).count() === 0) {
+      await navigateToScoutTab(page, "owned");
+      await searchCreatorOnScoutPage(page, candidate.username);
     }
   }
   let openedInviteWizard = false;
-  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  const row = findCreatorRow(page, candidate.username);
   if (await row.count() === 0) {
-    return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y d\xF2ng @${candidate.username} sau khi t\xECm ki\u1EBFm` };
+    return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y d\xF2ng @${candidate.username} tr\xEAn tab ${candidate.sourceTab || "owned"}` };
   }
-  const directInviteBtn = row.locator("button").filter({ hasText: /^\+?\s*Mời$/i }).first();
-  if (await directInviteBtn.count() > 0 && await directInviteBtn.isVisible().catch(() => false)) {
+  const directInviteBtn = row.locator('button[data-id="send-invitation"], button:has-text("M\u1EDDi")').first();
+  const directEnabled = await directInviteBtn.count() > 0 && await directInviteBtn.isVisible().catch(() => false) && await directInviteBtn.getAttribute("aria-disabled").catch(() => "false") !== "true" && !await directInviteBtn.isDisabled().catch(() => true);
+  if (directEnabled) {
     latestBatchCheckRef.data = null;
     await directInviteBtn.click({ force: true });
-    await page.waitForTimeout(2200);
+    await page.waitForTimeout(2400);
     openedInviteWizard = true;
   } else {
-    const moreBtn = row.locator("button").filter({ hasText: /\.\.\.|⋯|⋮/ }).first();
+    const moreBtn = row.locator('button[data-id="dropItem-more"]').first();
+    let drawerOpened = false;
     if (await moreBtn.count() > 0) {
       await moreBtn.click({ force: true });
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(700);
       const detailMenu = page.locator('[role="menuitem"], .semi-dropdown-item, li').filter({ hasText: /Xem chi tiết/i }).first();
       if (await detailMenu.count() > 0) {
         await detailMenu.click({ force: true });
-        await page.waitForTimeout(1600);
+        await page.waitForTimeout(1800);
+        drawerOpened = true;
       }
-    } else {
-      await row.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1500);
+    }
+    if (!drawerOpened) {
+      const infoEl = row.locator('div[data-id="creator-info"]').first();
+      if (await infoEl.count() > 0) {
+        await infoEl.click({ force: true }).catch(() => {
+        });
+      } else {
+        await row.click({ force: true }).catch(() => {
+        });
+      }
+      await page.waitForTimeout(1800);
     }
     const drawerInviteBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /^\+?\s*Mời$/i }).first();
     if (await drawerInviteBtn.count() > 0) {
@@ -4030,13 +4126,14 @@ async function processAppliedLeadFormalInvite(params) {
     await closeAnyModal(page);
     return { outcome: "skipped_premium", reason: "Giao di\u1EC7n hi\u1EC3n th\u1ECB L\u1EDDi m\u1EDDi cao c\u1EA5p \u2014 \u0111\xE3 ch\u1EB7n an to\xE0n" };
   }
-  const step1InviteBtn = page.locator('table tbody tr button, [role="dialog"] table button').filter({ hasText: /^Mời$/i }).first();
+  const inviteDialog = page.locator('[role="dialog"], .semi-modal, .semi-sidesheet').filter({ hasText: /Mời nhà sáng tạo|Chọn nhà sáng tạo để mời/i }).last();
+  const step1InviteBtn = await inviteDialog.count() > 0 ? inviteDialog.locator("button").filter({ hasText: /^Mời$/i }).first() : page.locator('[role="dialog"] button, .semi-modal button').filter({ hasText: /^Mời$/i }).last();
   if (await step1InviteBtn.count() === 0) {
     await closeAnyModal(page);
-    return { outcome: "failed", reason: "Kh\xF4ng th\u1EA5y n\xFAt M\u1EDDi tr\xEAn d\xF2ng B\u01B0\u1EDBc 1" };
+    return { outcome: "failed", reason: "Kh\xF4ng th\u1EA5y n\xFAt M\u1EDDi trong h\u1ED9p tho\u1EA1i B\u01B0\u1EDBc 1" };
   }
   await step1InviteBtn.click({ force: true });
-  await page.waitForTimeout(1400);
+  await page.waitForTimeout(1500);
   const continueTrialBtn = page.locator("button").filter({ hasText: /Tiếp tục mời/i }).first();
   if (await continueTrialBtn.count() > 0 && await continueTrialBtn.isVisible().catch(() => false)) {
     if (!config.allowTrialLiveChallenge) {
@@ -4140,43 +4237,53 @@ async function processDiscoveryLeadOutreach(params) {
   const { context, page, candidate, config, dryRun } = params;
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: "auth_required", reason: authBefore };
+  await navigateToScoutTab(page, candidate.sourceTab || "unassigned");
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
   if (assignRes.assigned && !dryRun) {
-    const stillVisible = await page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).count();
-    if (stillVisible === 0) {
-      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-      if (await ownedTab.count() > 0) {
-        await ownedTab.click({ force: true }).catch(() => {
-        });
-        await page.waitForTimeout(1500);
-        await searchCreatorOnScoutPage(page, candidate.username);
-      }
+    if (await findCreatorRow(page, candidate.username).count() === 0) {
+      await navigateToScoutTab(page, "owned");
+      await searchCreatorOnScoutPage(page, candidate.username);
     }
   }
-  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  const row = findCreatorRow(page, candidate.username);
   if (await row.count() === 0) {
     return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y @${candidate.username} tr\xEAn danh s\xE1ch` };
   }
-  let chatBtn = row.locator("button").filter({ hasText: /Trò chuyện/i }).first();
+  let chatBtn = row.locator('button[data-id="send-message"]').first();
   if (await chatBtn.count() === 0) {
-    await row.click({ force: true }).catch(() => {
-    });
-    await page.waitForTimeout(1200);
-    chatBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /Trò chuyện/i }).first();
+    chatBtn = row.locator("button").filter({ hasText: /Trò chuyện/i }).first();
+  }
+  if (await chatBtn.count() === 0) {
+    const infoEl = row.locator('div[data-id="creator-info"]').first();
+    if (await infoEl.count() > 0) {
+      await infoEl.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1400);
+    }
+    chatBtn = page.locator('.semi-sidesheet button[data-id="send-message"], .semi-sidesheet button:has-text("Tr\xF2 chuy\u1EC7n"), [role="dialog"] button:has-text("Tr\xF2 chuy\u1EC7n")').first();
   }
   if (await chatBtn.count() === 0) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y n\xFAt Tr\xF2 chuy\u1EC7n" };
   }
-  const [imPage] = await Promise.all([
-    context.waitForEvent("page", { timeout: 15e3 }).catch(() => null),
+  const [popupPage] = await Promise.all([
+    context.waitForEvent("page", { timeout: 1e4 }).catch(() => null),
     chatBtn.click({ force: true })
   ]);
+  let imPage = popupPage;
+  let openedInSameTab = false;
+  if (!imPage) {
+    await page.waitForTimeout(2500);
+    if (page.url().includes("/instant-messages") || await page.locator('textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count() > 0) {
+      imPage = page;
+      openedInSameTab = true;
+    }
+  }
   if (!imPage) {
     await closeAnyModal(page);
-    return { outcome: "failed", reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c tab Tin nh\u1EAFn t\u1EE9c th\xEC (IM)" };
+    return { outcome: "failed", reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c khung Tin nh\u1EAFn t\u1EE9c th\xEC (IM)" };
   }
   try {
     await imPage.waitForLoadState("domcontentloaded", { timeout: 25e3 }).catch(() => {
@@ -4232,8 +4339,18 @@ async function processDiscoveryLeadOutreach(params) {
       reason: '\u0110\xE3 nh\u1EAFn l\u1EDDi ch\xE0o & g\u1EEDi th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" qua IM th\xE0nh c\xF4ng'
     };
   } finally {
-    await imPage.close().catch(() => {
-    });
+    if (!openedInSameTab && imPage !== page) {
+      await imPage.close().catch(() => {
+      });
+    } else if (openedInSameTab && !page.url().includes("/scout-creators")) {
+      await page.goto("https://live-backstage.tiktok.com/portal/anchor/scout-creators", {
+        waitUntil: "domcontentloaded",
+        timeout: 3e4
+      }).catch(() => {
+      });
+      await page.waitForTimeout(3e3);
+      await ensureListViewOnScoutPage(page);
+    }
     await closeAnyModal(page);
   }
 }
@@ -4267,13 +4384,14 @@ async function runAutoRecruiterWorker(params) {
     const leadMap = /* @__PURE__ */ new Map();
     const latestBatchCheckRef = { data: null };
     let premiumRemainingCount = recruiterState.premiumRemainingCount;
+    let currentCaptureTab = "unassigned";
     page.on("response", async (res) => {
       try {
         const url = res.url();
         if (res.status() !== 200) return;
         if (url.includes("/host_recruitment/lead/get_leads_v2")) {
           const json = await res.json();
-          ingestLeadsResponse(json, leadMap);
+          ingestLeadsResponse(json, leadMap, currentCaptureTab);
         } else if (url.includes("/union_invite/batch_check_anchor")) {
           const json = await res.json();
           latestBatchCheckRef.data = json.data || json;
@@ -4297,30 +4415,12 @@ async function runAutoRecruiterWorker(params) {
     const auth1 = await detectAuthOrCaptcha(page);
     if (auth1) return emptyOutcome("auth_required", auth1);
     await ensureListViewOnScoutPage(page);
-    const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-    if (await ownedTab.count() > 0) {
-      await ownedTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(2200);
-    }
-    const contactedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã liên hệ/i }).first();
-    if (await contactedTab.count() > 0) {
-      await contactedTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(2200);
-    }
-    const reviewTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Cần đánh giá/i }).first();
-    if (await reviewTab.count() > 0) {
-      await reviewTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1800);
-    }
-    const unassignedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
-    if (await unassignedTab.count() > 0) {
-      await unassignedTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(2200);
-    }
+    currentCaptureTab = "owned";
+    await navigateToScoutTab(page, "owned");
+    currentCaptureTab = "contacted";
+    await navigateToScoutTab(page, "contacted");
+    currentCaptureTab = "unassigned";
+    await navigateToScoutTab(page, "unassigned");
     for (let p = 2; p <= 3; p++) {
       const nextPg = page.locator(`li[aria-label="Page ${p}"]`).first();
       if (await nextPg.count() === 0) break;
@@ -4337,6 +4437,9 @@ async function runAutoRecruiterWorker(params) {
     const allLeads = rankRecruiterCandidates(
       Array.from(leadMap.values()),
       recruiterConfig.prioritizeAppliedLeads
+    );
+    console.log(
+      `[RECRUITER] Qu\xE9t \u0111\u01B0\u1EE3c ${allLeads.length} h\u1ED3 s\u01A1 (\u0110\xE3 \u0111\u0103ng k\xFD: ${allLeads.filter((l) => l.isApplied).length}, \u0110\xE3 s\u1EDF h\u1EEFu: ${allLeads.filter((l) => l.sourceTab === "owned").length}, Ch\u01B0a ch\u1EC9 \u0111\u1ECBnh: ${allLeads.filter((l) => l.sourceTab === "unassigned").length})`
     );
     const toInviteStage2 = [];
     const toOutreachStage1 = [];
@@ -4384,6 +4487,9 @@ async function runAutoRecruiterWorker(params) {
         dryRun,
         latestBatchCheckRef
       });
+      console.log(
+        `[RECRUITER] Stage 2 @${candidate.username} (${candidate.sourceTab}): ${res.outcome} \u2014 ${res.reason}`
+      );
       if (res.outcome === "auth_required") {
         return {
           status: "auth_required",
@@ -4419,12 +4525,6 @@ async function runAutoRecruiterWorker(params) {
       }
     }
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
-      const uTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
-      if (await uTab.count() > 0) {
-        await uTab.click({ force: true }).catch(() => {
-        });
-        await page.waitForTimeout(1500);
-      }
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
       let verifiedDryRunIm = false;
       for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
@@ -4440,6 +4540,9 @@ async function runAutoRecruiterWorker(params) {
           config: recruiterConfig,
           dryRun
         });
+        console.log(
+          `[RECRUITER] Stage 1 @${candidate.username} (${candidate.sourceTab}): ${res.outcome} \u2014 ${res.reason}`
+        );
         if (res.outcome === "auth_required") {
           return {
             status: "auth_required",
@@ -4501,7 +4604,8 @@ async function runAutoRecruiterWorker(params) {
       }
     } catch {
     }
-    const summaryText = dryRun ? `Ch\u1EA1y th\u1EED th\xE0nh c\xF4ng: qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1 \u2192 s\u1EB5n s\xE0ng m\u1EDDi ch\xEDnh th\u1EE9c ${invitedUsernames.length} b\u1EA1n \u0110\xE3 \u0111\u0103ng k\xFD & g\u1EEDi th\u1EBB \u0111\u0103ng k\xFD ${outreachedUsernames.length} b\u1EA1n Kh\xE1m ph\xE1 (ch\u01B0a g\u1EEDi th\u1EADt).` : `Ho\xE0n t\u1EA5t \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng: \u0111\xE3 g\u1EEDi ${invitedUsernames.length} L\u1EDDi m\u1EDDi H\u0110 ${recruiterConfig.contractYears} n\u0103m & ${outreachedUsernames.length} th\u1EBB \u0110\u0103ng k\xFD qua IM (qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1, gi\u1EEF l\u1EA1i ${skippedPremium.length} \u1EE9ng vi\xEAn Cao c\u1EA5p).`;
+    const failHint = failedUsernames.length > 0 ? ` | Chi ti\u1EBFt b\u1ECF qua (${failedUsernames.length}): ${failedUsernames.slice(0, 3).map((f) => `@${f.username} (${f.reason})`).join("; ")}` : "";
+    const summaryText = dryRun ? `Ch\u1EA1y th\u1EED th\xE0nh c\xF4ng: qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1 (${toInviteStage2.length} \u0110\xE3 \u0111\u0103ng k\xFD, ${toOutreachStage1.length} Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n) \u2192 s\u1EB5n s\xE0ng m\u1EDDi ch\xEDnh th\u1EE9c ${invitedUsernames.length} b\u1EA1n & g\u1EEDi th\u1EBB IM ${outreachedUsernames.length} b\u1EA1n (ch\u01B0a g\u1EEDi th\u1EADt).${failHint}` : `Ho\xE0n t\u1EA5t \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng: \u0111\xE3 g\u1EEDi ${invitedUsernames.length} L\u1EDDi m\u1EDDi H\u0110 ${recruiterConfig.contractYears} n\u0103m & ${outreachedUsernames.length} th\u1EBB \u0110\u0103ng k\xFD qua IM (qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1, gi\u1EEF l\u1EA1i ${skippedPremium.length} \u1EE9ng vi\xEAn Cao c\u1EA5p).${failHint}`;
     return {
       status: "ok",
       message: summaryText,
@@ -5268,6 +5372,7 @@ async function executeAutoRecruiterRun(trigger, options) {
       skippedPremiumCount: res.skippedPremium.length,
       newlyAccepted: relDiff.newlyAccepted.map((x) => x.username),
       trialStuck: relDiff.newlyTrialStuck.map((x) => x.username),
+      failedDetails: res.failedUsernames.slice(0, 10),
       message: res.message
     };
     state.history.unshift(runLog);

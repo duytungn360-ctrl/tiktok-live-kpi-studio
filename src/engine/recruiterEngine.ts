@@ -169,11 +169,36 @@ export function evaluateCandidateForAutoInvite(
     };
   }
 
+  // Skip accounts that already joined another agency or are marked ineligible by TikTok
+  if (candidate.hasJoinedAgency) {
+    return {
+      action: 'skip',
+      skipCode: 'skipped_ineligible',
+      reason: 'Nhà sáng tạo đã thuộc đại lý khác',
+    };
+  }
+  if (candidate.inviteCheckStatus !== undefined && candidate.inviteCheckStatus !== 0) {
+    return {
+      action: 'skip',
+      skipCode: 'skipped_ineligible',
+      reason: `TikTok đánh dấu Không thể mời (InviteCheckStatus=${candidate.inviteCheckStatus})`,
+    };
+  }
+
   // Stage 2: Applied lead ("Đã đăng ký") -> Direct formal contract invite!
   if (candidate.isApplied) {
     return {
       action: 'invite',
       reason: 'Đã đăng ký gia nhập · Sẵn sàng gửi Lời mời thường (không cần mã 6 ký tự)',
+    };
+  }
+
+  // Never double-DM someone who is already in the "Đã liên hệ" tab and hasn't applied yet
+  if (candidate.sourceTab === 'contacted') {
+    return {
+      action: 'skip',
+      skipCode: 'already_processed',
+      reason: 'Đã liên hệ trước đó — chờ nhà sáng tạo bấm thẻ Đăng ký',
     };
   }
 
@@ -185,11 +210,18 @@ export function evaluateCandidateForAutoInvite(
       reason: 'Đang tắt tự động nhắn thẻ đăng ký cho nhóm Khám phá',
     };
   }
-  if (config.requireVideos && candidate.videos <= 0 && candidate.liveSessions30d <= 0) {
+  // NOTE: TikTok's List-View get_leads_v2 often returns Videos=0 even when the creator has videos & likes!
+  // A creator with likes > 0 definitively has published videos; only 0 videos + 0 likes + 0 LIVE is a blank account.
+  if (
+    config.requireVideos &&
+    candidate.videos <= 0 &&
+    candidate.likes <= 0 &&
+    candidate.liveSessions30d <= 0
+  ) {
     return {
       action: 'skip',
       skipCode: 'skipped_filter',
-      reason: 'Tài khoản trắng (0 video & 0 phiên LIVE)',
+      reason: 'Tài khoản trắng (0 video, 0 lượt thích & 0 phiên LIVE)',
     };
   }
   if (config.minFollowers > 0 && candidate.followers < config.minFollowers) {
@@ -209,7 +241,7 @@ export function evaluateCandidateForAutoInvite(
 
   return {
     action: 'outreach',
-    reason: `Khám phá đạt chuẩn (${candidate.videos} video · ${candidate.followers.toLocaleString('vi-VN')} FL) · Gửi thẻ Đăng ký qua IM`,
+    reason: `Khám phá đạt chuẩn (${candidate.followers.toLocaleString('vi-VN')} FL · ${candidate.likes.toLocaleString('vi-VN')} thích) · Gửi thẻ Đăng ký qua IM`,
   };
 }
 
@@ -231,6 +263,7 @@ export function rankRecruiterCandidates(
     if (b.diamonds30d !== a.diamonds30d) return b.diamonds30d - a.diamonds30d;
     if (b.liveSessions30d !== a.liveSessions30d) return b.liveSessions30d - a.liveSessions30d;
     if (b.videos !== a.videos) return b.videos - a.videos;
+    if (b.likes !== a.likes) return b.likes - a.likes;
     return b.followers - a.followers;
   });
 }

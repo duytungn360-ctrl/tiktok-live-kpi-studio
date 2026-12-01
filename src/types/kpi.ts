@@ -446,6 +446,9 @@ export interface RecruiterLeadCandidate {
   userId?: string;
   nickname?: string;
   ownerAgentName?: string;
+  sourceTab?: 'owned' | 'contacted' | 'unassigned';
+  inviteCheckStatus?: number; // 0 = eligible / applied; non-zero = "Không thể mời"
+  hasJoinedAgency?: boolean;
   isApplied: boolean; // true = "Đã đăng ký", false = "Khám phá nhà sáng tạo"
   followers: number;
   likes: number;
@@ -509,6 +512,7 @@ export interface RecruiterRunLog {
   skippedPremiumCount: number;
   newlyAccepted: string[];
   trialStuck: string[];
+  failedDetails?: Array<{ username: string; reason: string }>;
   message: string;
 }
 

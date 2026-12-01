@@ -948,6 +948,7 @@ async function executeAutoRecruiterRun(
       skippedPremiumCount: res.skippedPremium.length,
       newlyAccepted: relDiff.newlyAccepted.map((x) => x.username),
       trialStuck: relDiff.newlyTrialStuck.map((x) => x.username),
+      failedDetails: res.failedUsernames.slice(0, 10),
       message: res.message,
     };
 

@@ -45,9 +45,14 @@ function parseNumericIndicator(obj: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function ingestLeadsResponse(
   json: Record<string, unknown>,
-  map: Map<string, RecruiterLeadCandidate>
+  map: Map<string, RecruiterLeadCandidate>,
+  fallbackTab: 'owned' | 'contacted' | 'unassigned'
 ) {
   const data = (json.data as Record<string, unknown>) || json;
   const baseMap = (data.HostBaseInfoMap as Record<string, Record<string, unknown>>) || {};
@@ -77,8 +82,19 @@ function ingestLeadsResponse(
       liveDurationSec > 300 ? Math.round((liveDurationSec / 3600) * 100) / 100 : liveDurationSec;
     const isApplied = Boolean(item.IsApplied);
     const invType = Number(authData.InvitationType ?? 0);
+    const leadStage = Number(item.LeadStage ?? 0);
+    const inviteCheckStatus =
+      item.InviteCheckStatus !== undefined ? Number(item.InviteCheckStatus) : undefined;
+    const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
     const ownerObj = (item.Owner as Record<string, unknown>) || {};
     const ownerAgentName = String(ownerObj.AgentName || '').trim();
+
+    let sourceTab: 'owned' | 'contacted' | 'unassigned' = fallbackTab;
+    if (leadStage === 2) {
+      sourceTab = 'contacted';
+    } else if (leadStage === 1) {
+      sourceTab = ownerAgentName ? 'owned' : 'unassigned';
+    }
 
     const prev = map.get(key);
     map.set(key, {
@@ -86,6 +102,10 @@ function ingestLeadsResponse(
       userId: hostId || prev?.userId,
       nickname: String(userObj.nickname || prev?.nickname || username),
       ownerAgentName: ownerAgentName || prev?.ownerAgentName,
+      sourceTab: prev?.sourceTab === 'contacted' ? 'contacted' : sourceTab,
+      inviteCheckStatus:
+        inviteCheckStatus !== undefined ? inviteCheckStatus : prev?.inviteCheckStatus,
+      hasJoinedAgency: hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
       isApplied: isApplied || Boolean(prev?.isApplied),
       followers: Math.max(followers, prev?.followers ?? 0),
       likes: Math.max(likes, prev?.likes ?? 0),
@@ -100,23 +120,80 @@ function ingestLeadsResponse(
 }
 
 async function ensureListViewOnScoutPage(page: Page) {
-  await page
-    .evaluate(() => {
-      // Turn off autoplay if toggle exists, and prefer compact table/list view if available
-      const buttons = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"]'));
-      const listToggle = buttons.find((el) => {
-        const al = (el.getAttribute('aria-label') || el.getAttribute('data-id') || '').toLowerCase();
-        return al.includes('list') || al.includes('table');
-      });
-      if (listToggle) (listToggle as HTMLElement).click();
-    })
-    .catch(() => {});
-  await page.waitForTimeout(800);
+  // Verified live selector: Semi Design button-radio group (label.nth(0)=Card, label.nth(1)=List)
+  const listLabel = page.locator('div[data-id="switch-display-mode"] label').nth(1);
+  if ((await listLabel.count()) > 0) {
+    const cls = (await listLabel.getAttribute('class').catch(() => '')) || '';
+    if (!cls.includes('semi-radio-checked')) {
+      await listLabel.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1600);
+    }
+  }
+}
+
+async function clearSearchOnScoutPage(page: Page) {
+  const input = page
+    .locator('input[placeholder*="Tên người dùng" i], input[placeholder*="username" i]')
+    .first();
+  if ((await input.count()) === 0) return;
+  const val = await input.inputValue().catch(() => '');
+  if (val.trim()) {
+    await input.click({ force: true }).catch(() => {});
+    await input.fill('').catch(() => {});
+    await input.press('Enter').catch(() => {});
+    await page.waitForTimeout(1000);
+  }
+}
+
+async function navigateToScoutTab(
+  page: Page,
+  tab: 'owned' | 'contacted' | 'unassigned'
+): Promise<void> {
+  await clearSearchOnScoutPage(page);
+  if (tab === 'contacted') {
+    const t = page.getByRole('tab', { name: /Đã liên hệ/i }).first();
+    if ((await t.count()) > 0) {
+      await t.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1800);
+    }
+    return;
+  }
+
+  const reviewTab = page.getByRole('tab', { name: /Cần đánh giá/i }).first();
+  if ((await reviewTab.count()) > 0) {
+    const sel = await reviewTab.getAttribute('aria-selected').catch(() => '');
+    if (sel !== 'true') {
+      await reviewTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+  }
+
+  const subTab = page
+    .getByRole('tab', { name: tab === 'owned' ? /Đã sở hữu/i : /Chưa chỉ định/i })
+    .first();
+  if ((await subTab.count()) > 0) {
+    const sel = await subTab.getAttribute('aria-selected').catch(() => '');
+    if (sel !== 'true') {
+      await subTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1800);
+    }
+  }
+}
+
+function findCreatorRow(page: Page, username: string) {
+  return page
+    .locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]')
+    .filter({ hasText: new RegExp(escapeRegex(username), 'i') })
+    .first();
 }
 
 async function searchCreatorOnScoutPage(page: Page, username: string) {
+  // If row is already visible on the current tab (e.g. Đã sở hữu has 4 rows, Đã liên hệ has 5 rows), skip typing!
+  if ((await findCreatorRow(page, username).count()) > 0) {
+    return true;
+  }
   const input = page
-    .locator('input[placeholder*="Tên người dùng"], input[placeholder*="username" i]')
+    .locator('input[placeholder*="Tên người dùng" i], input[placeholder*="username" i]')
     .first();
   if ((await input.count()) === 0) return false;
   await input.click({ force: true }).catch(() => {});
@@ -124,7 +201,7 @@ async function searchCreatorOnScoutPage(page: Page, username: string) {
   await page.waitForTimeout(200);
   await input.fill(username);
   await input.press('Enter').catch(() => {});
-  await page.waitForTimeout(2200);
+  await page.waitForTimeout(2400);
   return true;
 }
 
@@ -164,13 +241,12 @@ async function assignLeadToAgent(params: {
     return { assigned: false, reason: `Đã thuộc sở hữu ${candidate.ownerAgentName}` };
   }
 
-  const row = page
-    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
-    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
-    .first();
+  const row = findCreatorRow(page, candidate.username);
   if ((await row.count()) === 0) return { assigned: false, reason: 'Không thấy dòng để chỉ định' };
 
-  const assignBtn = row.locator('button').filter({ hasText: /^Chỉ định$/i }).first();
+  const assignBtn = row
+    .locator('button[data-id="assign-lead"], button:has-text("Chỉ định")')
+    .first();
   if ((await assignBtn.count()) === 0 || !(await assignBtn.isVisible().catch(() => false))) {
     return { assigned: false, reason: 'Không có nút Chỉ định trên dòng' };
   }
@@ -178,7 +254,7 @@ async function assignLeadToAgent(params: {
   await assignBtn.click({ force: true });
   await page.waitForTimeout(900);
 
-  const modal = page.locator('div.semi-modal-wrap.semi-modal-wrap-center').first();
+  const modal = page.locator('div.semi-modal-wrap.semi-modal-wrap-center, div.semi-modal-wrap').first();
   if ((await modal.count()) === 0) {
     return { assigned: false, reason: 'Không mở được hộp thoại Chọn một đại diện mới' };
   }
@@ -256,64 +332,76 @@ async function processAppliedLeadFormalInvite(params: {
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: 'auth_required', reason: authBefore };
 
+  // Navigate to the exact tab where this Applied lead lives ("Đã liên hệ" / "Đã sở hữu" / "Chưa chỉ định")
+  await navigateToScoutTab(page, candidate.sourceTab || 'owned');
+
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
 
-  // Step 0: Auto-assign unassigned lead to samedia2312@gmail.com first (if configured)
+  // If still not found on primary tab, try the alternate Applied tab cleanly
+  if ((await findCreatorRow(page, candidate.username).count()) === 0) {
+    const altTab = candidate.sourceTab === 'contacted' ? 'owned' : 'contacted';
+    await navigateToScoutTab(page, altTab);
+    await searchCreatorOnScoutPage(page, candidate.username);
+  }
+
+  // Step 0: Auto-assign unassigned lead to samedia2312@gmail.com first (if configured & not already owned)
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
   if (assignRes.assigned && !dryRun) {
-    // Assigned lead moves from "Chưa chỉ định" -> "Đã sở hữu"; re-locate cleanly if row moved!
-    const stillVisible = await page
-      .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
-      .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
-      .count();
-    if (stillVisible === 0) {
-      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-      if ((await ownedTab.count()) > 0) {
-        await ownedTab.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(1500);
-        await searchCreatorOnScoutPage(page, candidate.username);
-      }
+    if ((await findCreatorRow(page, candidate.username).count()) === 0) {
+      await navigateToScoutTab(page, 'owned');
+      await searchCreatorOnScoutPage(page, candidate.username);
     }
   }
 
-  // Open creator detail drawer ("Xem chi tiết" via "..." menu or clicking creator row)
   let openedInviteWizard = false;
-
-  // Try clicking "..." menu on matching row -> "Xem chi tiết" -> "+ Mời"
-  const row = page
-    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
-    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
-    .first();
+  const row = findCreatorRow(page, candidate.username);
 
   if ((await row.count()) === 0) {
-    return { outcome: 'failed', reason: `Không thấy dòng @${candidate.username} sau khi tìm kiếm` };
+    return { outcome: 'failed', reason: `Không thấy dòng @${candidate.username} trên tab ${candidate.sourceTab || 'owned'}` };
   }
 
-  // Click "..." or direct "Mời" button if present on row/card
-  const directInviteBtn = row.locator('button').filter({ hasText: /^\+?\s*Mời$/i }).first();
-  if ((await directInviteBtn.count()) > 0 && (await directInviteBtn.isVisible().catch(() => false))) {
+  // 1. Direct "Mời" button (present directly on "Đã liên hệ" rows via data-id="send-invitation"!)
+  const directInviteBtn = row
+    .locator('button[data-id="send-invitation"], button:has-text("Mời")')
+    .first();
+  const directEnabled =
+    (await directInviteBtn.count()) > 0 &&
+    (await directInviteBtn.isVisible().catch(() => false)) &&
+    (await directInviteBtn.getAttribute('aria-disabled').catch(() => 'false')) !== 'true' &&
+    !(await directInviteBtn.isDisabled().catch(() => true));
+
+  if (directEnabled) {
     latestBatchCheckRef.data = null;
     await directInviteBtn.click({ force: true });
-    await page.waitForTimeout(2200);
+    await page.waitForTimeout(2400);
     openedInviteWizard = true;
   } else {
-    // Open "..." menu -> "Xem chi tiết" -> "+ Mời"
-    const moreBtn = row.locator('button').filter({ hasText: /\.\.\.|⋯|⋮/ }).first();
+    // 2. Open "..." menu (verified icon-only data-id="dropItem-more") -> "Xem chi tiết" -> "+ Mời"
+    const moreBtn = row.locator('button[data-id="dropItem-more"]').first();
+    let drawerOpened = false;
     if ((await moreBtn.count()) > 0) {
       await moreBtn.click({ force: true });
-      await page.waitForTimeout(600);
+      await page.waitForTimeout(700);
       const detailMenu = page
         .locator('[role="menuitem"], .semi-dropdown-item, li')
         .filter({ hasText: /Xem chi tiết/i })
         .first();
       if ((await detailMenu.count()) > 0) {
         await detailMenu.click({ force: true });
-        await page.waitForTimeout(1600);
+        await page.waitForTimeout(1800);
+        drawerOpened = true;
       }
-    } else {
-      await row.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(1500);
+    }
+    if (!drawerOpened) {
+      // Fallback: click creator-info cell which opens the creator side-sheet
+      const infoEl = row.locator('div[data-id="creator-info"]').first();
+      if ((await infoEl.count()) > 0) {
+        await infoEl.click({ force: true }).catch(() => {});
+      } else {
+        await row.click({ force: true }).catch(() => {});
+      }
+      await page.waitForTimeout(1800);
     }
 
     const drawerInviteBtn = page
@@ -382,17 +470,21 @@ async function processAppliedLeadFormalInvite(params: {
     return { outcome: 'skipped_premium', reason: 'Giao diện hiển thị Lời mời cao cấp — đã chặn an toàn' };
   }
 
-  // Click row "Mời" button inside Step 1 table
-  const step1InviteBtn = page
-    .locator('table tbody tr button, [role="dialog"] table button')
-    .filter({ hasText: /^Mời$/i })
-    .first();
+  // Click row "Mời" button strictly INSIDE the "Mời nhà sáng tạo" dialog (never background table!)
+  const inviteDialog = page
+    .locator('[role="dialog"], .semi-modal, .semi-sidesheet')
+    .filter({ hasText: /Mời nhà sáng tạo|Chọn nhà sáng tạo để mời/i })
+    .last();
+  const step1InviteBtn =
+    (await inviteDialog.count()) > 0
+      ? inviteDialog.locator('button').filter({ hasText: /^Mời$/i }).first()
+      : page.locator('[role="dialog"] button, .semi-modal button').filter({ hasText: /^Mời$/i }).last();
   if ((await step1InviteBtn.count()) === 0) {
     await closeAnyModal(page);
-    return { outcome: 'failed', reason: 'Không thấy nút Mời trên dòng Bước 1' };
+    return { outcome: 'failed', reason: 'Không thấy nút Mời trong hộp thoại Bước 1' };
   }
   await step1InviteBtn.click({ force: true });
-  await page.waitForTimeout(1400);
+  await page.waitForTimeout(1500);
 
   // Handle Trial LIVE Challenge modal ("Không đủ lịch sử phát lại" -> "Tiếp tục mời")
   const continueTrialBtn = page.locator('button').filter({ hasText: /Tiếp tục mời/i }).first();
@@ -534,56 +626,69 @@ async function processDiscoveryLeadOutreach(params: {
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: 'auth_required', reason: authBefore };
 
+  // Navigate to the exact tab where this Discovery lead lives ("Đã sở hữu" or "Chưa chỉ định")
+  await navigateToScoutTab(page, candidate.sourceTab || 'unassigned');
+
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
 
   // Step 0: Auto-assign unassigned Discovery lead to samedia2312@gmail.com before sending IM card!
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
   if (assignRes.assigned && !dryRun) {
-    const stillVisible = await page
-      .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
-      .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
-      .count();
-    if (stillVisible === 0) {
-      const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-      if ((await ownedTab.count()) > 0) {
-        await ownedTab.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(1500);
-        await searchCreatorOnScoutPage(page, candidate.username);
-      }
+    if ((await findCreatorRow(page, candidate.username).count()) === 0) {
+      await navigateToScoutTab(page, 'owned');
+      await searchCreatorOnScoutPage(page, candidate.username);
     }
   }
 
-  const row = page
-    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
-    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
-    .first();
+  const row = findCreatorRow(page, candidate.username);
 
   if ((await row.count()) === 0) {
     return { outcome: 'failed', reason: `Không thấy @${candidate.username} trên danh sách` };
   }
 
-  // Find "Trò chuyện" button on the row (or inside "Xem chi tiết")
-  let chatBtn = row.locator('button').filter({ hasText: /Trò chuyện/i }).first();
+  // Verified live selector: works in BOTH List View ("Trò chuyện") AND Card View (icon-only)!
+  let chatBtn = row.locator('button[data-id="send-message"]').first();
   if ((await chatBtn.count()) === 0) {
-    await row.click({ force: true }).catch(() => {});
-    await page.waitForTimeout(1200);
-    chatBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /Trò chuyện/i }).first();
+    chatBtn = row.locator('button').filter({ hasText: /Trò chuyện/i }).first();
+  }
+  if ((await chatBtn.count()) === 0) {
+    const infoEl = row.locator('div[data-id="creator-info"]').first();
+    if ((await infoEl.count()) > 0) {
+      await infoEl.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1400);
+    }
+    chatBtn = page
+      .locator('.semi-sidesheet button[data-id="send-message"], .semi-sidesheet button:has-text("Trò chuyện"), [role="dialog"] button:has-text("Trò chuyện")')
+      .first();
   }
   if ((await chatBtn.count()) === 0) {
     await closeAnyModal(page);
     return { outcome: 'failed', reason: 'Không tìm thấy nút Trò chuyện' };
   }
 
-  // Click "Trò chuyện" and capture newly opened IM tab
-  const [imPage] = await Promise.all([
-    context.waitForEvent('page', { timeout: 15_000 }).catch(() => null),
+  // Click "Trò chuyện" — handles BOTH new-tab IM (/instant-messages) AND same-tab navigation!
+  const [popupPage] = await Promise.all([
+    context.waitForEvent('page', { timeout: 10_000 }).catch(() => null),
     chatBtn.click({ force: true }),
   ]);
 
+  let imPage: Page | null = popupPage;
+  let openedInSameTab = false;
+  if (!imPage) {
+    await page.waitForTimeout(2500);
+    if (
+      page.url().includes('/instant-messages') ||
+      (await page.locator('textarea.semi-input-textarea, div[data-id="backstage_IM_input_extension_invitation_card"]').count()) > 0
+    ) {
+      imPage = page;
+      openedInSameTab = true;
+    }
+  }
+
   if (!imPage) {
     await closeAnyModal(page);
-    return { outcome: 'failed', reason: 'Không mở được tab Tin nhắn tức thì (IM)' };
+    return { outcome: 'failed', reason: 'Không mở được khung Tin nhắn tức thì (IM)' };
   }
 
   try {
@@ -660,7 +765,18 @@ async function processDiscoveryLeadOutreach(params: {
       reason: 'Đã nhắn lời chào & gửi thẻ "Đăng ký gia nhập Đại lý" qua IM thành công',
     };
   } finally {
-    await imPage.close().catch(() => {});
+    if (!openedInSameTab && imPage !== page) {
+      await imPage.close().catch(() => {});
+    } else if (openedInSameTab && !page.url().includes('/scout-creators')) {
+      await page
+        .goto('https://live-backstage.tiktok.com/portal/anchor/scout-creators', {
+          waitUntil: 'domcontentloaded',
+          timeout: 30_000,
+        })
+        .catch(() => {});
+      await page.waitForTimeout(3000);
+      await ensureListViewOnScoutPage(page);
+    }
     await closeAnyModal(page);
   }
 }
@@ -708,6 +824,7 @@ export async function runAutoRecruiterWorker(params: {
     const leadMap = new Map<string, RecruiterLeadCandidate>();
     const latestBatchCheckRef: { data: Record<string, unknown> | null } = { data: null };
     let premiumRemainingCount: number | null = recruiterState.premiumRemainingCount;
+    let currentCaptureTab: 'owned' | 'contacted' | 'unassigned' = 'unassigned';
 
     page.on('response', async (res) => {
       try {
@@ -715,7 +832,7 @@ export async function runAutoRecruiterWorker(params: {
         if (res.status() !== 200) return;
         if (url.includes('/host_recruitment/lead/get_leads_v2')) {
           const json = (await res.json()) as Record<string, unknown>;
-          ingestLeadsResponse(json, leadMap);
+          ingestLeadsResponse(json, leadMap, currentCaptureTab);
         } else if (url.includes('/union_invite/batch_check_anchor')) {
           const json = (await res.json()) as { data?: Record<string, unknown> };
           latestBatchCheckRef.data = json.data || (json as unknown as Record<string, unknown>);
@@ -748,31 +865,17 @@ export async function runAutoRecruiterWorker(params: {
 
     await ensureListViewOnScoutPage(page);
 
-    // Click "Đã sở hữu" tab to capture any Applied ("Đã đăng ký") leads first!
-    const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
-    if ((await ownedTab.count()) > 0) {
-      await ownedTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2200);
-    }
+    // Capture "Đã sở hữu" tab first (contains assigned Discovery leads + Applied leads like @thanhtrconth1)
+    currentCaptureTab = 'owned';
+    await navigateToScoutTab(page, 'owned');
 
-    // Click "Đã liên hệ" tab too (creators who registered via QR/IM link move here with tag "Đã đăng ký"!)
-    const contactedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã liên hệ/i }).first();
-    if ((await contactedTab.count()) > 0) {
-      await contactedTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2200);
-    }
+    // Capture "Đã liên hệ" tab too (contains Applied leads like @kim_chi1602 with direct Mời button!)
+    currentCaptureTab = 'contacted';
+    await navigateToScoutTab(page, 'contacted');
 
     // Return to "Cần đánh giá" -> "Chưa chỉ định" and paginate first 3 pages (~30 freshest leads)
-    const reviewTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Cần đánh giá/i }).first();
-    if ((await reviewTab.count()) > 0) {
-      await reviewTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(1800);
-    }
-    const unassignedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
-    if ((await unassignedTab.count()) > 0) {
-      await unassignedTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(2200);
-    }
+    currentCaptureTab = 'unassigned';
+    await navigateToScoutTab(page, 'unassigned');
     for (let p = 2; p <= 3; p++) {
       const nextPg = page.locator(`li[aria-label="Page ${p}"]`).first();
       if ((await nextPg.count()) === 0) break;
@@ -789,6 +892,9 @@ export async function runAutoRecruiterWorker(params: {
     const allLeads = rankRecruiterCandidates(
       Array.from(leadMap.values()),
       recruiterConfig.prioritizeAppliedLeads
+    );
+    console.log(
+      `[RECRUITER] Quét được ${allLeads.length} hồ sơ (Đã đăng ký: ${allLeads.filter((l) => l.isApplied).length}, Đã sở hữu: ${allLeads.filter((l) => l.sourceTab === 'owned').length}, Chưa chỉ định: ${allLeads.filter((l) => l.sourceTab === 'unassigned').length})`
     );
 
     // Filter leads deterministically via recruiterEngine
@@ -846,6 +952,9 @@ export async function runAutoRecruiterWorker(params: {
         dryRun,
         latestBatchCheckRef,
       });
+      console.log(
+        `[RECRUITER] Stage 2 @${candidate.username} (${candidate.sourceTab}): ${res.outcome} — ${res.reason}`
+      );
 
       if (res.outcome === 'auth_required') {
         return {
@@ -885,13 +994,6 @@ export async function runAutoRecruiterWorker(params: {
 
     // 3. Execute Stage 1 (Discovery leads -> Polite IM + Official "Đăng ký gia nhập Đại lý" card!)
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
-      // Make sure we are back on "Chưa chỉ định" tab for discovery leads
-      const uTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
-      if ((await uTab.count()) > 0) {
-        await uTab.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(1500);
-      }
-
       // In dryRun, cap live IM tab opens to 1 verification probe so dry-run stays super fast (<25s),
       // while reporting ALL filtered candidates in outreachedUsernames preview!
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
@@ -910,6 +1012,9 @@ export async function runAutoRecruiterWorker(params: {
           config: recruiterConfig,
           dryRun,
         });
+        console.log(
+          `[RECRUITER] Stage 1 @${candidate.username} (${candidate.sourceTab}): ${res.outcome} — ${res.reason}`
+        );
         if (res.outcome === 'auth_required') {
           return {
             status: 'auth_required',
@@ -976,9 +1081,17 @@ export async function runAutoRecruiterWorker(params: {
       // non-fatal relation scan error
     }
 
+    const failHint =
+      failedUsernames.length > 0
+        ? ` | Chi tiết bỏ qua (${failedUsernames.length}): ${failedUsernames
+            .slice(0, 3)
+            .map((f) => `@${f.username} (${f.reason})`)
+            .join('; ')}`
+        : '';
+
     const summaryText = dryRun
-      ? `Chạy thử thành công: quét ${allLeads.length} hồ sơ → sẵn sàng mời chính thức ${invitedUsernames.length} bạn Đã đăng ký & gửi thẻ đăng ký ${outreachedUsernames.length} bạn Khám phá (chưa gửi thật).`
-      : `Hoàn tất đợt tuyển dụng: đã gửi ${invitedUsernames.length} Lời mời HĐ ${recruiterConfig.contractYears} năm & ${outreachedUsernames.length} thẻ Đăng ký qua IM (quét ${allLeads.length} hồ sơ, giữ lại ${skippedPremium.length} ứng viên Cao cấp).`;
+      ? `Chạy thử thành công: quét ${allLeads.length} hồ sơ (${toInviteStage2.length} Đã đăng ký, ${toOutreachStage1.length} Khám phá đạt chuẩn) → sẵn sàng mời chính thức ${invitedUsernames.length} bạn & gửi thẻ IM ${outreachedUsernames.length} bạn (chưa gửi thật).${failHint}`
+      : `Hoàn tất đợt tuyển dụng: đã gửi ${invitedUsernames.length} Lời mời HĐ ${recruiterConfig.contractYears} năm & ${outreachedUsernames.length} thẻ Đăng ký qua IM (quét ${allLeads.length} hồ sơ, giữ lại ${skippedPremium.length} ứng viên Cao cấp).${failHint}`;
 
     return {
       status: 'ok',

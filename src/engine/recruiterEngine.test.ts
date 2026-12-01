@@ -101,7 +101,7 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     expect(risky.action).toBe('skip');
     expect(risky.skipCode).toBe('skipped_risk');
 
-    // 4. Empty discovery account (0 videos & 0 live sessions) -> FILTERED when requireVideos = true
+    // 4. Empty discovery account (0 videos, 0 likes & 0 live sessions) -> FILTERED when requireVideos = true
     const emptyAcc = evaluateCandidateForAutoInvite(
       {
         username: 'empty_user',
@@ -120,6 +120,64 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     );
     expect(emptyAcc.action).toBe('skip');
     expect(emptyAcc.skipCode).toBe('skipped_filter');
+
+    // 4b. Real TikTok List-View Discovery lead where API returns Videos=0 but Likes>0 -> MUST PASS Stage 1!
+    const realListViewLead = evaluateCandidateForAutoInvite(
+      {
+        username: 'laivo072',
+        sourceTab: 'owned',
+        isApplied: false,
+        inviteCheckStatus: 0,
+        followers: 1427,
+        likes: 5578,
+        videos: 0,
+        diamonds30d: 0,
+        liveSessions30d: 0,
+        liveHours30d: 0,
+      },
+      cfg,
+      state
+    );
+    expect(realListViewLead.action).toBe('outreach');
+
+    // 4c. Lead already on "Đã liên hệ" tab who has NOT applied yet -> DO NOT double-DM!
+    const alreadyContacted = evaluateCandidateForAutoInvite(
+      {
+        username: 'damme_123',
+        sourceTab: 'contacted',
+        isApplied: false,
+        inviteCheckStatus: 0,
+        followers: 5720,
+        likes: 185,
+        videos: 0,
+        diamonds30d: 0,
+        liveSessions30d: 0,
+        liveHours30d: 0,
+      },
+      cfg,
+      state
+    );
+    expect(alreadyContacted.action).toBe('skip');
+    expect(alreadyContacted.skipCode).toBe('already_processed');
+
+    // 4d. Lead on "Đã liên hệ" tab who HAS applied ("Đã đăng ký", e.g. @kim_chi1602) -> MUST INVITE!
+    const contactedApplied = evaluateCandidateForAutoInvite(
+      {
+        username: 'kim_chi1602',
+        sourceTab: 'contacted',
+        isApplied: true,
+        inviteCheckStatus: 0,
+        followers: 853,
+        likes: 6280,
+        videos: 0,
+        diamonds30d: 1000,
+        liveSessions30d: 25,
+        liveHours30d: 14.5,
+      },
+      cfg,
+      state
+    );
+    expect(contactedApplied.action).toBe('invite');
 
     // 5. Applied lead with 0 videos -> STILL INVITED because creator actively applied!
     const applied = evaluateCandidateForAutoInvite(
