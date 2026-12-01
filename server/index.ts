@@ -1269,7 +1269,7 @@ async function runChromeSchedulerTick() {
           try {
             const out = await withHardTimeout(
               executeAutoRecruiterRun('auto_schedule', { slotLabel: dueSlot }),
-              360_000,
+              900_000,
               'Tự động mời nhà sáng tạo'
             );
             console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);

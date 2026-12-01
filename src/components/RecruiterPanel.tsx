@@ -272,7 +272,7 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
       )}
 
       {/* Configuration Grid */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
         <label className="space-y-1">
           <span className="text-slate-400">Thời hạn hợp đồng quản lý</span>
           <select
@@ -317,12 +317,27 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
         </label>
 
         <label className="space-y-1">
+          <span className="text-slate-400">Tối đa mỗi đợt (gợi ý 3–4)</span>
+          <input
+            type="number"
+            min={1}
+            max={10}
+            value={config.maxOutreachPerRun}
+            onChange={(e) => {
+              const v = Math.max(1, Math.min(10, Number(e.target.value) || 4));
+              setConfig({ ...config, maxInvitesPerRun: v, maxOutreachPerRun: v });
+            }}
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+          />
+        </label>
+
+        <label className="space-y-1">
           <span className="text-slate-400">Khung giờ rảnh tự chạy (VN)</span>
           <input
             type="text"
             value={scheduleInput}
             onChange={(e) => setScheduleInput(e.target.value)}
-            placeholder="10:00, 14:30, 19:30"
+            placeholder="09:30, 13:30, 16:30, 20:30"
             className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
           />
         </label>

@@ -1,4 +1,4 @@
-import type { BrowserContext, Page } from 'playwright-core';
+import type { BrowserContext, Locator, Page } from 'playwright-core';
 import {
   evaluateCandidateForAutoInvite,
   rankRecruiterCandidates,
@@ -34,6 +34,45 @@ export interface RecruiterWorkerOutcome {
 
 function randomDelayMs(minMs: number, maxMs: number): number {
   return Math.floor(minMs + Math.random() * Math.max(100, maxMs - minMs));
+}
+
+async function politePause(page: Page, minMs: number, maxMs: number): Promise<void> {
+  await page.waitForTimeout(randomDelayMs(minMs, maxMs));
+}
+
+async function politeClick(
+  locator: Locator,
+  page: Page,
+  afterMinMs = 1100,
+  afterMaxMs = 2100
+): Promise<void> {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  await politePause(page, 450, 950);
+  try {
+    await locator.click({ timeout: 6000 });
+  } catch {
+    await locator.click({ force: true });
+  }
+  await politePause(page, afterMinMs, afterMaxMs);
+}
+
+async function politeType(
+  locator: Locator,
+  page: Page,
+  text: string,
+  perCharDelayMs = 65
+): Promise<void> {
+  await locator.scrollIntoViewIfNeeded().catch(() => {});
+  await politePause(page, 400, 800);
+  try {
+    await locator.click({ timeout: 5000 });
+  } catch {
+    await locator.click({ force: true });
+  }
+  await locator.fill('');
+  await politePause(page, 300, 600);
+  await locator.pressSequentially(text, { delay: perCharDelayMs });
+  await politePause(page, 800, 1400);
 }
 
 function parseNumericIndicator(obj: unknown): number {
@@ -125,8 +164,7 @@ async function ensureListViewOnScoutPage(page: Page) {
   if ((await listLabel.count()) > 0) {
     const cls = (await listLabel.getAttribute('class').catch(() => '')) || '';
     if (!cls.includes('semi-radio-checked')) {
-      await listLabel.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(1600);
+      await politeClick(listLabel, page, 2200, 3400);
     }
   }
 }
@@ -138,10 +176,10 @@ async function clearSearchOnScoutPage(page: Page) {
   if ((await input.count()) === 0) return;
   const val = await input.inputValue().catch(() => '');
   if (val.trim()) {
-    await input.click({ force: true }).catch(() => {});
+    await politeClick(input, page, 350, 650);
     await input.fill('').catch(() => {});
     await input.press('Enter').catch(() => {});
-    await page.waitForTimeout(1000);
+    await politePause(page, 1800, 2800);
   }
 }
 
@@ -155,8 +193,7 @@ async function navigateToScoutTab(
     if ((await t.count()) > 0) {
       const sel = await t.getAttribute('aria-selected').catch(() => '');
       if (sel !== 'true') {
-        await t.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(randomDelayMs(2600, 3800));
+        await politeClick(t, page, 3500, 5200);
       }
     }
     return;
@@ -166,8 +203,7 @@ async function navigateToScoutTab(
   if ((await reviewTab.count()) > 0) {
     const sel = await reviewTab.getAttribute('aria-selected').catch(() => '');
     if (sel !== 'true') {
-      await reviewTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(randomDelayMs(1800, 2600));
+      await politeClick(reviewTab, page, 2500, 3800);
     }
   }
 
@@ -177,8 +213,7 @@ async function navigateToScoutTab(
   if ((await subTab.count()) > 0) {
     const sel = await subTab.getAttribute('aria-selected').catch(() => '');
     if (sel !== 'true') {
-      await subTab.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(randomDelayMs(2600, 3800));
+      await politeClick(subTab, page, 3500, 5200);
     }
   }
 }
@@ -193,18 +228,16 @@ function findCreatorRow(page: Page, username: string) {
 async function searchCreatorOnScoutPage(page: Page, username: string) {
   // If row is already visible on the current tab (e.g. Đã sở hữu has 4 rows, Đã liên hệ has 5 rows), skip typing!
   if ((await findCreatorRow(page, username).count()) > 0) {
+    await politePause(page, 900, 1600);
     return true;
   }
   const input = page
     .locator('input[placeholder*="Tên người dùng" i], input[placeholder*="username" i]')
     .first();
   if ((await input.count()) === 0) return false;
-  await input.click({ force: true }).catch(() => {});
-  await input.fill('');
-  await page.waitForTimeout(200);
-  await input.fill(username);
+  await politeType(input, page, username, 75);
   await input.press('Enter').catch(() => {});
-  await page.waitForTimeout(2400);
+  await politePause(page, 3000, 4400);
   return true;
 }
 
@@ -254,8 +287,7 @@ async function assignLeadToAgent(params: {
     return { assigned: false, reason: 'Không có nút Chỉ định trên dòng' };
   }
 
-  await assignBtn.click({ force: true });
-  await page.waitForTimeout(900);
+  await politeClick(assignBtn, page, 1400, 2200);
 
   const modal = page.locator('div.semi-modal-wrap.semi-modal-wrap-center, div.semi-modal-wrap').first();
   if ((await modal.count()) === 0) {
@@ -267,8 +299,7 @@ async function assignLeadToAgent(params: {
     await closeAnyModal(page);
     return { assigned: false, reason: 'Không thấy ô Chọn đại diện' };
   }
-  await selectTrigger.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(selectTrigger, page, 900, 1500);
 
   const option = page
     .locator('[role="option"].semi-select-option')
@@ -285,8 +316,7 @@ async function assignLeadToAgent(params: {
     return { assigned: false, reason: `Không tìm thấy đại diện "${targetAgent}" trong danh sách` };
   }
 
-  await chosenOpt.click({ force: true });
-  await page.waitForTimeout(500);
+  await politeClick(chosenOpt, page, 1000, 1700);
 
   const confirmBtn = modal
     .locator('.semi-modal-footer button')
@@ -299,17 +329,15 @@ async function assignLeadToAgent(params: {
 
   if (dryRun) {
     if ((await cancelBtn.count()) > 0) {
-      await cancelBtn.click({ force: true }).catch(() => {});
+      await politeClick(cancelBtn, page, 700, 1200);
     } else {
       await closeAnyModal(page);
     }
-    await page.waitForTimeout(400);
     return { assigned: true, reason: `DRY-RUN OK: Sẵn sàng phân bổ cho ${targetAgent}` };
   }
 
   if ((await confirmBtn.count()) > 0 && !(await confirmBtn.isDisabled().catch(() => true))) {
-    await confirmBtn.click({ force: true });
-    await page.waitForTimeout(1600);
+    await politeClick(confirmBtn, page, 2600, 3800);
     return { assigned: true, reason: `Đã phân bổ ứng viên về ${targetAgent}` };
   }
 
@@ -486,8 +514,7 @@ async function processAppliedLeadFormalInvite(params: {
     await closeAnyModal(page);
     return { outcome: 'failed', reason: 'Không thấy nút Mời trong hộp thoại Bước 1' };
   }
-  await step1InviteBtn.click({ force: true });
-  await page.waitForTimeout(1500);
+  await politeClick(step1InviteBtn, page, 2000, 3200);
 
   // Handle Trial LIVE Challenge modal ("Không đủ lịch sử phát lại" -> "Tiếp tục mời")
   const continueTrialBtn = page.locator('button').filter({ hasText: /Tiếp tục mời/i }).first();
@@ -496,8 +523,7 @@ async function processAppliedLeadFormalInvite(params: {
       await closeAnyModal(page);
       return { outcome: 'failed', reason: 'Bỏ qua vì thiếu lịch sử phát lại (theo cấu hình)' };
     }
-    await continueTrialBtn.click({ force: true });
-    await page.waitForTimeout(1600);
+    await politeClick(continueTrialBtn, page, 2000, 3200);
   }
 
   // Confirm we reached Step 2 ("Chỉnh sửa lời mời") and there is NO required InviteCode!
@@ -520,25 +546,22 @@ async function processAppliedLeadFormalInvite(params: {
     await closeAnyModal(page);
     return { outcome: 'failed', reason: 'Không tìm thấy ô Ngày bắt đầu hợp đồng (SignStartTime)' };
   }
-  await startCombo.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(startCombo, page, 1000, 1700);
   const todayCell = page.locator(`[role="gridcell"][title="${utcDateTitle}"]`).first();
   if ((await todayCell.count()) > 0) {
-    await todayCell.click({ force: true });
+    await politeClick(todayCell, page, 1200, 2000);
   } else {
     // Fallback: click first enabled today/current day cell in Semi DatePicker
     const fallbackToday = page.locator('.semi-datepicker-day-today, [role="gridcell"][aria-current="date"]').first();
     if ((await fallbackToday.count()) > 0) {
-      await fallbackToday.click({ force: true });
+      await politeClick(fallbackToday, page, 1200, 2000);
     }
   }
-  await page.waitForTimeout(700);
 
   // 2. Select LeaseTime ("1 năm" | "2 năm" | "3 năm") — defaults to "2 năm"
   const leaseLabel = `${config.contractYears} năm`;
   const leaseCombo = page.locator('#LeaseTime[role="combobox"], .semi-form-field[x-field-id="LeaseTime"] .semi-select').first();
-  await leaseCombo.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(leaseCombo, page, 1000, 1700);
   const leaseOption = page
     .locator('.semi-select-option, [role="option"]')
     .filter({ hasText: new RegExp(`^\\s*${leaseLabel}\\s*$`, 'i') })
@@ -547,27 +570,23 @@ async function processAppliedLeadFormalInvite(params: {
     await closeAnyModal(page);
     return { outcome: 'failed', reason: `Không tìm thấy tùy chọn thời hạn "${leaseLabel}"` };
   }
-  await leaseOption.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(leaseOption, page, 1200, 2000);
 
   // 3. Optional Language ("Tiếng Việt") — filterable select
   if (config.language) {
     const langCombo = page.locator('#FirstLanguageLabel[role="combobox"]').first();
     if ((await langCombo.count()) > 0) {
-      await langCombo.click({ force: true }).catch(() => {});
-      await page.waitForTimeout(400);
+      await politeClick(langCombo, page, 800, 1400).catch(() => {});
       const langInput = langCombo.locator('input').first();
       if ((await langInput.count()) > 0) {
-        await langInput.fill(config.language).catch(() => {});
-        await page.waitForTimeout(400);
+        await politeType(langInput, page, config.language, 60).catch(() => {});
       }
       const langOpt = page
         .locator('.semi-select-option, [role="option"]')
         .filter({ hasText: new RegExp(`^\\s*${config.language}\\s*$`, 'i') })
         .first();
       if ((await langOpt.count()) > 0) {
-        await langOpt.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(300);
+        await politeClick(langOpt, page, 900, 1500).catch(() => {});
       }
     }
   }
@@ -579,8 +598,7 @@ async function processAppliedLeadFormalInvite(params: {
     await closeAnyModal(page);
     return { outcome: 'failed', reason: 'Không tìm thấy nút Xem trước' };
   }
-  await previewBtn.click({ force: true });
-  await page.waitForTimeout(1600);
+  await politeClick(previewBtn, page, 2200, 3400);
 
   // 5. Verify Step 3 Preview & final Submit button (button[data-id="invite-host-invite"])
   const finalSubmitBtn = page.locator('button[data-id="invite-host-invite"]').first();
@@ -597,9 +615,8 @@ async function processAppliedLeadFormalInvite(params: {
     };
   }
 
-  // LIVE SEND: Click final official "Mời" button!
-  await finalSubmitBtn.click({ force: true });
-  await page.waitForTimeout(2500);
+  // LIVE SEND: Click final official "Mời" button calmly!
+  await politeClick(finalSubmitBtn, page, 3500, 5000);
 
   const authAfter = await detectAuthOrCaptcha(page);
   if (authAfter) {
@@ -696,7 +713,7 @@ async function processDiscoveryLeadOutreach(params: {
 
   try {
     await imPage.waitForLoadState('domcontentloaded', { timeout: 25_000 }).catch(() => {});
-    await imPage.waitForTimeout(3500);
+    await politePause(imPage, 4500, 6200);
 
     const authIm = await detectAuthOrCaptcha(imPage);
     if (authIm) return { outcome: 'auth_required', reason: authIm };
@@ -732,22 +749,18 @@ async function processDiscoveryLeadOutreach(params: {
       };
     }
 
-    // 1. Send polite intro message
+    // 1. Send polite intro message calmly
     const introMsg = (config.outreachMessageTemplate || '').trim();
     if (introMsg) {
-      await textarea.click({ force: true });
-      await textarea.fill(introMsg);
-      await imPage.waitForTimeout(500);
+      await politeType(textarea, imPage, introMsg, 32);
       const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
       if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) {
-        await sendBtn.click({ force: true });
-        await imPage.waitForTimeout(1800);
+        await politeClick(sendBtn, imPage, 2600, 4200);
       }
     }
 
     // 2. Open "Liên kết mời" popover and click official "Đăng ký gia nhập Đại lý" card
-    await cardTrigger.click({ force: true });
-    await imPage.waitForTimeout(900);
+    await politeClick(cardTrigger, imPage, 1600, 2600);
     const regCard = imPage
       .locator(
         'div[data-id="backstage_IM_input_sendlink_pm_mt_agencyTTBA_applytojoin_applied"], .im-input-extension-card-item'
@@ -757,8 +770,7 @@ async function processDiscoveryLeadOutreach(params: {
     if ((await regCard.count()) === 0) {
       return { outcome: 'failed', reason: 'Không tìm thấy thẻ "Đăng ký gia nhập Đại lý" trong mục Liên kết mời' };
     }
-    await regCard.click({ force: true });
-    await imPage.waitForTimeout(2200);
+    await politeClick(regCard, imPage, 3200, 4800);
 
     const authAfter = await detectAuthOrCaptcha(imPage);
     if (authAfter) return { outcome: 'auth_required', reason: authAfter };
@@ -856,12 +868,12 @@ export async function runAutoRecruiterWorker(params: {
       }
     });
 
-    // 1. Open Scout Creators ("Chiêu mộ nhà sáng tạo")
+    // 1. Open Scout Creators ("Chiêu mộ nhà sáng tạo") calmly
     await page.goto('https://live-backstage.tiktok.com/portal/anchor/scout-creators', {
       waitUntil: 'domcontentloaded',
       timeout: 45_000,
     });
-    await page.waitForTimeout(4500);
+    await politePause(page, 5000, 6800);
 
     const auth1 = await detectAuthOrCaptcha(page);
     if (auth1) return emptyOutcome('auth_required', auth1);
@@ -996,12 +1008,16 @@ export async function runAutoRecruiterWorker(params: {
       }
 
       if (!dryRun && invitedUsernames.length < inviteBudget) {
-        await page.waitForTimeout(randomDelayMs(18_000, 32_000));
+        await politePause(page, 40_000, 65_000);
       }
     }
 
     // 3. Execute Stage 1 (Discovery leads -> Polite IM + Official "Đăng ký gia nhập Đại lý" card!)
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
+      // Gentle pause between Stage 2 and Stage 1 so actions never bunch up
+      if (!dryRun && invitedUsernames.length > 0) {
+        await politePause(page, 25_000, 40_000);
+      }
       // In dryRun, cap live IM tab opens to 1 verification probe so dry-run stays super fast (<25s),
       // while reporting ALL filtered candidates in outreachedUsernames preview!
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
@@ -1049,7 +1065,7 @@ export async function runAutoRecruiterWorker(params: {
         }
 
         if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
-          await page.waitForTimeout(randomDelayMs(22_000, 38_000));
+          await politePause(page, 45_000, 75_000);
         }
       }
     }
@@ -1057,11 +1073,12 @@ export async function runAutoRecruiterWorker(params: {
     // 4. Lightweight scan of /portal/anchor/relation ("Đã mời", page 1) to track newly accepted & trial-stuck!
     const relationEntries: RecruiterRelationEntry[] = [];
     try {
+      await politePause(page, 3500, 5500);
       await page.goto('https://live-backstage.tiktok.com/portal/anchor/relation', {
         waitUntil: 'domcontentloaded',
         timeout: 30_000,
       });
-      await page.waitForTimeout(3000);
+      await politePause(page, 4000, 5500);
       const rows = await page.evaluate(() => {
         const trs = Array.from(
           document.querySelectorAll('table[role="grid"].semi-table tbody tr.semi-table-row')

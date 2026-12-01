@@ -2445,12 +2445,12 @@ function getDefaultRecruiterConfig() {
     includeExtraServices: false,
     includeMonthlyPayment: false,
     maxInvitesPerDay: 20,
-    maxInvitesPerRun: 7,
+    maxInvitesPerRun: 4,
     outreachDiscoveryEnabled: true,
     maxOutreachPerDay: 20,
-    maxOutreachPerRun: 7,
+    maxOutreachPerRun: 4,
     outreachMessageTemplate: DEFAULT_OUTREACH_MESSAGE,
-    scheduleTimes: ["10:00", "14:30", "19:30"],
+    scheduleTimes: ["09:30", "13:30", "16:30", "20:30"],
     requireVideos: true,
     minFollowers: 0,
     maxFollowers: 2e5,
@@ -3808,6 +3808,34 @@ async function runBackstageWatchdogScan(rootDir, config, monthKey) {
 function randomDelayMs(minMs, maxMs) {
   return Math.floor(minMs + Math.random() * Math.max(100, maxMs - minMs));
 }
+async function politePause(page, minMs, maxMs) {
+  await page.waitForTimeout(randomDelayMs(minMs, maxMs));
+}
+async function politeClick(locator, page, afterMinMs = 1100, afterMaxMs = 2100) {
+  await locator.scrollIntoViewIfNeeded().catch(() => {
+  });
+  await politePause(page, 450, 950);
+  try {
+    await locator.click({ timeout: 6e3 });
+  } catch {
+    await locator.click({ force: true });
+  }
+  await politePause(page, afterMinMs, afterMaxMs);
+}
+async function politeType(locator, page, text, perCharDelayMs = 65) {
+  await locator.scrollIntoViewIfNeeded().catch(() => {
+  });
+  await politePause(page, 400, 800);
+  try {
+    await locator.click({ timeout: 5e3 });
+  } catch {
+    await locator.click({ force: true });
+  }
+  await locator.fill("");
+  await politePause(page, 300, 600);
+  await locator.pressSequentially(text, { delay: perCharDelayMs });
+  await politePause(page, 800, 1400);
+}
 function parseNumericIndicator(obj) {
   if (!obj || typeof obj !== "object") return 0;
   const o = obj;
@@ -3879,9 +3907,7 @@ async function ensureListViewOnScoutPage(page) {
   if (await listLabel.count() > 0) {
     const cls = await listLabel.getAttribute("class").catch(() => "") || "";
     if (!cls.includes("semi-radio-checked")) {
-      await listLabel.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1600);
+      await politeClick(listLabel, page, 2200, 3400);
     }
   }
 }
@@ -3890,13 +3916,12 @@ async function clearSearchOnScoutPage(page) {
   if (await input.count() === 0) return;
   const val = await input.inputValue().catch(() => "");
   if (val.trim()) {
-    await input.click({ force: true }).catch(() => {
-    });
+    await politeClick(input, page, 350, 650);
     await input.fill("").catch(() => {
     });
     await input.press("Enter").catch(() => {
     });
-    await page.waitForTimeout(1e3);
+    await politePause(page, 1800, 2800);
   }
 }
 async function navigateToScoutTab(page, tab) {
@@ -3906,9 +3931,7 @@ async function navigateToScoutTab(page, tab) {
     if (await t.count() > 0) {
       const sel = await t.getAttribute("aria-selected").catch(() => "");
       if (sel !== "true") {
-        await t.click({ force: true }).catch(() => {
-        });
-        await page.waitForTimeout(randomDelayMs(2600, 3800));
+        await politeClick(t, page, 3500, 5200);
       }
     }
     return;
@@ -3917,18 +3940,14 @@ async function navigateToScoutTab(page, tab) {
   if (await reviewTab.count() > 0) {
     const sel = await reviewTab.getAttribute("aria-selected").catch(() => "");
     if (sel !== "true") {
-      await reviewTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(randomDelayMs(1800, 2600));
+      await politeClick(reviewTab, page, 2500, 3800);
     }
   }
   const subTab = page.getByRole("tab", { name: tab === "owned" ? /Đã sở hữu/i : /Chưa chỉ định/i }).first();
   if (await subTab.count() > 0) {
     const sel = await subTab.getAttribute("aria-selected").catch(() => "");
     if (sel !== "true") {
-      await subTab.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(randomDelayMs(2600, 3800));
+      await politeClick(subTab, page, 3500, 5200);
     }
   }
 }
@@ -3937,18 +3956,15 @@ function findCreatorRow(page, username) {
 }
 async function searchCreatorOnScoutPage(page, username) {
   if (await findCreatorRow(page, username).count() > 0) {
+    await politePause(page, 900, 1600);
     return true;
   }
   const input = page.locator('input[placeholder*="T\xEAn ng\u01B0\u1EDDi d\xF9ng" i], input[placeholder*="username" i]').first();
   if (await input.count() === 0) return false;
-  await input.click({ force: true }).catch(() => {
-  });
-  await input.fill("");
-  await page.waitForTimeout(200);
-  await input.fill(username);
+  await politeType(input, page, username, 75);
   await input.press("Enter").catch(() => {
   });
-  await page.waitForTimeout(2400);
+  await politePause(page, 3e3, 4400);
   return true;
 }
 async function closeAnyModal(page) {
@@ -3983,8 +3999,7 @@ async function assignLeadToAgent(params) {
   if (await assignBtn.count() === 0 || !await assignBtn.isVisible().catch(() => false)) {
     return { assigned: false, reason: "Kh\xF4ng c\xF3 n\xFAt Ch\u1EC9 \u0111\u1ECBnh tr\xEAn d\xF2ng" };
   }
-  await assignBtn.click({ force: true });
-  await page.waitForTimeout(900);
+  await politeClick(assignBtn, page, 1400, 2200);
   const modal = page.locator("div.semi-modal-wrap.semi-modal-wrap-center, div.semi-modal-wrap").first();
   if (await modal.count() === 0) {
     return { assigned: false, reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c h\u1ED9p tho\u1EA1i Ch\u1ECDn m\u1ED9t \u0111\u1EA1i di\u1EC7n m\u1EDBi" };
@@ -3994,8 +4009,7 @@ async function assignLeadToAgent(params) {
     await closeAnyModal(page);
     return { assigned: false, reason: "Kh\xF4ng th\u1EA5y \xF4 Ch\u1ECDn \u0111\u1EA1i di\u1EC7n" };
   }
-  await selectTrigger.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(selectTrigger, page, 900, 1500);
   const option = page.locator('[role="option"].semi-select-option').filter({ hasText: new RegExp(targetAgent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
   const fallbackOption = page.locator('[role="option"].semi-select-option').filter({ hasText: new RegExp(targetAgent.split("@")[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
   const chosenOpt = await option.count() > 0 ? option : fallbackOption;
@@ -4003,23 +4017,19 @@ async function assignLeadToAgent(params) {
     await closeAnyModal(page);
     return { assigned: false, reason: `Kh\xF4ng t\xECm th\u1EA5y \u0111\u1EA1i di\u1EC7n "${targetAgent}" trong danh s\xE1ch` };
   }
-  await chosenOpt.click({ force: true });
-  await page.waitForTimeout(500);
+  await politeClick(chosenOpt, page, 1e3, 1700);
   const confirmBtn = modal.locator(".semi-modal-footer button").filter({ hasText: /Xác nhận/i }).first();
   const cancelBtn = modal.locator(".semi-modal-footer button").filter({ hasText: /Hủy/i }).first();
   if (dryRun) {
     if (await cancelBtn.count() > 0) {
-      await cancelBtn.click({ force: true }).catch(() => {
-      });
+      await politeClick(cancelBtn, page, 700, 1200);
     } else {
       await closeAnyModal(page);
     }
-    await page.waitForTimeout(400);
     return { assigned: true, reason: `DRY-RUN OK: S\u1EB5n s\xE0ng ph\xE2n b\u1ED5 cho ${targetAgent}` };
   }
   if (await confirmBtn.count() > 0 && !await confirmBtn.isDisabled().catch(() => true)) {
-    await confirmBtn.click({ force: true });
-    await page.waitForTimeout(1600);
+    await politeClick(confirmBtn, page, 2600, 3800);
     return { assigned: true, reason: `\u0110\xE3 ph\xE2n b\u1ED5 \u1EE9ng vi\xEAn v\u1EC1 ${targetAgent}` };
   }
   await closeAnyModal(page);
@@ -4137,16 +4147,14 @@ async function processAppliedLeadFormalInvite(params) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: "Kh\xF4ng th\u1EA5y n\xFAt M\u1EDDi trong h\u1ED9p tho\u1EA1i B\u01B0\u1EDBc 1" };
   }
-  await step1InviteBtn.click({ force: true });
-  await page.waitForTimeout(1500);
+  await politeClick(step1InviteBtn, page, 2e3, 3200);
   const continueTrialBtn = page.locator("button").filter({ hasText: /Tiếp tục mời/i }).first();
   if (await continueTrialBtn.count() > 0 && await continueTrialBtn.isVisible().catch(() => false)) {
     if (!config.allowTrialLiveChallenge) {
       await closeAnyModal(page);
       return { outcome: "failed", reason: "B\u1ECF qua v\xEC thi\u1EBFu l\u1ECBch s\u1EED ph\xE1t l\u1EA1i (theo c\u1EA5u h\xECnh)" };
     }
-    await continueTrialBtn.click({ force: true });
-    await page.waitForTimeout(1600);
+    await politeClick(continueTrialBtn, page, 2e3, 3200);
   }
   const inviteCodeRequired = await page.locator('input#InviteCode[aria-required="true"]').count();
   if (inviteCodeRequired > 0) {
@@ -4163,46 +4171,39 @@ async function processAppliedLeadFormalInvite(params) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 Ng\xE0y b\u1EAFt \u0111\u1EA7u h\u1EE3p \u0111\u1ED3ng (SignStartTime)" };
   }
-  await startCombo.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(startCombo, page, 1e3, 1700);
   const todayCell = page.locator(`[role="gridcell"][title="${utcDateTitle}"]`).first();
   if (await todayCell.count() > 0) {
-    await todayCell.click({ force: true });
+    await politeClick(todayCell, page, 1200, 2e3);
   } else {
     const fallbackToday = page.locator('.semi-datepicker-day-today, [role="gridcell"][aria-current="date"]').first();
     if (await fallbackToday.count() > 0) {
-      await fallbackToday.click({ force: true });
+      await politeClick(fallbackToday, page, 1200, 2e3);
     }
   }
-  await page.waitForTimeout(700);
   const leaseLabel = `${config.contractYears} n\u0103m`;
   const leaseCombo = page.locator('#LeaseTime[role="combobox"], .semi-form-field[x-field-id="LeaseTime"] .semi-select').first();
-  await leaseCombo.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(leaseCombo, page, 1e3, 1700);
   const leaseOption = page.locator('.semi-select-option, [role="option"]').filter({ hasText: new RegExp(`^\\s*${leaseLabel}\\s*$`, "i") }).first();
   if (await leaseOption.count() === 0) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: `Kh\xF4ng t\xECm th\u1EA5y t\xF9y ch\u1ECDn th\u1EDDi h\u1EA1n "${leaseLabel}"` };
   }
-  await leaseOption.click({ force: true });
-  await page.waitForTimeout(600);
+  await politeClick(leaseOption, page, 1200, 2e3);
   if (config.language) {
     const langCombo = page.locator('#FirstLanguageLabel[role="combobox"]').first();
     if (await langCombo.count() > 0) {
-      await langCombo.click({ force: true }).catch(() => {
+      await politeClick(langCombo, page, 800, 1400).catch(() => {
       });
-      await page.waitForTimeout(400);
       const langInput = langCombo.locator("input").first();
       if (await langInput.count() > 0) {
-        await langInput.fill(config.language).catch(() => {
+        await politeType(langInput, page, config.language, 60).catch(() => {
         });
-        await page.waitForTimeout(400);
       }
       const langOpt = page.locator('.semi-select-option, [role="option"]').filter({ hasText: new RegExp(`^\\s*${config.language}\\s*$`, "i") }).first();
       if (await langOpt.count() > 0) {
-        await langOpt.click({ force: true }).catch(() => {
+        await politeClick(langOpt, page, 900, 1500).catch(() => {
         });
-        await page.waitForTimeout(300);
       }
     }
   }
@@ -4211,8 +4212,7 @@ async function processAppliedLeadFormalInvite(params) {
     await closeAnyModal(page);
     return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y n\xFAt Xem tr\u01B0\u1EDBc" };
   }
-  await previewBtn.click({ force: true });
-  await page.waitForTimeout(1600);
+  await politeClick(previewBtn, page, 2200, 3400);
   const finalSubmitBtn = page.locator('button[data-id="invite-host-invite"]').first();
   if (await finalSubmitBtn.count() === 0 || await finalSubmitBtn.isDisabled().catch(() => true)) {
     await closeAnyModal(page);
@@ -4225,8 +4225,7 @@ async function processAppliedLeadFormalInvite(params) {
       reason: `DRY-RUN OK: \u0110\xE3 x\xE1c minh t\u1EDBi n\xFAt G\u1EEDi l\u1EDDi m\u1EDDi (H\u0110 ${leaseLabel} \xB7 L\u1EDDi m\u1EDDi th\u01B0\u1EDDng)`
     };
   }
-  await finalSubmitBtn.click({ force: true });
-  await page.waitForTimeout(2500);
+  await politeClick(finalSubmitBtn, page, 3500, 5e3);
   const authAfter = await detectAuthOrCaptcha(page);
   if (authAfter) {
     await closeAnyModal(page);
@@ -4293,7 +4292,7 @@ async function processDiscoveryLeadOutreach(params) {
   try {
     await imPage.waitForLoadState("domcontentloaded", { timeout: 25e3 }).catch(() => {
     });
-    await imPage.waitForTimeout(3500);
+    await politePause(imPage, 4500, 6200);
     const authIm = await detectAuthOrCaptcha(imPage);
     if (authIm) return { outcome: "auth_required", reason: authIm };
     const textarea = imPage.locator(
@@ -4318,25 +4317,20 @@ async function processDiscoveryLeadOutreach(params) {
     }
     const introMsg = (config.outreachMessageTemplate || "").trim();
     if (introMsg) {
-      await textarea.click({ force: true });
-      await textarea.fill(introMsg);
-      await imPage.waitForTimeout(500);
+      await politeType(textarea, imPage, introMsg, 32);
       const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
       if (await sendBtn.count() > 0 && !await sendBtn.isDisabled().catch(() => true)) {
-        await sendBtn.click({ force: true });
-        await imPage.waitForTimeout(1800);
+        await politeClick(sendBtn, imPage, 2600, 4200);
       }
     }
-    await cardTrigger.click({ force: true });
-    await imPage.waitForTimeout(900);
+    await politeClick(cardTrigger, imPage, 1600, 2600);
     const regCard = imPage.locator(
       'div[data-id="backstage_IM_input_sendlink_pm_mt_agencyTTBA_applytojoin_applied"], .im-input-extension-card-item'
     ).filter({ hasText: /Đăng ký gia nhập Đại lý/i }).first();
     if (await regCard.count() === 0) {
       return { outcome: "failed", reason: 'Kh\xF4ng t\xECm th\u1EA5y th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" trong m\u1EE5c Li\xEAn k\u1EBFt m\u1EDDi' };
     }
-    await regCard.click({ force: true });
-    await imPage.waitForTimeout(2200);
+    await politeClick(regCard, imPage, 3200, 4800);
     const authAfter = await detectAuthOrCaptcha(imPage);
     if (authAfter) return { outcome: "auth_required", reason: authAfter };
     return {
@@ -4416,7 +4410,7 @@ async function runAutoRecruiterWorker(params) {
       waitUntil: "domcontentloaded",
       timeout: 45e3
     });
-    await page.waitForTimeout(4500);
+    await politePause(page, 5e3, 6800);
     const auth1 = await detectAuthOrCaptcha(page);
     if (auth1) return emptyOutcome("auth_required", auth1);
     await ensureListViewOnScoutPage(page);
@@ -4529,10 +4523,13 @@ async function runAutoRecruiterWorker(params) {
         failedUsernames.push({ username: candidate.username, reason: res.reason });
       }
       if (!dryRun && invitedUsernames.length < inviteBudget) {
-        await page.waitForTimeout(randomDelayMs(18e3, 32e3));
+        await politePause(page, 4e4, 65e3);
       }
     }
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
+      if (!dryRun && invitedUsernames.length > 0) {
+        await politePause(page, 25e3, 4e4);
+      }
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
       let verifiedDryRunIm = false;
       for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
@@ -4576,17 +4573,18 @@ async function runAutoRecruiterWorker(params) {
           failedUsernames.push({ username: candidate.username, reason: res.reason });
         }
         if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
-          await page.waitForTimeout(randomDelayMs(22e3, 38e3));
+          await politePause(page, 45e3, 75e3);
         }
       }
     }
     const relationEntries = [];
     try {
+      await politePause(page, 3500, 5500);
       await page.goto("https://live-backstage.tiktok.com/portal/anchor/relation", {
         waitUntil: "domcontentloaded",
         timeout: 3e4
       });
-      await page.waitForTimeout(3e3);
+      await politePause(page, 4e3, 5500);
       const rows = await page.evaluate(() => {
         const trs = Array.from(
           document.querySelectorAll('table[role="grid"].semi-table tbody tr.semi-table-row')
@@ -5627,7 +5625,7 @@ async function runChromeSchedulerTick() {
           try {
             const out = await withHardTimeout(
               executeAutoRecruiterRun("auto_schedule", { slotLabel: dueSlot }),
-              36e4,
+              9e5,
               "T\u1EF1 \u0111\u1ED9ng m\u1EDDi nh\xE0 s\xE1ng t\u1EA1o"
             );
             console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
