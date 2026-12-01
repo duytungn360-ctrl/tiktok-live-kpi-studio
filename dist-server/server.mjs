@@ -3069,15 +3069,17 @@ async function detectAuthOrCaptcha(page) {
     };
     const captchaEls = Array.from(
       document.querySelectorAll(
-        'iframe[src*="captcha" i], .secsdk-captcha-drag-wrapper, .captcha_verify_container, [class*="captcha-modal" i], [id*="secsdk-captcha" i]'
+        'iframe[src*="captcha" i], .secsdk-captcha-drag-wrapper, .captcha_verify_container, [class*="captcha-modal" i], [id*="secsdk-captcha" i], [id*="captcha_container" i]'
       )
     );
     const hasVisibleCaptcha = captchaEls.some(isVisibleEl);
-    if (dashboardLoaded && !hasVisibleCaptcha) {
+    const hasVerifyText = /(?:kéo thanh trượt để (?:ghép|khớp) hình|verify to continue|complete the puzzle|xác minh để tiếp tục|chọn 2 hình giống nhau|verify your identity)/i.test(
+      txt
+    );
+    if (dashboardLoaded && !hasVisibleCaptcha && !hasVerifyText) {
       return { dashboardLoaded: true, hasVisibleCaptcha: false, hasLoginBtn: false, hasVerifyText: false };
     }
     const hasLoginBtn = !dashboardLoaded && /(?:^|\n)\s*(?:Đăng nhập|Log in)\s*(?:\n|$)/i.test(txt);
-    const hasVerifyText = !dashboardLoaded && /(?:kéo thanh trượt để khớp hình|verify to continue|complete the puzzle|xác minh để tiếp tục)/i.test(txt);
     return { dashboardLoaded, hasVisibleCaptcha, hasLoginBtn, hasVerifyText };
   });
   if (check.hasVisibleCaptcha || check.hasVerifyText) {
@@ -3902,9 +3904,12 @@ async function navigateToScoutTab(page, tab) {
   if (tab === "contacted") {
     const t = page.getByRole("tab", { name: /Đã liên hệ/i }).first();
     if (await t.count() > 0) {
-      await t.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1800);
+      const sel = await t.getAttribute("aria-selected").catch(() => "");
+      if (sel !== "true") {
+        await t.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(randomDelayMs(2600, 3800));
+      }
     }
     return;
   }
@@ -3914,7 +3919,7 @@ async function navigateToScoutTab(page, tab) {
     if (sel !== "true") {
       await reviewTab.click({ force: true }).catch(() => {
       });
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(randomDelayMs(1800, 2600));
     }
   }
   const subTab = page.getByRole("tab", { name: tab === "owned" ? /Đã sở hữu/i : /Chưa chỉ định/i }).first();
@@ -3923,7 +3928,7 @@ async function navigateToScoutTab(page, tab) {
     if (sel !== "true") {
       await subTab.click({ force: true }).catch(() => {
       });
-      await page.waitForTimeout(1800);
+      await page.waitForTimeout(randomDelayMs(2600, 3800));
     }
   }
 }
@@ -4417,22 +4422,25 @@ async function runAutoRecruiterWorker(params) {
     await ensureListViewOnScoutPage(page);
     currentCaptureTab = "owned";
     await navigateToScoutTab(page, "owned");
+    const authOwned = await detectAuthOrCaptcha(page);
+    if (authOwned) return emptyOutcome("auth_required", authOwned);
     currentCaptureTab = "contacted";
     await navigateToScoutTab(page, "contacted");
-    currentCaptureTab = "unassigned";
-    await navigateToScoutTab(page, "unassigned");
-    for (let p = 2; p <= 3; p++) {
-      const nextPg = page.locator(`li[aria-label="Page ${p}"]`).first();
-      if (await nextPg.count() === 0) break;
-      await nextPg.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1600);
-    }
-    const pg1 = page.locator('li[aria-label="Page 1"]').first();
-    if (await pg1.count() > 0) {
-      await pg1.click({ force: true }).catch(() => {
-      });
-      await page.waitForTimeout(1200);
+    const authContacted = await detectAuthOrCaptcha(page);
+    if (authContacted) return emptyOutcome("auth_required", authContacted);
+    if (leadMap.size < recruiterConfig.maxOutreachPerRun + 8) {
+      currentCaptureTab = "unassigned";
+      await navigateToScoutTab(page, "unassigned");
+      const authUnassigned = await detectAuthOrCaptcha(page);
+      if (authUnassigned) return emptyOutcome("auth_required", authUnassigned);
+      const nextPg = page.locator('li[aria-label="Page 2"]').first();
+      if (await nextPg.count() > 0) {
+        await nextPg.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(randomDelayMs(2600, 3800));
+        const authP2 = await detectAuthOrCaptcha(page);
+        if (authP2) return emptyOutcome("auth_required", authP2);
+      }
     }
     const allLeads = rankRecruiterCandidates(
       Array.from(leadMap.values()),

@@ -122,22 +122,24 @@ export async function detectAuthOrCaptcha(page: Page): Promise<string | null> {
 
     const captchaEls = Array.from(
       document.querySelectorAll(
-        'iframe[src*="captcha" i], .secsdk-captcha-drag-wrapper, .captcha_verify_container, [class*="captcha-modal" i], [id*="secsdk-captcha" i]'
+        'iframe[src*="captcha" i], .secsdk-captcha-drag-wrapper, .captcha_verify_container, [class*="captcha-modal" i], [id*="secsdk-captcha" i], [id*="captcha_container" i]'
       )
     );
     const hasVisibleCaptcha = captchaEls.some(isVisibleEl);
 
-    if (dashboardLoaded && !hasVisibleCaptcha) {
+    // ALWAYS check visible CAPTCHA text even when the dashboard header is already rendered behind the modal!
+    const hasVerifyText =
+      /(?:kéo thanh trượt để (?:ghép|khớp) hình|verify to continue|complete the puzzle|xác minh để tiếp tục|chọn 2 hình giống nhau|verify your identity)/i.test(
+        txt
+      );
+
+    if (dashboardLoaded && !hasVisibleCaptcha && !hasVerifyText) {
       return { dashboardLoaded: true, hasVisibleCaptcha: false, hasLoginBtn: false, hasVerifyText: false };
     }
 
     const hasLoginBtn =
       !dashboardLoaded &&
       /(?:^|\n)\s*(?:Đăng nhập|Log in)\s*(?:\n|$)/i.test(txt);
-
-    const hasVerifyText =
-      !dashboardLoaded &&
-      /(?:kéo thanh trượt để khớp hình|verify to continue|complete the puzzle|xác minh để tiếp tục)/i.test(txt);
 
     return { dashboardLoaded, hasVisibleCaptcha, hasLoginBtn, hasVerifyText };
   });
