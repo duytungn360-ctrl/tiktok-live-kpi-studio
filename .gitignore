@@ -1,0 +1,22 @@
+# Dependencies & caches
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# CRITICAL SECURITY: NEVER commit runtime VPS data, Zalo configs, Chrome Backstage cookies, or tokens!
+data/
+data_backup*/
+chrome_backstage_profile/
+.env
+.env.*
+
+# Build staging & packaged zips
+_hotfix_stage/
+_vps_stage/
+*.zip
+*.log
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db
+.vscode/

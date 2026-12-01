@@ -1,0 +1,688 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Bell,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  RefreshCw,
+  Save,
+  Search,
+  Send,
+  ShieldCheck,
+  Wifi,
+  WifiOff,
+  XCircle,
+} from 'lucide-react';
+import { buildZaloReportMessage, getDefaultZaloConfig } from '../engine/reportBuilder';
+import { BackstageSyncCard } from './BackstageSyncCard';
+import { WatchdogPanel } from './WatchdogPanel';
+import type {
+  MonthDataset,
+  ZaloGatewayHealth,
+  ZaloGroupInfo,
+  ZaloReportConfig,
+  ZaloReportState,
+} from '../types/kpi';
+
+interface Props {
+  datasets: MonthDataset[];
+  activeMonth: string;
+  serverConnected: boolean;
+  onDatasetsSynced: (datasets: MonthDataset[]) => void;
+}
+
+const LOCAL_ZALO_CFG_KEY = 'tiktok_live_kpi_zalo_cfg_v1';
+
+export const ZaloReportPanel: React.FC<Props> = ({
+  datasets,
+  activeMonth,
+  serverConnected,
+  onDatasetsSynced,
+}) => {
+  const [config, setConfig] = useState<ZaloReportConfig>(() => {
+    try {
+      const saved = localStorage.getItem(LOCAL_ZALO_CFG_KEY);
+      if (saved) return { ...getDefaultZaloConfig(), ...JSON.parse(saved) };
+    } catch {
+      // ignore
+    }
+    return getDefaultZaloConfig();
+  });
+
+  const [state, setState] = useState<ZaloReportState>({
+    lastAutoSentDate: null,
+    lastAttemptDate: null,
+    failedAttemptsToday: 0,
+    history: [],
+  });
+  const [gatewayHealth, setGatewayHealth] = useState<ZaloGatewayHealth | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
+  const [groups, setGroups] = useState<ZaloGroupInfo[]>([]);
+  const [loadingGroups, setLoadingGroups] = useState(false);
+  const [groupSearch, setGroupSearch] = useState('');
+  const [previewMode, setPreviewMode] = useState<'daily' | 'monthly_wrap'>('daily');
+  const [copied, setCopied] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [vnClock, setVnClock] = useState('');
+
+  const showFeedback = (ok: boolean, text: string) => {
+    setFeedback({ ok, text });
+    setTimeout(() => setFeedback(null), 5000);
+  };
+
+  // Load config + gateway health from backend API if available
+  const loadFromServer = async () => {
+    try {
+      const r = await fetch('/api/zalo/config');
+      if (r.ok) {
+        const data = await r.json();
+        if (data.config) setConfig(data.config);
+        if (data.state) setState(data.state);
+        if (data.vnTime) {
+          setVnClock(`${data.vnTime.displayDate} ${data.vnTime.fullTimeStr}`);
+        }
+      }
+    } catch {
+      // offline/dev-only mode
+    }
+  };
+
+  const checkGateway = async (overrideUrl?: string) => {
+    setCheckingHealth(true);
+    try {
+      const targetUrl = overrideUrl ?? config.zaloGatewayUrl;
+      const r = await fetch(`/api/zalo/gateway-health?url=${encodeURIComponent(targetUrl)}`);
+      if (r.ok) {
+        setGatewayHealth(await r.json());
+      } else {
+        setGatewayHealth({
+          reachable: false,
+          ok: false,
+          has_active_bot: false,
+          default_bot_name: '',
+          error: 'Backend API chưa chạy (hãy chạy npm start hoặc triển khai lên VPS).',
+        });
+      }
+    } catch {
+      setGatewayHealth({
+        reachable: false,
+        ok: false,
+        has_active_bot: false,
+        default_bot_name: '',
+        error: 'Chưa kết nối được Backend Server của KPI Studio.',
+      });
+    } finally {
+      setCheckingHealth(false);
+    }
+  };
+
+  const loadGroups = async (refresh = false) => {
+    setLoadingGroups(true);
+    try {
+      const r = await fetch(
+        `/api/zalo/groups?url=${encodeURIComponent(config.zaloGatewayUrl)}&companyId=${encodeURIComponent(config.companyId)}&refresh=${refresh ? '1' : '0'}`
+      );
+      if (r.ok) {
+        const data = await r.json();
+        if (Array.isArray(data.groups)) {
+          setGroups(data.groups);
+          if (data.groups.length === 0) {
+            showFeedback(false, data.msg || 'Chưa tải được nhóm nào từ Zalo Gateway.');
+          } else {
+            showFeedback(true, `Đã tải ${data.groups.length} nhóm Zalo từ Gateway (Port 5055).`);
+          }
+        }
+      } else {
+        showFeedback(false, 'Không gọi được API lấy nhóm Zalo.');
+      }
+    } catch {
+      showFeedback(false, 'Chưa kết nối được Zalo Gateway (sẽ hoạt động ngay khi chạy chung trên VPS với Port 5055).');
+    } finally {
+      setLoadingGroups(false);
+    }
+  };
+
+  useEffect(() => {
+    if (serverConnected) {
+      loadFromServer().then(() => checkGateway());
+    }
+    const timer = setInterval(() => {
+      const nowStr = new Intl.DateTimeFormat('vi-VN', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }).format(new Date());
+      setVnClock(nowStr);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [serverConnected]);
+
+  const saveZaloConfigPayload = async (nextCfg: ZaloReportConfig, customToast?: string) => {
+    setSaving(true);
+    try {
+      localStorage.setItem(LOCAL_ZALO_CFG_KEY, JSON.stringify(nextCfg));
+      const r = await fetch('/api/zalo/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: nextCfg }),
+      });
+      if (r.ok) {
+        const data = await r.json();
+        if (data.config) setConfig(data.config);
+        showFeedback(
+          true,
+          customToast ||
+            `Đã lưu cấu hình lịch gửi ${nextCfg.scheduleTime} (UTC+7) lên Server VPS thành công!`
+        );
+      } else {
+        showFeedback(true, 'Đã lưu cấu hình cục bộ (trình duyệt).');
+      }
+    } catch {
+      showFeedback(true, 'Đã lưu cấu hình cục bộ (sẽ đồng bộ server khi chạy trên VPS).');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    await saveZaloConfigPayload(config);
+  };
+
+  const handleSendTestNow = async () => {
+    if (!config.targetGroupId.trim()) {
+      showFeedback(false, 'Vui lòng chọn hoặc nhập Group ID / Tên nhóm Zalo nhận báo cáo trước.');
+      return;
+    }
+    setSending(true);
+    try {
+      // Save config first so VPS state is up-to-date
+      await fetch('/api/zalo/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config }),
+      }).catch(() => {});
+
+      const r = await fetch('/api/zalo/send-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config,
+          reportType: previewMode,
+        }),
+      });
+      const data = await r.json();
+      if (data.state) setState(data.state);
+      if (data.ok) {
+        showFeedback(true, `🎉 ${data.log?.statusMessage || 'Đã gửi báo cáo vào nhóm Zalo thành công!'}`);
+      } else {
+        showFeedback(false, data.log?.statusMessage || 'Gửi thất bại. Kiểm tra Zalo Gateway trên Port 5055.');
+      }
+    } catch {
+      showFeedback(false, 'Không gọi được API gửi Zalo (hãy chắc chắn server KPI Studio đang chạy).');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const previewReport = useMemo(() => {
+    const effectiveCfg: ZaloReportConfig = {
+      ...config,
+      reportMonth: config.reportMonth === 'auto' ? activeMonth : config.reportMonth,
+    };
+    return buildZaloReportMessage(datasets, effectiveCfg, { forceReportType: previewMode });
+  }, [datasets, config, activeMonth, previewMode]);
+
+  const filteredGroups = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    if (!q) return groups;
+    return groups.filter(
+      (g) => g.name.toLowerCase().includes(q) || String(g.id).includes(q)
+    );
+  }, [groups, groupSearch]);
+
+  const handleCopyPreview = () => {
+    navigator.clipboard.writeText(previewReport.message);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Isolation & Safety Guarantee Banner */}
+      <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <div className="font-bold text-emerald-200">
+              Cơ chế dùng chung Zalo Gateway an toàn tuyệt đối (100% không ảnh hưởng dự án TikTok Idol Manager)
+            </div>
+            <p className="text-slate-300 leading-relaxed">
+              App chỉ gọi HTTP REST API tới <code className="text-cyan-300">zalo-gateway</code> hiện có (cổng <code className="text-cyan-300">5055</code>) với cờ{' '}
+              <code className="text-amber-300">strict_group: true</code> để gửi tin vào đúng 1 nhóm anh chọn.{' '}
+              <strong>Không mở phiên Zalo thứ 2</strong> (không gây văng WebSocket), <strong>không sửa file cấu hình</strong>, không chạm vào cổng <code>8080</code> hay <code>tiktok-tracker</code>.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 text-xs shrink-0">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-900 border border-slate-700 px-3 py-1 font-mono text-cyan-300">
+            <Clock className="h-3.5 w-3.5" />
+            VN: {vnClock || 'Đang đồng bộ...'}
+          </span>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs font-semibold flex items-center gap-2 ${
+            feedback.ok
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+          }`}
+        >
+          {feedback.ok ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <XCircle className="h-4 w-4 shrink-0" />}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Automated Backstage Ingestion (07:45 Chrome Profile + 1-Click Bookmarklet) */}
+      <BackstageSyncCard
+        serverConnected={serverConnected}
+        onDatasetsSynced={onDatasetsSynced}
+      />
+
+      {/* Automated Notifications & Violation Center Watchdog */}
+      <WatchdogPanel serverConnected={serverConnected} />
+
+      {/* Main 2-column layout: Settings Left, Live Preview Right */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left: Configuration */}
+        <div className="space-y-5 lg:col-span-6">
+          {/* Gateway Connection Card */}
+          <div className="glass-panel rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                {gatewayHealth?.ok && gatewayHealth?.has_active_bot ? (
+                  <Wifi className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <WifiOff className="h-4 w-4 text-amber-400" />
+                )}
+                Kết nối Zalo Gateway dùng chung (Port 5055)
+              </h3>
+              <button
+                onClick={() => checkGateway()}
+                disabled={checkingHealth}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingHealth ? 'animate-spin' : ''}`} />
+                Kiểm tra
+              </button>
+            </div>
+
+            {gatewayHealth ? (
+              gatewayHealth.ok && gatewayHealth.has_active_bot ? (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                  ✅ Đã kết nối Zalo Gateway! Bot đang hoạt động:{' '}
+                  <strong>{gatewayHealth.default_bot_name || 'Bot Server'}</strong>
+                  {gatewayHealth.sessions && gatewayHealth.sessions.length > 0 && (
+                    <div className="mt-1 text-[11px] text-emerald-300/80">
+                      Phiên khả dụng: {gatewayHealth.sessions.map((s) => s.company_id).join(', ')}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  ⚠️ {gatewayHealth.error || 'Zalo Gateway phản hồi nhưng chưa có Bot đăng nhập.'}
+                  <div className="mt-1 text-[11px] text-slate-300">
+                    Khi đẩy app lên VPS (nơi <code>zalo-gateway.service</code> đang chạy ở cổng 5055), kết nối này sẽ tự động xanh ngay.
+                  </div>
+                </div>
+              )
+            ) : (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 text-xs text-slate-400">
+                Nhấn "Kiểm tra" để kiểm tra kết nối tới <code>{config.zaloGatewayUrl}</code>.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+              <label className="space-y-1">
+                <span className="text-slate-400">URL Zalo Gateway (trên VPS)</span>
+                <input
+                  type="text"
+                  value={config.zaloGatewayUrl}
+                  onChange={(e) => setConfig({ ...config, zaloGatewayUrl: e.target.value })}
+                  placeholder="http://127.0.0.1:5055"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Company ID trên Zalo Gateway</span>
+                <input
+                  type="text"
+                  value={config.companyId}
+                  onChange={(e) => setConfig({ ...config, companyId: e.target.value })}
+                  placeholder="comp_default"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Schedule & Target Group Card */}
+          <div className="glass-panel rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Bell className="h-4 w-4 text-rose-400" />
+                Lịch Báo Cáo Tự Động & Chọn Nhóm Zalo
+              </h3>
+              <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.enabled}
+                  onChange={(e) => {
+                    const nextCfg = { ...config, enabled: e.target.checked };
+                    setConfig(nextCfg);
+                    void saveZaloConfigPayload(
+                      nextCfg,
+                      e.target.checked
+                        ? `✅ Đã BẬT & lưu lịch tự gửi Zalo lúc ${nextCfg.scheduleTime} (UTC+7) trên Server VPS!`
+                        : 'Đã TẮT lịch tự gửi Zalo tự động trên Server VPS.'
+                    );
+                  }}
+                  className="h-4 w-4 accent-rose-500"
+                />
+                <span className={config.enabled ? 'text-emerald-300' : 'text-amber-300'}>
+                  {config.enabled ? 'ĐANG BẬT TỰ ĐỘNG' : 'Đang tắt (Bấm để bật)'}
+                </span>
+              </label>
+            </div>
+
+            {!config.enabled && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                ⚠️ <strong>Lịch tự gửi Zalo lúc {config.scheduleTime} đang TẮT!</strong> Gạt công tắc góc trên bên phải sang{' '}
+                <strong className="text-emerald-300">ĐANG BẬT TỰ ĐỘNG</strong> để sáng mai bot tự gửi 3 tin vào nhóm Zalo.
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+              <label className="space-y-1">
+                <span className="text-slate-400">Giờ gửi hàng ngày (Giờ VN UTC+7)</span>
+                <input
+                  type="time"
+                  value={config.scheduleTime}
+                  onChange={(e) => setConfig({ ...config, scheduleTime: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Tháng dữ liệu báo cáo</span>
+                <select
+                  value={config.reportMonth}
+                  onChange={(e) => setConfig({ ...config, reportMonth: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                >
+                  <option value="auto">Tự động chọn tháng hiện hành</option>
+                  {datasets.map((d) => (
+                    <option key={d.month} value={d.month}>
+                      Cố định: {d.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Target Group Picker */}
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">
+                  Nhóm Zalo nhận báo cáo KPI (bắt buộc — strict_group)
+                </span>
+                <button
+                  onClick={() => loadGroups(true)}
+                  disabled={loadingGroups}
+                  className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/15 border border-cyan-500/40 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/25 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingGroups ? 'animate-spin' : ''}`} />
+                  Tải danh sách nhóm từ Zalo
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
+                <input
+                  type="text"
+                  value={config.targetGroupId}
+                  onChange={(e) => setConfig({ ...config, targetGroupId: e.target.value })}
+                  placeholder="Nhập Group ID số hoặc Tên nhóm Zalo..."
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white focus:border-rose-500 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={config.targetGroupName}
+                  onChange={(e) => setConfig({ ...config, targetGroupName: e.target.value })}
+                  placeholder="Tên hiển thị của nhóm (tùy chọn)"
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-200 focus:border-slate-500 focus:outline-none"
+                />
+              </div>
+
+              {groups.length > 0 && (
+                <div className="rounded-xl border border-slate-800 bg-slate-950/90 p-2.5 space-y-2">
+                  <div className="relative">
+                    <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      value={groupSearch}
+                      onChange={(e) => setGroupSearch(e.target.value)}
+                      placeholder={`Tìm trong ${groups.length} nhóm Zalo...`}
+                      className="w-full rounded-lg border border-slate-800 bg-slate-900 pl-8 pr-3 py-1.5 text-xs text-white"
+                    />
+                  </div>
+                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-800/70">
+                    {filteredGroups.slice(0, 50).map((g) => (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() =>
+                          setConfig({
+                            ...config,
+                            targetGroupId: String(g.id),
+                            targetGroupName: g.name,
+                          })
+                        }
+                        className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between hover:bg-slate-800/80 transition cursor-pointer ${
+                          config.targetGroupId === String(g.id)
+                            ? 'bg-rose-500/15 text-rose-200 font-semibold'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        <span className="truncate pr-2">{g.name}</span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">{g.id}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Content Toggles */}
+            <div className="space-y-2 pt-2 border-t border-slate-800 text-xs">
+              <div className="font-semibold text-slate-200">Nội dung đưa vào bản tin 08:00:</div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {[
+                  { key: 'includeHealth', label: '1. Nhịp tim Đại lý & Đòn bẩy Quỹ 3' },
+                  { key: 'includeAlerts', label: '2. Đèn đỏ & Cảnh báo mất thưởng' },
+                  { key: 'includeOpportunities', label: '3. Cận ngưỡng vàng theo ROI' },
+                  { key: 'includeTopYesterday', label: '4. Top 3 điểm sáng ngày gần nhất' },
+                  { key: 'includeActionChecklist', label: '5. Danh sách đầu việc hôm nay' },
+                  { key: 'autoMonthlyWrapOnDay1', label: 'Tự động gửi Tổng kết tháng vào Mùng 1' },
+                ].map((item) => (
+                  <label key={item.key} className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config[item.key as keyof ZaloReportConfig])}
+                      onChange={(e) =>
+                        setConfig({ ...config, [item.key]: e.target.checked })
+                      }
+                      className="accent-rose-500"
+                    />
+                    <span>{item.label}</span>
+                  </label>
+                ))}
+              </div>
+              <label className="block space-y-1 pt-2">
+                <span className="text-slate-400">Link Web Dashboard đính kèm cuối tin (tùy chọn)</span>
+                <input
+                  type="text"
+                  value={config.dashboardUrl}
+                  onChange={(e) => setConfig({ ...config, dashboardUrl: e.target.value })}
+                  placeholder="http://103.90.226.99:5178"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
+                />
+              </label>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex flex-wrap gap-2 pt-2">
+              <button
+                onClick={handleSaveConfig}
+                disabled={saving}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-500 hover:bg-rose-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-rose-500/20 transition cursor-pointer disabled:opacity-50"
+              >
+                <Save className="h-4 w-4" />
+                {saving ? 'Đang lưu...' : 'Lưu cấu hình lịch 08:00'}
+              </button>
+              <button
+                onClick={handleSendTestNow}
+                disabled={sending}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 hover:bg-emerald-500/30 px-4 py-2.5 text-xs font-bold text-emerald-200 transition cursor-pointer disabled:opacity-50"
+              >
+                <Send className="h-4 w-4" />
+                {sending ? 'Đang gửi...' : 'Gửi thử ngay vào Zalo'}
+              </button>
+            </div>
+
+            {state.lastAutoSentDate && (
+              <div className="text-[11px] text-slate-400">
+                Lần gửi tự động gần nhất: <strong className="text-emerald-300">{state.lastAutoSentDate}</strong>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Live Preview + Delivery History */}
+        <div className="space-y-5 lg:col-span-6">
+          <div className="glass-panel rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-white">Xem Trước Tin Nhắn Zalo</h3>
+                <p className="text-[11px] text-slate-400">
+                  Tự động tạo theo dữ liệu mới nhất — không bắt đầu bằng dấu <code>#</code> (tránh kích hoạt lệnh Bot)
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => setPreviewMode('daily')}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    previewMode === 'daily'
+                      ? 'bg-rose-500 text-white'
+                      : 'bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Hàng ngày 08:00
+                </button>
+                <button
+                  onClick={() => setPreviewMode('monthly_wrap')}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    previewMode === 'monthly_wrap'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Mùng 1 đầu tháng
+                </button>
+                <button
+                  onClick={handleCopyPreview}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200 cursor-pointer"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied ? 'Đã copy' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-3 max-h-[470px] overflow-y-auto pr-1">
+              {previewReport.messages.map((msgText, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-xl border border-slate-800 bg-[#0b1220] p-4 space-y-2"
+                >
+                  {previewReport.messages.length > 1 && (
+                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-cyan-300 border-b border-slate-800 pb-1.5">
+                      <span>
+                        {idx === 0
+                          ? `Tin nhắn 1/${previewReport.messages.length} — Phân tích 3 Quỹ KPI & Nhắc Idol`
+                          : idx === 1
+                          ? `Tin nhắn 2/${previewReport.messages.length} — Lộ trình chốt thưởng $1.1K`
+                          : `Tin nhắn 3/${previewReport.messages.length} — Checklist việc nhân viên làm ngay`}
+                      </span>
+                      <button
+                        onClick={() => {
+                          navigator.clipboard.writeText(msgText);
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1800);
+                        }}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        Copy tin {idx + 1}
+                      </button>
+                    </div>
+                  )}
+                  <div className="font-sans text-xs text-slate-100 whitespace-pre-wrap leading-relaxed">
+                    {msgText}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Delivery Log History */}
+          <div className="glass-panel rounded-2xl p-5">
+            <h3 className="text-sm font-bold text-white mb-3">
+              Lịch Sử Gửi Báo Cáo Zalo ({state.history.length})
+            </h3>
+            {state.history.length === 0 ? (
+              <div className="text-xs text-slate-500 py-4 text-center">
+                Chưa có lịch sử gửi nào. Bấm "Gửi thử ngay vào Zalo" sau khi chọn nhóm trên VPS để kiểm tra.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {state.history.map((h) => (
+                  <div
+                    key={h.id}
+                    className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-white">
+                        {h.ok ? '✅' : '❌'} {h.targetGroupName || h.targetGroupId}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">{h.sentAtVn}</span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-400">
+                      [{h.trigger === 'auto_schedule' ? 'Tự động 08:00' : 'Gửi thủ công'}] {h.statusMessage}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

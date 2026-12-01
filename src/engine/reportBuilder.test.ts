@@ -1,0 +1,104 @@
+import { describe, expect, it } from 'vitest';
+import { getInitialDatasets } from '../data/seedData';
+import { buildZaloReportMessage, getDefaultZaloConfig } from './reportBuilder';
+
+describe('Zalo 08:00 AM Report Builder', () => {
+  it('builds a clean daily briefing that NEVER starts with # (safe for zalo-gateway selfListen)', () => {
+    const datasets = getInitialDatasets();
+    const config = getDefaultZaloConfig();
+    const res = buildZaloReportMessage(datasets, config, {
+      now: new Date('2026-11-29T01:00:00Z'), // 08:00 VN
+      forceReportType: 'daily',
+    });
+
+    expect(res.reportType).toBe('daily');
+    expect(res.datasetMonth).toBe('2026-11');
+    expect(res.messages.length).toBe(3);
+    expect(res.messages.every((m) => !m.startsWith('#'))).toBe(true);
+    expect(res.messages[0]).toContain('$509.96');
+    expect(res.messages[0]).toContain('+$157.05'); // exact penny match with Backstage Card 3!
+    expect(res.messages[0]).toContain('THƯỞNG KHÍCH LỆ TĂNG BẬC');
+    expect(res.messages[0]).toContain('THƯỞNG KHÍCH LỆ NĂNG ĐỘNG');
+    expect(res.messages[0]).toContain('GIA TĂNG DOANH THU');
+    expect(res.messages[0]).toContain('8d/24h3m'); // exact live miu6868__!
+    expect(res.messages[0]).toContain('+0h57m'); // exact live miu6868__ gap!
+    expect(res.messages[0]).toContain('22d/84h24m'); // exact live nii_yeuuu!
+    expect(res.messages[0]).not.toContain('Top ngày 28/11'); // never fabricate daily top from estimated seed!
+    expect(res.messages[1]).toContain('LỘ TRÌNH CHỐT');
+    expect(res.messages[1]).toContain('@ceeeee07');
+    expect(res.messages[1]).toContain('@emvixinh99');
+    expect(res.messages[1]).toContain('@nyny17087');
+    expect(res.messages[2]).toContain('VIỆC QUAN TRỌNG CẦN LÀM NGAY HÔM NAY');
+    expect(res.messages[2]).toContain('ƯU TIÊN SỐ 1');
+    expect(res.messages[2]).toContain('ƯU TIÊN SỐ 2');
+    expect(res.messages[2]).toContain('ƯU TIÊN SỐ 3');
+    expect(res.messages[2]).toContain('1h0m'); // bupbebangbonh valid day >= 1h00m minimum!
+    expect(res.messages[2]).not.toContain('$');
+  });
+
+  it('builds monthly wrap-up automatically on the 1st of the month (always wrapping prev month & confirming auto-created new month)', () => {
+    const datasets = getInitialDatasets();
+    const config = getDefaultZaloConfig();
+    const res = buildZaloReportMessage(datasets, config, {
+      now: new Date('2026-12-01T01:00:00Z'), // 08:00 VN on Dec 1
+    });
+
+    expect(res.reportType).toBe('monthly_wrap');
+    expect(res.datasetMonth).toBe('2026-11');
+    expect(res.message.startsWith('#')).toBe(false);
+    expect(res.message).toContain('TỔNG KẾT THÁNG');
+    expect(res.message).toContain('Đã tự động tạo Tháng 12/2026');
+    expect(res.message).not.toContain('Tạo tháng mới trên Web KPI Studio');
+    expect(res.message).toContain('@ubb3008');
+
+    // On Day 2 (02/12 08:00 VN), automatically switches daily report to 2026-12!
+    const day2 = buildZaloReportMessage(datasets, config, {
+      now: new Date('2026-12-02T01:00:00Z'),
+    });
+    expect(day2.reportType).toBe('daily');
+    expect(day2.datasetMonth).toBe('2026-12');
+  });
+
+  it('NEVER falsely flags an active 27/28-day creator (@nyny17087) as absent >= 2 days on in-progress UTC day', () => {
+    const datasets = getInitialDatasets();
+    const nov = datasets.find((d) => d.month === '2026-11')!;
+    // Reproduce exact 29/11 08:40 VN scenario where 28/11 & 29/11 had real sync logs for other creators
+    nov.dailyLogs.push(
+      {
+        id: '2026-11-28_ubb3008_real',
+        date: '2026-11-28',
+        creatorId: 'ubb3008',
+        diamonds: 100,
+        battleDiamonds: 0,
+        liveHours: 1,
+        isValidDay: true,
+        isStarDay: false,
+        isActiveInteractionDay: false,
+        isConsistentPresenceDay: false,
+        isEstimated: false,
+        notes: 'Đồng bộ Backstage (chrome_manual)',
+      },
+      {
+        id: '2026-11-29_ubb3008_real',
+        date: '2026-11-29',
+        creatorId: 'ubb3008',
+        diamonds: 200,
+        battleDiamonds: 0,
+        liveHours: 2.5,
+        isValidDay: true,
+        isStarDay: false,
+        isActiveInteractionDay: false,
+        isConsistentPresenceDay: false,
+        isEstimated: false,
+        notes: 'Đồng bộ Backstage (chrome_manual)',
+      }
+    );
+    const res = buildZaloReportMessage(datasets, getDefaultZaloConfig(), {
+      now: new Date('2026-11-29T01:40:00Z'), // 29/11 08:40 VN
+      forceReportType: 'daily',
+    });
+
+    expect(res.messages[2]).not.toContain('nghỉ ≥ 2 ngày');
+    expect(res.messages[2]).not.toContain('Gọi ngay Idol trụ cột nghỉ');
+  });
+});

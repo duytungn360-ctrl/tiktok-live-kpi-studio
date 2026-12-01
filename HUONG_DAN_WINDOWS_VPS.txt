@@ -1,0 +1,31 @@
+=====================================================================
+  HUONG DAN CHAY TIKTOK LIVE KPI STUDIO TREN WINDOWS VPS (BAN V1.1)
+  TU DONG KEO BACKSTAGE 07:45 -> TU DONG BAO CAO ZALO 08:00
+=====================================================================
+
+CAM KET AN TOAN:
+- Chay rieng o cong 5178, ho so Chrome rieng trong data\chrome_backstage_profile.
+- KHONG sua, KHONG tat, KHONG anh huong du an tiktok-idol-manager (cong 8080 & 5055).
+- Chi goi HTTP toi http://127.0.0.1:5055 voi strict_group=true.
+
+BUOC 1: COPY & GIAI NEN DE LEN THU MUC CU TREN VPS
+- Copy file "tiktok_kpi_studio_windows_vps.zip" sang VPS va giai nen de len
+  thu muc "tiktok_kpi_studio_windows_vps" (thu muc data\ cua anh van giu nguyen 100%).
+
+BUOC 2: DANG NHAP BACKSTAGE 1 LAN DUY NHAT TREN VPS
+- Nhan dup file: DANG_NHAP_BACKSTAGE_1_LAN.bat
+- Cua so Chrome se tu mo thang vao live-backstage.tiktok.com.
+- Anh dang nhap tai khoan dai ly nhu binh thuong (tu xu ly 2FA/CAPTCHA neu co).
+- Thay trang Thuong khich le hien du so lieu -> DONG CUA SO CHROME lai la phien da duoc luu!
+
+BUOC 3: CHAY SERVER 24/7
+- Nhan dup file: START_KPI_STUDIO_VPS.bat (thu nho xuong Taskbar, khong bam X).
+
+BUOC 4: BAT LICH 07:45 BACKSTAGE + 08:00 ZALO TREN WEB
+- Mo trinh duyet (nhan dup MO_TRINH_DUYET.bat) -> tab "Tu dong Backstage & Zalo":
+  1. Khung Co che 1 (07:45): Tich "DANG BAT 07:45" -> bam "Luu lich 07:45"
+     -> bam "Dong bo Backstage ngay" de test keo so that luon!
+  2. Khung Co che 2 (Bookmarklet): Keo nut "Dong bo TikTok KPI" tha len thanh dau trang
+     Chrome de khi can keo so giua ngay chi bam dung 1 click!
+  3. Khung Zalo 08:00: Chon nhom Zalo -> tich "DANG BAT TU DONG" -> "Luu cau hinh".
+=====================================================================

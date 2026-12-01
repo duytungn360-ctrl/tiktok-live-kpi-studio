@@ -1,0 +1,1206 @@
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getInitialDatasets } from '../src/data/seedData';
+import {
+  applyBackstageSnapshotToDatasets,
+  ensureCurrentMonthDataset,
+  getDefaultBackstageConfig,
+} from '../src/engine/backstageSync';
+import {
+  buildZaloReportMessage,
+  getDefaultZaloConfig,
+  getVnTimeParts,
+} from '../src/engine/reportBuilder';
+import {
+  diffAndBuildWatchdogAlerts,
+  getDefaultWatchdogConfig,
+  getInitialWatchdogState,
+  isWithinQuietHours,
+} from '../src/engine/watchdogEngine';
+import type {
+  BackstageSyncConfig,
+  BackstageSyncLog,
+  BackstageSyncPayload,
+  BackstageSyncState,
+  BackstageWatchdogConfig,
+  BackstageWatchdogState,
+  MonthDataset,
+  ZaloDeliveryLog,
+  ZaloGatewayHealth,
+  ZaloGroupInfo,
+  ZaloReportConfig,
+  ZaloReportState,
+} from '../src/types/kpi';
+import {
+  hasSavedChromeProfile,
+  openBackstageLoginSession,
+  runBackstageAutoSync,
+  runBackstageWatchdogScan,
+} from './backstageSyncWorker';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.resolve(process.env.KPI_DATA_DIR || path.join(ROOT_DIR, 'data'));
+const DIST_DIR = path.resolve(ROOT_DIR, 'dist');
+
+const PORT = Number(process.env.PORT || 5178);
+const HOST = process.env.HOST || '0.0.0.0';
+const DEFAULT_ZALO_GW = process.env.ZALO_GATEWAY_URL || 'http://127.0.0.1:5055';
+
+const DATASETS_FILE = path.join(DATA_DIR, 'datasets.json');
+const ZALO_CONFIG_FILE = path.join(DATA_DIR, 'zalo_report_config.json');
+const ZALO_STATE_FILE = path.join(DATA_DIR, 'zalo_report_state.json');
+const BS_CONFIG_FILE = path.join(DATA_DIR, 'backstage_sync_config.json');
+const BS_STATE_FILE = path.join(DATA_DIR, 'backstage_sync_state.json');
+const WD_CONFIG_FILE = path.join(DATA_DIR, 'watchdog_config.json');
+const WD_STATE_FILE = path.join(DATA_DIR, 'watchdog_state.json');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function atomicWriteJson(filePath: string, data: unknown) {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function loadDatasets(): MonthDataset[] {
+  try {
+    if (fs.existsSync(DATASETS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(DATASETS_FILE, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].month) {
+        // 1. Safely tag legacy v1.0 synthetic seed backfill logs (no notes, <= 2026-11-28) as estimated
+        const migrated = (parsed as MonthDataset[]).map((ds) => ({
+          ...ds,
+          dailyLogs: Array.isArray(ds.dailyLogs)
+            ? ds.dailyLogs.map((l) =>
+                l.isEstimated === undefined && !l.notes && l.date <= '2026-11-28'
+                  ? { ...l, isEstimated: true }
+                  : l
+              )
+            : [],
+        }));
+        // 2. Automatically create the new VN calendar month on Mùng 1 & sync starting tiers from finalized prev month!
+        const ensured = ensureCurrentMonthDataset(migrated);
+        if (ensured.changed) {
+          atomicWriteJson(DATASETS_FILE, ensured.datasets);
+          if (ensured.createdMonth) {
+            console.log(
+              `[KPI STUDIO] 🗓️ Đã tự động tạo tháng mới ${ensured.createdMonth} từ kết quả chốt tháng trước!`
+            );
+          }
+        }
+        return ensured.datasets;
+      }
+    }
+  } catch (err) {
+    console.warn('[KPI STUDIO] Failed reading datasets.json, falling back to seed:', err);
+  }
+  const seed = ensureCurrentMonthDataset(getInitialDatasets()).datasets;
+  atomicWriteJson(DATASETS_FILE, seed);
+  return seed;
+}
+
+function saveDatasets(datasets: MonthDataset[]) {
+  atomicWriteJson(DATASETS_FILE, datasets);
+}
+
+function loadZaloConfig(): ZaloReportConfig {
+  const defaults: ZaloReportConfig = {
+    ...getDefaultZaloConfig(),
+    zaloGatewayUrl: DEFAULT_ZALO_GW,
+  };
+  try {
+    if (fs.existsSync(ZALO_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ZALO_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return { ...defaults, ...parsed };
+      }
+    }
+  } catch (err) {
+    console.warn('[KPI STUDIO] Failed reading zalo_report_config.json:', err);
+  }
+  atomicWriteJson(ZALO_CONFIG_FILE, defaults);
+  return defaults;
+}
+
+function saveZaloConfig(cfg: ZaloReportConfig) {
+  atomicWriteJson(ZALO_CONFIG_FILE, cfg);
+}
+
+function loadZaloState(): ZaloReportState {
+  const empty: ZaloReportState = {
+    lastAutoSentDate: null,
+    lastAttemptDate: null,
+    failedAttemptsToday: 0,
+    history: [],
+  };
+  try {
+    if (fs.existsSync(ZALO_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ZALO_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return { ...empty, ...parsed, history: Array.isArray(parsed.history) ? parsed.history : [] };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveZaloState(state: ZaloReportState) {
+  state.history = state.history.slice(0, 50);
+  atomicWriteJson(ZALO_STATE_FILE, state);
+}
+
+function loadBackstageConfig(): BackstageSyncConfig {
+  const defaults = getDefaultBackstageConfig();
+  try {
+    if (fs.existsSync(BS_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BS_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return { ...defaults, ...parsed };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  atomicWriteJson(BS_CONFIG_FILE, defaults);
+  return defaults;
+}
+
+function saveBackstageConfig(cfg: BackstageSyncConfig) {
+  atomicWriteJson(BS_CONFIG_FILE, cfg);
+}
+
+let backstageSyncInProgress = false;
+
+function loadBackstageState(): BackstageSyncState {
+  const cfg = loadBackstageConfig();
+  const empty: BackstageSyncState = {
+    lastAutoSyncDate: null,
+    lastSuccessAtVn: null,
+    lastStatus: 'never',
+    lastMessage: 'Chưa đồng bộ tự động lần nào.',
+    profileExists: hasSavedChromeProfile(ROOT_DIR, cfg),
+    isRunning: backstageSyncInProgress,
+    history: [],
+  };
+  try {
+    if (fs.existsSync(BS_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BS_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...empty,
+          ...parsed,
+          profileExists: hasSavedChromeProfile(ROOT_DIR, cfg),
+          isRunning: backstageSyncInProgress,
+          history: Array.isArray(parsed.history) ? parsed.history : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveBackstageState(state: BackstageSyncState) {
+  state.history = state.history.slice(0, 30);
+  atomicWriteJson(BS_STATE_FILE, state);
+}
+
+function loadWatchdogConfig(): BackstageWatchdogConfig {
+  const defaults = getDefaultWatchdogConfig();
+  try {
+    if (fs.existsSync(WD_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(WD_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return { ...defaults, ...parsed };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  atomicWriteJson(WD_CONFIG_FILE, defaults);
+  return defaults;
+}
+
+function saveWatchdogConfig(cfg: BackstageWatchdogConfig) {
+  atomicWriteJson(WD_CONFIG_FILE, cfg);
+}
+
+function loadWatchdogState(): BackstageWatchdogState {
+  const empty = getInitialWatchdogState();
+  try {
+    if (fs.existsSync(WD_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(WD_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...empty,
+          ...parsed,
+          unreadByCategory: { ...empty.unreadByCategory, ...(parsed.unreadByCategory || {}) },
+          seenNoticeIds: Array.isArray(parsed.seenNoticeIds) ? parsed.seenNoticeIds : [],
+          seenViolationStates:
+            parsed.seenViolationStates && typeof parsed.seenViolationStates === 'object'
+              ? parsed.seenViolationStates
+              : {},
+          deadlineWarnedIds: Array.isArray(parsed.deadlineWarnedIds) ? parsed.deadlineWarnedIds : [],
+          latestNotices: Array.isArray(parsed.latestNotices) ? parsed.latestNotices : [],
+          latestViolations: Array.isArray(parsed.latestViolations) ? parsed.latestViolations : [],
+          alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveWatchdogState(state: BackstageWatchdogState) {
+  state.alertHistory = state.alertHistory.slice(0, 40);
+  atomicWriteJson(WD_STATE_FILE, state);
+}
+
+function buildWatchdogDailySummary() {
+  const wd = loadWatchdogState();
+  if (!wd.initialized && wd.healthScore === null && wd.unreadTotal === 0) return undefined;
+  const openAppealsCount = wd.latestViolations.filter((v) => {
+    const s = (v.appealStatus || '').toLowerCase();
+    return s.includes('đang mở') || s.includes('open') || s.includes('chưa khiếu nại');
+  }).length;
+  return {
+    healthScore: wd.healthScore,
+    unreadTotal: wd.unreadTotal,
+    openAppealsCount,
+    unreadCreatorCount: wd.unreadByCategory.creator,
+    unreadOperationCount: wd.unreadByCategory.operation,
+  };
+}
+
+function cleanGatewayUrl(url: string): string {
+  return String(url || DEFAULT_ZALO_GW).trim().replace(/\/+$/, '');
+}
+
+// Read-only health check against shared zalo-gateway (Port 5055) — NEVER mutates sessions/config!
+async function checkZaloGatewayHealth(gatewayUrl: string): Promise<ZaloGatewayHealth> {
+  const base = cleanGatewayUrl(gatewayUrl);
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const resp = await fetch(`${base}/api/zalo/health`, { signal: controller.signal });
+    clearTimeout(timer);
+
+    if (!resp.ok) {
+      return {
+        reachable: true,
+        ok: false,
+        has_active_bot: false,
+        default_bot_name: '',
+        error: `Zalo Gateway HTTP ${resp.status}`,
+      };
+    }
+    const data = (await resp.json()) as Record<string, unknown>;
+    return {
+      reachable: true,
+      ok: Boolean(data.ok),
+      has_active_bot: Boolean(data.has_active_bot),
+      default_bot_name: String(data.default_bot_name || ''),
+      uptime_seconds: typeof data.uptime_seconds === 'number' ? data.uptime_seconds : undefined,
+      sessions: Array.isArray(data.sessions) ? (data.sessions as ZaloGatewayHealth['sessions']) : [],
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      ok: false,
+      has_active_bot: false,
+      default_bot_name: '',
+      error: `Không kết nối được Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function fetchZaloGroups(
+  gatewayUrl: string,
+  companyId: string,
+  refresh = false
+): Promise<{ ok: boolean; groups: ZaloGroupInfo[]; msg?: string }> {
+  const base = cleanGatewayUrl(gatewayUrl);
+  const cid = encodeURIComponent(companyId || 'comp_default');
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch(
+      `${base}/api/zalo/groups/${cid}${refresh ? '?refresh=1' : ''}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    const data = (await resp.json()) as { ok?: boolean; groups?: ZaloGroupInfo[]; msg?: string };
+    return {
+      ok: Boolean(data.ok),
+      groups: Array.isArray(data.groups) ? data.groups : [],
+      msg: data.msg,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      groups: [],
+      msg: `Không thể lấy danh sách nhóm từ ${base}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function sendRawZaloMessage(
+  config: ZaloReportConfig,
+  rawText: string
+): Promise<{ ok: boolean; statusMessage: string }> {
+  const safeMessage = rawText.trim().replace(/^#+/, '📊 ');
+  const targetGroupId = String(config.targetGroupId || '').trim();
+  const targetGroupName = String(config.targetGroupName || targetGroupId).trim();
+  const companyId = String(config.companyId || 'comp_default').trim();
+  const base = cleanGatewayUrl(config.zaloGatewayUrl);
+
+  if (!targetGroupId) {
+    return {
+      ok: false,
+      statusMessage: 'Chưa cấu hình Nhóm Zalo nhận báo cáo (strict_group=true chặn gửi nhầm).',
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const resp = await fetch(`${base}/api/zalo/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        company_id: companyId,
+        group_id: targetGroupId,
+        group_name: targetGroupName,
+        strict_group: true,
+        is_user: false,
+        message: safeMessage,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    let data: { ok?: boolean; msg?: string; error?: string; resolved_target_id?: string } = {};
+    try {
+      data = (await resp.json()) as typeof data;
+    } catch {
+      // non-json response
+    }
+
+    if (resp.ok && data.ok) {
+      return {
+        ok: true,
+        statusMessage: `${data.msg || 'Đã gửi Zalo thành công'}${data.resolved_target_id ? ` (Group ID: ${data.resolved_target_id})` : ''}`,
+      };
+    }
+    return {
+      ok: false,
+      statusMessage: `Gateway báo lỗi (HTTP ${resp.status}): ${data.msg || data.error || 'Không rõ nguyên nhân'}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusMessage: `Không kết nối được Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function dispatchZaloReport(
+  config: ZaloReportConfig,
+  trigger: 'auto_schedule' | 'manual_test',
+  options?: { forceReportType?: 'daily' | 'monthly_wrap'; customMessage?: string }
+): Promise<ZaloDeliveryLog> {
+  const vnNow = getVnTimeParts();
+  const datasets = loadDatasets();
+  const built = buildZaloReportMessage(datasets, config, {
+    forceReportType: options?.forceReportType,
+    watchdogSummary: buildWatchdogDailySummary(),
+  });
+
+  const messagesToSend = options?.customMessage?.trim()
+    ? [options.customMessage.trim().replace(/^#+/, '📊 ')]
+    : built.messages.map((m) => m.replace(/^#+/, '📊 '));
+
+  let sentCount = 0;
+  let lastStatusMsg = '';
+  for (let i = 0; i < messagesToSend.length; i++) {
+    const res = await sendRawZaloMessage(config, messagesToSend[i]);
+    lastStatusMsg = res.statusMessage;
+    if (res.ok) {
+      sentCount += 1;
+      if (i < messagesToSend.length - 1) {
+        // Pause 1.2s between Message 1 (KPI Analysis) and Message 2 (ROI Opportunities) for clean ordering
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+    } else {
+      break;
+    }
+  }
+
+  const allOk = sentCount === messagesToSend.length && sentCount > 0;
+  const summaryMsg =
+    messagesToSend.length > 1
+      ? allOk
+        ? `Đã gửi thành công ${sentCount}/${messagesToSend.length} tin Zalo liên tiếp (1: Phân tích 3 Quỹ · 2: Lộ trình $1.1K · 3: Checklist việc hôm nay)`
+        : `Gửi được ${sentCount}/${messagesToSend.length} tin — lỗi: ${lastStatusMsg}`
+      : lastStatusMsg;
+
+  return {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    sentAt: new Date().toISOString(),
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    trigger,
+    reportType: built.reportType,
+    targetGroupId: String(config.targetGroupId || '').trim(),
+    targetGroupName: String(config.targetGroupName || config.targetGroupId || '').trim(),
+    companyId: String(config.companyId || 'comp_default').trim(),
+    ok: allOk,
+    statusMessage: summaryMsg,
+    messagePreview: (messagesToSend[0] || '').slice(0, 260),
+  };
+}
+
+function ingestBackstagePayload(payload: BackstageSyncPayload): {
+  log: BackstageSyncLog;
+  datasets: MonthDataset[];
+} {
+  const vnNow = getVnTimeParts();
+  const applied = applyBackstageSnapshotToDatasets(loadDatasets(), payload);
+  saveDatasets(applied.datasets);
+
+  const log: BackstageSyncLog = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    syncedAt: new Date().toISOString(),
+    syncedAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    source: payload.source,
+    status: 'ok',
+    month: applied.targetMonth,
+    targetDate: applied.targetDate,
+    creatorsSynced: applied.creatorsSynced,
+    totalDiamonds: applied.totalDiamonds,
+    deltaDiamonds: applied.deltaDiamonds,
+    totalBonus: applied.totalBonus,
+    message: `Đồng bộ thành công ${applied.creatorsSynced} Idol (${applied.targetMonth}, ngày ${applied.targetDate}). Biến động: ${applied.deltaDiamonds >= 0 ? '+' : ''}${applied.deltaDiamonds.toLocaleString('vi-VN')} KC | Tổng thưởng: $${applied.totalBonus.toFixed(2)}${applied.verificationNote ? ` | ${applied.verificationNote}` : ''}`,
+  };
+
+  const st = loadBackstageState();
+  st.lastStatus = 'ok';
+  st.lastSuccessAtVn = log.syncedAtVn;
+  st.lastMessage = log.message;
+  if (payload.source === 'chrome_auto_0745') {
+    st.lastAutoSyncDate = vnNow.dateStr;
+  }
+  st.history.unshift(log);
+  saveBackstageState(st);
+
+  return { log, datasets: applied.datasets };
+}
+
+async function executeChromeBackstageSync(
+  source: 'chrome_auto_0745' | 'chrome_manual'
+): Promise<BackstageSyncLog> {
+  if (backstageSyncInProgress) {
+    const vnNow = getVnTimeParts();
+    return {
+      id: `${Date.now()}_busy`,
+      syncedAt: new Date().toISOString(),
+      syncedAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+      source,
+      status: 'error',
+      month: vnNow.monthKey,
+      targetDate: vnNow.dateStr,
+      creatorsSynced: 0,
+      totalDiamonds: 0,
+      deltaDiamonds: 0,
+      totalBonus: 0,
+      message: 'Đang có tiến trình đồng bộ Backstage khác chạy, vui lòng đợi vài giây.',
+    };
+  }
+
+  backstageSyncInProgress = true;
+  const vnNow = getVnTimeParts();
+  const cfg = loadBackstageConfig();
+
+  try {
+    const result = await runBackstageAutoSync(ROOT_DIR, cfg, source);
+    if (result.status === 'ok' && result.payload) {
+      const { log } = ingestBackstagePayload(result.payload);
+      return log;
+    }
+
+    const log: BackstageSyncLog = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      syncedAt: new Date().toISOString(),
+      syncedAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+      source,
+      status: result.status,
+      month: vnNow.monthKey,
+      targetDate: vnNow.dateStr,
+      creatorsSynced: 0,
+      totalDiamonds: 0,
+      deltaDiamonds: 0,
+      totalBonus: 0,
+      message: result.message,
+    };
+
+    const st = loadBackstageState();
+    st.lastStatus = result.status;
+    st.lastMessage = result.message;
+    if (source === 'chrome_auto_0745') {
+      // Mark attempted today so we don't spam login window or Zalo alerts every 30s
+      st.lastAutoSyncDate = vnNow.dateStr;
+    }
+    st.history.unshift(log);
+    saveBackstageState(st);
+
+    // If session expired or CAPTCHA required, notify user via Zalo (strict_group) so they can re-login in 10s!
+    if (result.status === 'auth_required' && cfg.alertZaloOnAuthRequired) {
+      const zCfg = loadZaloConfig();
+      if (zCfg.targetGroupId.trim()) {
+        const alertMsg = [
+          `⚠️ CẦN ĐĂNG NHẬP LẠI TIKTOK LIVE BACKSTAGE (${vnNow.displayDate} ${vnNow.timeStr})`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `• Lý do: ${result.message}`,
+          `• Cách xử lý (10 giây): Mở VPS Windows → nhấn đúp file DANG_NHAP_BACKSTAGE_1_LAN.bat → đăng nhập lại tài khoản Backstage rồi đóng Chrome.`,
+          `• Sau đó mở Web KPI Studio bấm "Đồng bộ Backstage ngay" hoặc đợi lịch 07:45 sáng hôm sau.`,
+        ].join('\n');
+        await sendRawZaloMessage(zCfg, alertMsg);
+      }
+    }
+
+    return log;
+  } finally {
+    backstageSyncInProgress = false;
+  }
+}
+
+async function executeWatchdogScan(trigger: 'auto' | 'manual'): Promise<{
+  ok: boolean;
+  msg: string;
+  alertsSent: number;
+  state: BackstageWatchdogState;
+}> {
+  if (backstageSyncInProgress) {
+    return {
+      ok: false,
+      msg: 'Đang có tiến trình Chrome đồng bộ Backstage khác chạy, thử lại sau vài giây.',
+      alertsSent: 0,
+      state: loadWatchdogState(),
+    };
+  }
+
+  backstageSyncInProgress = true;
+  const vnNow = getVnTimeParts();
+  const bsCfg = loadBackstageConfig();
+  const wdCfg = loadWatchdogConfig();
+  const zCfg = loadZaloConfig();
+  const prevState = loadWatchdogState();
+
+  try {
+    const res = await runBackstageWatchdogScan(ROOT_DIR, bsCfg, vnNow.monthKey);
+    if (res.status !== 'ok' || !res.snapshot) {
+      prevState.lastScanAtVn = `${vnNow.displayDate} ${vnNow.fullTimeStr}`;
+      prevState.lastScanTs = Date.now();
+      prevState.lastStatus = res.status;
+      prevState.lastMessage = res.message;
+      saveWatchdogState(prevState);
+
+      if (res.status === 'auth_required' && bsCfg.alertZaloOnAuthRequired && zCfg.targetGroupId.trim()) {
+        const alertMsg = [
+          `⚠️ CẦN ĐĂNG NHẬP LẠI TIKTOK LIVE BACKSTAGE (${vnNow.displayDate} ${vnNow.timeStr})`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `• Lý do: ${res.message}`,
+          `• Anh mở VPS Windows nhấn đúp DANG_NHAP_BACKSTAGE_1_LAN.bat để đăng nhập lại (10 giây) nhé!`,
+        ].join('\n');
+        await sendRawZaloMessage(zCfg, alertMsg);
+      }
+
+      return { ok: false, msg: res.message, alertsSent: 0, state: prevState };
+    }
+
+    const { nextState, alerts, isBaselineInit } = diffAndBuildWatchdogAlerts(
+      prevState,
+      res.snapshot,
+      wdCfg,
+      vnNow,
+      Date.now(),
+      zCfg.dashboardUrl
+    );
+
+    if (isBaselineInit) {
+      nextState.alertHistory.unshift({
+        id: `${Date.now()}_base`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'baseline',
+        summary: `Khởi tạo mốc theo dõi (${res.snapshot.notices.length} thông báo cũ, ${res.snapshot.violations.length} vi phạm, Điểm tuân thủ ${res.snapshot.healthScore ?? 'N/A'}/100)`,
+        ok: true,
+        statusMessage: 'Không xả tin cũ vào Zalo — từ giờ chỉ báo tin mới.',
+      });
+    }
+
+    let alertsSent = 0;
+    for (const alert of alerts) {
+      const sendRes = await sendRawZaloMessage(zCfg, alert.message);
+      if (sendRes.ok) alertsSent += 1;
+      nextState.alertHistory.unshift({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: alert.kind,
+        summary: alert.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+    }
+
+    saveWatchdogState(nextState);
+    if (trigger === 'auto') {
+      console.log(
+        `[WATCHDOG] ✅ ${nextState.lastMessage} (đã gửi ${alertsSent} cảnh báo Zalo)`
+      );
+    }
+    return { ok: true, msg: nextState.lastMessage, alertsSent, state: nextState };
+  } finally {
+    backstageSyncInProgress = false;
+  }
+}
+
+// ── Triple VN Scheduler (Decoupled): 07:45 Backstage Auto-Sync + 08:00 Zalo Report + Hourly Watchdog ──
+// IMPORTANT: Zalo 08:00 dispatch has its OWN independent lock so Chrome/Watchdog can NEVER block 08:00 delivery!
+let chromeSchedulerBusy = false;
+let zaloSchedulerBusy = false;
+let autoSyncAttemptDate = '';
+let autoSyncFailCountToday = 0;
+let lastAutoSyncAttemptTs = 0;
+
+function parseTimeToMinutes(hhmm: string): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '08:00').trim());
+  if (!m) return 8 * 60;
+  return Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2]));
+}
+
+function withHardTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} quá thời gian chờ (${Math.round(ms / 1000)}s)`)), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+async function runZaloSchedulerTick() {
+  if (zaloSchedulerBusy) return;
+  zaloSchedulerBusy = true;
+  try {
+    const vnNow = getVnTimeParts();
+    const zCfg = loadZaloConfig();
+    if (!zCfg.enabled || !zCfg.targetGroupId.trim()) return;
+
+    const zState = loadZaloState();
+    if (zState.lastAutoSentDate === vnNow.dateStr) return;
+
+    if (zState.lastAttemptDate !== vnNow.dateStr) {
+      zState.failedAttemptsToday = 0;
+    }
+    const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
+    // Wide 60-minute catch-up window (e.g. 08:00–09:00) so brief VPS/Chrome delays NEVER skip the day!
+    const inZaloWindow =
+      vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
+    if (!inZaloWindow || zState.failedAttemptsToday >= 3) return;
+
+    // If 07:45 Backstage sync is actively finishing right at 08:00–08:02, wait up to 2 mins for fresh data!
+    if (backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2) {
+      return;
+    }
+
+    console.log(
+      `[KPI SCHEDULER] ⏰ Đúng lịch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) — Đang gửi báo cáo KPI vào nhóm Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
+    );
+
+    const log = await dispatchZaloReport(zCfg, 'auto_schedule');
+    zState.lastAttemptDate = vnNow.dateStr;
+    zState.history.unshift(log);
+    if (log.ok) {
+      zState.lastAutoSentDate = vnNow.dateStr;
+      zState.failedAttemptsToday = 0;
+      console.log(`[KPI SCHEDULER] ✅ ${log.statusMessage}`);
+    } else {
+      zState.failedAttemptsToday += 1;
+      console.warn(
+        `[KPI SCHEDULER] ⚠️ Lần thử ${zState.failedAttemptsToday}/3 thất bại: ${log.statusMessage}`
+      );
+    }
+    saveZaloState(zState);
+  } catch (err) {
+    console.error('[KPI SCHEDULER] Unexpected Zalo error:', err);
+  } finally {
+    zaloSchedulerBusy = false;
+  }
+}
+
+async function runChromeSchedulerTick() {
+  if (chromeSchedulerBusy) return;
+  chromeSchedulerBusy = true;
+  try {
+    const vnNow = getVnTimeParts();
+
+    // 1. 07:45 AM VN — Backstage Auto-Sync (runs BEFORE 08:00 Zalo report, 30-min window, max 2 retries!)
+    const bsCfg = loadBackstageConfig();
+    const bsState = loadBackstageState();
+    if (autoSyncAttemptDate !== vnNow.dateStr) {
+      autoSyncAttemptDate = vnNow.dateStr;
+      autoSyncFailCountToday = 0;
+    }
+    if (bsCfg.autoSyncEnabled && bsState.lastAutoSyncDate !== vnNow.dateStr) {
+      const syncMin = parseTimeToMinutes(bsCfg.syncTime);
+      const inSyncWindow =
+        vnNow.minutesSinceMidnight >= syncMin && vnNow.minutesSinceMidnight < syncMin + 30;
+      const cooldownReady = Date.now() - lastAutoSyncAttemptTs >= 3 * 60_000;
+      if (inSyncWindow && autoSyncFailCountToday < 2 && cooldownReady) {
+        lastAutoSyncAttemptTs = Date.now();
+        console.log(
+          `[BACKSTAGE SCHEDULER] 🔄 Đúng lịch ${bsCfg.syncTime} VN (${vnNow.displayDate}) — Đang kéo dữ liệu mới từ TikTok LIVE Backstage...`
+        );
+        try {
+          const log = await withHardTimeout(
+            executeChromeBackstageSync('chrome_auto_0745'),
+            180_000,
+            'Đồng bộ Chrome Backstage 07:45'
+          );
+          if (log.status !== 'ok') autoSyncFailCountToday += 1;
+          console.log(`[BACKSTAGE SCHEDULER] [${log.status.toUpperCase()}] ${log.message}`);
+        } catch (err) {
+          autoSyncFailCountToday += 1;
+          backstageSyncInProgress = false;
+          console.warn(
+            `[BACKSTAGE SCHEDULER] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+
+    // 2. Hourly Watchdog — TikTok Notifications & Violation Center (respects quiet hours 00:00–07:00)
+    const wdCfg = loadWatchdogConfig();
+    if (
+      wdCfg.enabled &&
+      !isWithinQuietHours(vnNow, wdCfg.quietHoursStart, wdCfg.quietHoursEnd)
+    ) {
+      // Avoid 07:40–08:05 window reserved for 07:45 KPI sync + 08:00 Zalo report
+      const syncMin = parseTimeToMinutes(bsCfg.syncTime);
+      const zCfg = loadZaloConfig();
+      const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
+      const nearScheduledJob =
+        (bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10) ||
+        (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5);
+
+      if (!nearScheduledJob) {
+        const wdState = loadWatchdogState();
+        const intervalMs = Math.max(15, wdCfg.intervalMinutes || 60) * 60_000;
+        if (Date.now() - (wdState.lastScanTs || 0) >= intervalMs) {
+          try {
+            await withHardTimeout(executeWatchdogScan('auto'), 120_000, 'Quét Watchdog Backstage');
+          } catch (err) {
+            backstageSyncInProgress = false;
+            console.warn(
+              `[WATCHDOG] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[CHROME SCHEDULER] Unexpected error:', err);
+  } finally {
+    chromeSchedulerBusy = false;
+  }
+}
+
+async function runSchedulerTick() {
+  // Proactively ensure the current VN calendar month exists on Mùng 1 rollover (zero-touch!)
+  try {
+    loadDatasets();
+  } catch {
+    // ignore
+  }
+  // Run Zalo & Chrome schedulers independently in parallel — Chrome can NEVER block 08:00 Zalo!
+  await Promise.allSettled([runZaloSchedulerTick(), runChromeSchedulerTick()]);
+}
+
+// ── Express HTTP Server ──
+const app = express();
+app.use(express.json({ limit: '15mb' }));
+
+// Safe CORS + Chrome Private Network Access ONLY for Backstage Bookmarklet endpoint
+app.use('/api/backstage', (req, res, next) => {
+  const origin = req.headers.origin || '';
+  if (
+    origin === 'https://live-backstage.tiktok.com' ||
+    origin.startsWith('http://127.0.0.1') ||
+    origin.startsWith('http://localhost')
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  return next();
+});
+
+app.get('/api/health', (_req, res) => {
+  const vnNow = getVnTimeParts();
+  const zCfg = loadZaloConfig();
+  const zState = loadZaloState();
+  const bsCfg = loadBackstageConfig();
+  const bsState = loadBackstageState();
+  const wdCfg = loadWatchdogConfig();
+  const wdState = loadWatchdogState();
+  res.json({
+    ok: true,
+    service: 'tiktok-live-kpi-studio',
+    port: PORT,
+    vnTime: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    scheduleEnabled: zCfg.enabled,
+    scheduleTime: zCfg.scheduleTime,
+    targetGroupId: zCfg.targetGroupId,
+    targetGroupName: zCfg.targetGroupName,
+    lastAutoSentDate: zState.lastAutoSentDate,
+    failedAttemptsToday: zState.failedAttemptsToday,
+    backstageAutoSyncEnabled: bsCfg.autoSyncEnabled,
+    backstageSyncTime: bsCfg.syncTime,
+    lastAutoSyncDate: bsState.lastAutoSyncDate,
+    backstageLastStatus: bsState.lastStatus,
+    watchdogEnabled: wdCfg.enabled,
+    watchdogHealthScore: wdState.healthScore,
+  });
+});
+
+app.get('/api/datasets', (_req, res) => {
+  res.json({ ok: true, datasets: loadDatasets() });
+});
+
+app.put('/api/datasets', (req, res) => {
+  const datasets = req.body?.datasets;
+  if (!Array.isArray(datasets) || datasets.length === 0) {
+    return res.status(400).json({ ok: false, msg: 'Dữ liệu datasets không hợp lệ' });
+  }
+  saveDatasets(datasets);
+  return res.json({ ok: true, count: datasets.length });
+});
+
+// ── Backstage Sync Endpoints ──
+app.get('/api/backstage/status', (_req, res) => {
+  res.json({
+    ok: true,
+    config: loadBackstageConfig(),
+    state: loadBackstageState(),
+    vnTime: getVnTimeParts(),
+  });
+});
+
+app.put('/api/backstage/config', (req, res) => {
+  const cur = loadBackstageConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const next: BackstageSyncConfig = {
+    ...cur,
+    autoSyncEnabled:
+      p.autoSyncEnabled !== undefined ? Boolean(p.autoSyncEnabled) : cur.autoSyncEnabled,
+    syncTime:
+      typeof p.syncTime === 'string' && /^\d{2}:\d{2}$/.test(p.syncTime)
+        ? p.syncTime
+        : cur.syncTime,
+    backstageUrl:
+      typeof p.backstageUrl === 'string' && p.backstageUrl.trim()
+        ? p.backstageUrl.trim()
+        : cur.backstageUrl,
+    alertZaloOnAuthRequired:
+      p.alertZaloOnAuthRequired !== undefined
+        ? Boolean(p.alertZaloOnAuthRequired)
+        : cur.alertZaloOnAuthRequired,
+    headless: p.headless !== undefined ? Boolean(p.headless) : cur.headless,
+    chromeProfileDir:
+      typeof p.chromeProfileDir === 'string' && p.chromeProfileDir.trim()
+        ? p.chromeProfileDir.trim()
+        : cur.chromeProfileDir,
+  };
+  saveBackstageConfig(next);
+  res.json({ ok: true, config: next, state: loadBackstageState() });
+});
+
+app.post('/api/backstage/sync', (req, res) => {
+  const payload = req.body as BackstageSyncPayload;
+  if (!payload || !Array.isArray(payload.creators) || payload.creators.length === 0) {
+    return res.status(400).json({ ok: false, msg: 'Payload đồng bộ không có danh sách Idol.' });
+  }
+  try {
+    const { log, datasets } = ingestBackstagePayload({
+      ...payload,
+      source: payload.source || 'bookmarklet',
+      capturedAt: payload.capturedAt || new Date().toISOString(),
+    });
+    return res.json({
+      ok: true,
+      creatorsSynced: log.creatorsSynced,
+      deltaDiamonds: log.deltaDiamonds,
+      totalDiamonds: log.totalDiamonds,
+      totalBonus: log.totalBonus,
+      log,
+      datasets,
+      state: loadBackstageState(),
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      msg: `Lỗi xử lý dữ liệu đồng bộ: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+});
+
+app.post('/api/backstage/run-chrome-sync', async (_req, res) => {
+  const log = await executeChromeBackstageSync('chrome_manual');
+  res.status(log.status === 'ok' ? 200 : 400).json({
+    ok: log.status === 'ok',
+    log,
+    datasets: loadDatasets(),
+    state: loadBackstageState(),
+  });
+});
+
+app.post('/api/backstage/open-login', async (_req, res) => {
+  const cfg = loadBackstageConfig();
+  // Fire asynchronously so HTTP response returns immediately while Chrome window opens on VPS desktop
+  openBackstageLoginSession(ROOT_DIR, cfg).catch((err) => {
+    console.error('[BACKSTAGE LOGIN] Error:', err);
+  });
+  res.json({
+    ok: true,
+    msg: 'Đang mở cửa sổ Chrome trên màn hình Desktop của VPS. Anh hãy đăng nhập Backstage rồi đóng Chrome để lưu phiên!',
+  });
+});
+
+// ── Watchdog (Notifications & Violation Center) Endpoints ──
+app.get('/api/watchdog/status', (_req, res) => {
+  res.json({
+    ok: true,
+    config: loadWatchdogConfig(),
+    state: loadWatchdogState(),
+    vnTime: getVnTimeParts(),
+  });
+});
+
+app.put('/api/watchdog/config', (req, res) => {
+  const cur = loadWatchdogConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const next: BackstageWatchdogConfig = {
+    ...cur,
+    enabled: p.enabled !== undefined ? Boolean(p.enabled) : cur.enabled,
+    intervalMinutes:
+      typeof p.intervalMinutes === 'number' && p.intervalMinutes >= 15
+        ? Math.min(360, Math.round(p.intervalMinutes))
+        : cur.intervalMinutes,
+    quietHoursStart:
+      typeof p.quietHoursStart === 'string' && /^\d{2}:\d{2}$/.test(p.quietHoursStart)
+        ? p.quietHoursStart
+        : cur.quietHoursStart,
+    quietHoursEnd:
+      typeof p.quietHoursEnd === 'string' && /^\d{2}:\d{2}$/.test(p.quietHoursEnd)
+        ? p.quietHoursEnd
+        : cur.quietHoursEnd,
+    alertViolationsImmediate:
+      p.alertViolationsImmediate !== undefined
+        ? Boolean(p.alertViolationsImmediate)
+        : cur.alertViolationsImmediate,
+    alertAppealDeadline24h:
+      p.alertAppealDeadline24h !== undefined
+        ? Boolean(p.alertAppealDeadline24h)
+        : cur.alertAppealDeadline24h,
+    alertScoreDrop:
+      p.alertScoreDrop !== undefined ? Boolean(p.alertScoreDrop) : cur.alertScoreDrop,
+    alertNoticeViolation:
+      p.alertNoticeViolation !== undefined
+        ? Boolean(p.alertNoticeViolation)
+        : cur.alertNoticeViolation,
+    alertNoticeCreator:
+      p.alertNoticeCreator !== undefined ? Boolean(p.alertNoticeCreator) : cur.alertNoticeCreator,
+    alertNoticeOperation:
+      p.alertNoticeOperation !== undefined
+        ? Boolean(p.alertNoticeOperation)
+        : cur.alertNoticeOperation,
+  };
+  saveWatchdogConfig(next);
+  res.json({ ok: true, config: next, state: loadWatchdogState() });
+});
+
+app.post('/api/watchdog/scan-now', async (_req, res) => {
+  const result = await executeWatchdogScan('manual');
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+// ── Zalo Report Endpoints ──
+app.get('/api/zalo/config', (_req, res) => {
+  res.json({
+    ok: true,
+    config: loadZaloConfig(),
+    state: loadZaloState(),
+    vnTime: getVnTimeParts(),
+  });
+});
+
+app.put('/api/zalo/config', (req, res) => {
+  const cur = loadZaloConfig();
+  const patch = req.body?.config ?? req.body ?? {};
+  const next: ZaloReportConfig = {
+    ...cur,
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+    scheduleTime:
+      typeof patch.scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(patch.scheduleTime)
+        ? patch.scheduleTime
+        : cur.scheduleTime,
+    timezone: 'Asia/Ho_Chi_Minh',
+    zaloGatewayUrl:
+      typeof patch.zaloGatewayUrl === 'string' && patch.zaloGatewayUrl.trim()
+        ? cleanGatewayUrl(patch.zaloGatewayUrl)
+        : cur.zaloGatewayUrl,
+    companyId:
+      typeof patch.companyId === 'string' && patch.companyId.trim()
+        ? patch.companyId.trim()
+        : cur.companyId,
+    targetGroupId:
+      typeof patch.targetGroupId === 'string' ? patch.targetGroupId.trim() : cur.targetGroupId,
+    targetGroupName:
+      typeof patch.targetGroupName === 'string'
+        ? patch.targetGroupName.trim()
+        : cur.targetGroupName,
+    reportMonth:
+      typeof patch.reportMonth === 'string' && patch.reportMonth.trim()
+        ? patch.reportMonth.trim()
+        : cur.reportMonth,
+    includeHealth: patch.includeHealth !== undefined ? Boolean(patch.includeHealth) : cur.includeHealth,
+    includeAlerts: patch.includeAlerts !== undefined ? Boolean(patch.includeAlerts) : cur.includeAlerts,
+    includeOpportunities:
+      patch.includeOpportunities !== undefined
+        ? Boolean(patch.includeOpportunities)
+        : cur.includeOpportunities,
+    includeTopYesterday:
+      patch.includeTopYesterday !== undefined
+        ? Boolean(patch.includeTopYesterday)
+        : cur.includeTopYesterday,
+    includeActionChecklist:
+      patch.includeActionChecklist !== undefined
+        ? Boolean(patch.includeActionChecklist)
+        : cur.includeActionChecklist,
+    autoMonthlyWrapOnDay1:
+      patch.autoMonthlyWrapOnDay1 !== undefined
+        ? Boolean(patch.autoMonthlyWrapOnDay1)
+        : cur.autoMonthlyWrapOnDay1,
+    dashboardUrl:
+      typeof patch.dashboardUrl === 'string' ? patch.dashboardUrl.trim() : cur.dashboardUrl,
+  };
+  saveZaloConfig(next);
+  res.json({ ok: true, config: next });
+});
+
+app.get('/api/zalo/gateway-health', async (req, res) => {
+  const cfg = loadZaloConfig();
+  const url =
+    typeof req.query.url === 'string' && req.query.url.trim()
+      ? req.query.url.trim()
+      : cfg.zaloGatewayUrl;
+  const health = await checkZaloGatewayHealth(url);
+  res.json(health);
+});
+
+app.get('/api/zalo/groups', async (req, res) => {
+  const cfg = loadZaloConfig();
+  const url =
+    typeof req.query.url === 'string' && req.query.url.trim()
+      ? req.query.url.trim()
+      : cfg.zaloGatewayUrl;
+  const companyId =
+    typeof req.query.companyId === 'string' && req.query.companyId.trim()
+      ? req.query.companyId.trim()
+      : cfg.companyId;
+  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const result = await fetchZaloGroups(url, companyId, refresh);
+  res.json(result);
+});
+
+app.post('/api/zalo/preview', (req, res) => {
+  const cfg: ZaloReportConfig = { ...loadZaloConfig(), ...(req.body?.config || {}) };
+  const forceReportType =
+    req.body?.reportType === 'monthly_wrap'
+      ? 'monthly_wrap'
+      : req.body?.reportType === 'daily'
+      ? 'daily'
+      : undefined;
+  const built = buildZaloReportMessage(loadDatasets(), cfg, {
+    forceReportType,
+    watchdogSummary: buildWatchdogDailySummary(),
+  });
+  res.json({ ok: true, ...built });
+});
+
+app.post('/api/zalo/send-now', async (req, res) => {
+  const cfg: ZaloReportConfig = { ...loadZaloConfig(), ...(req.body?.config || {}) };
+  const forceReportType =
+    req.body?.reportType === 'monthly_wrap'
+      ? 'monthly_wrap'
+      : req.body?.reportType === 'daily'
+      ? 'daily'
+      : undefined;
+
+  const log = await dispatchZaloReport(cfg, 'manual_test', {
+    forceReportType,
+    customMessage: typeof req.body?.customMessage === 'string' ? req.body.customMessage : undefined,
+  });
+
+  const state = loadZaloState();
+  state.history.unshift(log);
+  saveZaloState(state);
+
+  res.status(log.ok ? 200 : 400).json({ ok: log.ok, log, state });
+});
+
+// Serve built React frontend in production
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+app.listen(PORT, HOST, () => {
+  const vnNow = getVnTimeParts();
+  console.log('===============================================================');
+  console.log(`🚀 TikTok LIVE KPI Studio Server running on http://${HOST}:${PORT}`);
+  console.log(`🕒 Giờ Việt Nam: ${vnNow.displayDate} ${vnNow.fullTimeStr} (Asia/Ho_Chi_Minh)`);
+  console.log(`📁 Data Dir: ${DATA_DIR}`);
+  console.log(`📱 Shared Zalo Gateway (read/send only): ${loadZaloConfig().zaloGatewayUrl}`);
+  console.log(
+    `🔄 Backstage Auto-Sync: ${loadBackstageConfig().autoSyncEnabled ? `ON (${loadBackstageConfig().syncTime} VN)` : 'OFF'}`
+  );
+  console.log('===============================================================');
+
+  setInterval(() => {
+    runSchedulerTick().catch(() => {});
+  }, 30_000);
+  runSchedulerTick().catch(() => {});
+});

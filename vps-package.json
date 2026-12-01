@@ -1,0 +1,12 @@
+{
+  "name": "tiktok-live-kpi-analyzer",
+  "version": "2.3.0",
+  "type": "module",
+  "scripts": {
+    "start": "node dist-server/server.mjs"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "playwright-core": "^1.65.1"
+  }
+}
