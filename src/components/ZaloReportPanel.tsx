@@ -62,7 +62,7 @@ export const ZaloReportPanel: React.FC<Props> = ({
   const [groups, setGroups] = useState<ZaloGroupInfo[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
-  const [previewMode, setPreviewMode] = useState<'daily' | 'monthly_wrap'>('daily');
+  const [previewMode, setPreviewMode] = useState<'daily' | 'evening_live' | 'monthly_wrap'>('daily');
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
@@ -514,6 +514,44 @@ export const ZaloReportPanel: React.FC<Props> = ({
               )}
             </div>
 
+            {/* Evening LIVE Reminder (19:00) */}
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/25 p-3.5 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 font-semibold text-indigo-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.eveningLiveReminderEnabled !== false}
+                    onChange={(e) => {
+                      const nextCfg = {
+                        ...config,
+                        eveningLiveReminderEnabled: e.target.checked,
+                      };
+                      setConfig(nextCfg);
+                      void saveZaloConfigPayload(
+                        nextCfg,
+                        e.target.checked
+                          ? `✅ Đã BẬT lịch tự nhắc Idol lên LIVE buổi tối lúc ${nextCfg.eveningLiveReminderTime || '19:00'} (UTC+7)!`
+                          : 'Đã TẮT lịch nhắc Idol lên LIVE buổi tối.'
+                      );
+                    }}
+                    className="h-4 w-4 accent-indigo-500"
+                  />
+                  <span>📺 Tự nhắc Idol cần lên LIVE buổi tối (không kèm số tiền $)</span>
+                </label>
+                <input
+                  type="time"
+                  value={config.eveningLiveReminderTime || '19:00'}
+                  onChange={(e) =>
+                    setConfig({ ...config, eveningLiveReminderTime: e.target.value })
+                  }
+                  className="rounded-lg border border-indigo-500/40 bg-slate-900 px-2.5 py-1 font-mono text-xs text-white"
+                />
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Trước khung giờ vàng PK (20h–23h30), bot tự gửi danh sách Idol cần lên sóng PK, Idol cần cày thêm giờ LIVE lên cấp Năng động & nhóm Ngôi sao cần duy trì ngày. 5 ngày cuối tháng tự kéo lại Backstage lúc <code>18:50</code> trước khi báo!
+              </p>
+            </div>
+
             {/* Content Toggles */}
             <div className="space-y-2 pt-2 border-t border-slate-800 text-xs">
               <div className="font-semibold text-slate-200">Nội dung đưa vào bản tin 08:00:</div>
@@ -571,9 +609,18 @@ export const ZaloReportPanel: React.FC<Props> = ({
               </button>
             </div>
 
-            {state.lastAutoSentDate && (
-              <div className="text-[11px] text-slate-400">
-                Lần gửi tự động gần nhất: <strong className="text-emerald-300">{state.lastAutoSentDate}</strong>
+            {(state.lastAutoSentDate || state.lastEveningReminderDate) && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-400">
+                {state.lastAutoSentDate && (
+                  <span>
+                    Báo cáo sáng gần nhất: <strong className="text-emerald-300">{state.lastAutoSentDate}</strong>
+                  </span>
+                )}
+                {state.lastEveningReminderDate && (
+                  <span>
+                    Nhắc LIVE tối gần nhất: <strong className="text-indigo-300">{state.lastEveningReminderDate}</strong>
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -589,7 +636,7 @@ export const ZaloReportPanel: React.FC<Props> = ({
                   Tự động tạo theo dữ liệu mới nhất — không bắt đầu bằng dấu <code>#</code> (tránh kích hoạt lệnh Bot)
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() => setPreviewMode('daily')}
                   className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
@@ -598,7 +645,17 @@ export const ZaloReportPanel: React.FC<Props> = ({
                       : 'bg-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
-                  Hàng ngày 08:00
+                  Sáng 08:00
+                </button>
+                <button
+                  onClick={() => setPreviewMode('evening_live')}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                    previewMode === 'evening_live'
+                      ? 'bg-indigo-500 text-white'
+                      : 'bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  📺 Nhắc LIVE {config.eveningLiveReminderTime || '19:00'}
                 </button>
                 <button
                   onClick={() => setPreviewMode('monthly_wrap')}
@@ -608,7 +665,7 @@ export const ZaloReportPanel: React.FC<Props> = ({
                       : 'bg-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
-                  Mùng 1 đầu tháng
+                  Mùng 1
                 </button>
                 <button
                   onClick={handleCopyPreview}
@@ -678,7 +735,17 @@ export const ZaloReportPanel: React.FC<Props> = ({
                       <span className="font-mono text-[10px] text-slate-400">{h.sentAtVn}</span>
                     </div>
                     <div className="mt-1 text-[11px] text-slate-400">
-                      [{h.trigger === 'auto_schedule' ? 'Tự động 08:00' : 'Gửi thủ công'}] {h.statusMessage}
+                      [
+                      {h.trigger === 'auto_schedule'
+                        ? h.reportType === 'evening_live'
+                          ? 'Tự động Nhắc LIVE 19:00'
+                          : h.reportType === 'monthly_wrap'
+                          ? 'Tự động Mùng 1'
+                          : 'Tự động 08:00'
+                        : h.reportType === 'evening_live'
+                        ? 'Gửi thủ công Nhắc LIVE'
+                        : 'Gửi thủ công'}
+                      ] {h.statusMessage}
                     </div>
                   </div>
                 ))}

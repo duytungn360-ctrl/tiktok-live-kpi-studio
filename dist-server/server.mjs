@@ -1427,6 +1427,8 @@ function getDefaultZaloConfig() {
     includeTopYesterday: true,
     includeActionChecklist: true,
     autoMonthlyWrapOnDay1: true,
+    eveningLiveReminderEnabled: true,
+    eveningLiveReminderTime: "19:00",
     dashboardUrl: ""
   };
 }
@@ -1473,6 +1475,16 @@ function selectTargetDataset(datasets, reportMonth, vnNow, isDay1Wrap = false) {
 function buildZaloReportMessage(datasets, config, options) {
   const nowDate = options?.now ?? /* @__PURE__ */ new Date();
   const vnNow = getVnTimeParts(nowDate);
+  if (options?.forceReportType === "evening_live") {
+    const { current: current2 } = selectTargetDataset(datasets, config.reportMonth, vnNow, false);
+    const msg = buildEveningLiveReminderMessage(current2, config, vnNow, nowDate);
+    return {
+      reportType: "evening_live",
+      datasetMonth: current2.month,
+      message: msg,
+      messages: [msg]
+    };
+  }
   const isDay1Wrap = options?.forceReportType === "monthly_wrap" || options?.forceReportType !== "daily" && config.autoMonthlyWrapOnDay1 && vnNow.dayOfMonth === 1;
   const { current, previous } = selectTargetDataset(datasets, config.reportMonth, vnNow, isDay1Wrap);
   if (isDay1Wrap) {
@@ -1963,6 +1975,73 @@ function buildMonthlyWrapMessage(dataset, prevDataset, config, vnNow) {
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
 }
+function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate) {
+  const summary = evaluateMonth(dataset);
+  const remainingDays = getRemainingDaysUtc(dataset, nowDate);
+  const effectiveRemDays = Math.max(1, remainingDays);
+  const roadmaps = buildAgencyBonusRoadmaps(dataset, summary, nowDate);
+  const lines = [];
+  lines.push(`\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY`);
+  lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate}  |  \u23F0 ${config.eveningLiveReminderTime || "19:00"} (Tr\u01B0\u1EDBc khung gi\u1EDD v\xE0ng 20h\u201323h30)`);
+  lines.push(`\u23F3 C\xF2n ${remainingDays} ng\xE0y ch\u1ED1t th\xE1ng (ch\u1ED1t ng\xE0y l\xFAc 06:59 s\xE1ng mai)`);
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  const pkTasks = roadmaps.milestone1Safe?.tasks ?? [];
+  if (pkTasks.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F525} 1. IDOL C\u1EA6N L\xCAN S\xD3NG PK CH\u1ED0T B\u1EACC T\u1ED0I NAY:`);
+    pkTasks.slice(0, 3).forEach((t, idx) => {
+      const shortGoal = t.reason.split("+")[0].trim().replace(/\s*\([^)]*\)/g, "").replace(/\$[\d.,]+/g, "");
+      lines.push(
+        `  ${idx + 1}. @${t.creatorId} \u2192 M\u1EE5c ti\xEAu +${formatDiamonds(t.dailyDiamonds)} KC t\u1ED1i nay (${shortGoal})`
+      );
+    });
+  }
+  const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).map((ev) => {
+    const rec = computeDailyLiveRecommendation(
+      ev.daysToNextActivity,
+      ev.hoursToNextActivity,
+      effectiveRemDays
+    );
+    return { ev, rec };
+  }).filter((x) => x.ev.daysToNextActivity <= Math.max(remainingDays, 1) && x.rec.targetHours <= 7).sort((a, b) => b.ev.creator.diamonds - a.ev.creator.diamonds);
+  if (hourNeedList.length > 0) {
+    lines.push("");
+    lines.push(`\u23F1\uFE0F 2. IDOL C\u1EA6N M\u1EDE LIVE \u0110\u1EE6 GI\u1EDC (T\u0102NG C\u1EA4P N\u0102NG \u0110\u1ED8NG):`);
+    hourNeedList.slice(0, 8).forEach(({ ev, rec }) => {
+      const totalStr = ev.daysToNextActivity > 0 ? `+${ev.daysToNextActivity}d & +${formatHoursCeil(ev.hoursToNextActivity)}` : `+${formatHoursCeil(ev.hoursToNextActivity)}`;
+      lines.push(
+        `  \u25B8 @${ev.creator.id}: ${rec.label} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})`
+      );
+    });
+  }
+  const starNeedLive = summary.creatorEvaluations.filter(
+    (ev) => (ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20 && 20 - ev.creator.starDays <= remainingDays + 2
+  );
+  if (starNeedLive.length > 0) {
+    lines.push("");
+    lines.push(`\u2B50 3. NH\xD3M NG\xD4I SAO C\u1EA6N DUY TR\xCC NG\xC0Y LIVE (${starNeedLive.length} Idol):`);
+    starNeedLive.slice(0, 6).forEach((ev) => {
+      lines.push(
+        `  \u25B8 @${ev.creator.id} (${ev.creator.starDays}/20d) \u2192 C\u1EA7n \u2265 1h/ng\xE0y & phi\xEAn \u2265 25p`
+      );
+    });
+  }
+  if (pkTasks.length === 0 && hourNeedList.length === 0 && starNeedLive.length === 0) {
+    const bounceOrTop = summary.creatorEvaluations.filter((e) => e.creator.prevMonthDiamonds >= 1e4 || e.creator.starMaintainEligible).slice(0, 6);
+    lines.push("");
+    lines.push(`\u{1F680} KH\u1EDEI \u0110\u1ED8NG \u0110\u1EA6U TH\xC1NG \u2014 NH\u1EAEC TOP IDOL M\u1EDE S\xD3NG S\u1EDAM:`);
+    bounceOrTop.forEach((ev) => {
+      lines.push(
+        `  \u25B8 @${ev.creator.id} (Th\xE1ng tr\u01B0\u1EDBc B${ev.creator.prevMonthTier}) \u2192 Ch\u1ED1t l\u1ECBch \u2265 5d/tu\u1EA7n & \u2265 1h/ng\xE0y`
+      );
+    });
+  }
+  lines.push("");
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  lines.push(`\u{1F4CC} L\u01B0u \xFD: 1 ng\xE0y LIVE h\u1EE3p l\u1EC7 c\u1EA7n \u2265 1 gi\u1EDD (m\u1ED7i phi\xEAn \u2265 25 ph\xFAt), ch\u1ED1t l\xFAc 06:59 s\xE1ng mai!`);
+  lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
+  return lines.join("\n").trim();
+}
 
 // src/engine/backstageSync.ts
 function resolveVerifiedDiamondBenchmark(params) {
@@ -2389,6 +2468,11 @@ function getInitialRecruiterState() {
     lastRunDate: null,
     sentTodayCount: 0,
     outreachedTodayCount: 0,
+    todayInvitedUsernames: [],
+    todayOutreachedUsernames: [],
+    todayAcceptedUsernames: [],
+    todayTrialStuckUsernames: [],
+    lastDailyWrapDate: null,
     completedSlotsToday: [],
     lastStatus: "never",
     lastMessage: "Ch\u01B0a ch\u1EA1y qu\xE9t tuy\u1EC3n d\u1EE5ng l\u1EA7n n\xE0o.",
@@ -2557,12 +2641,15 @@ function buildRecruiterZaloMessage(params) {
   if (!hasNews) return null;
   const lines = [];
   lines.push(
-    runLog.dryRun ? `\u{1F9EA} CH\u1EA0Y TH\u1EEC TUY\u1EC2N D\u1EE4NG IDOL (${vnNow.displayDate} ${vnNow.timeStr})` : `\u{1F91D} B\xC1O C\xC1O T\u1EF0 \u0110\u1ED8NG M\u1EDCI IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
+    runLog.dryRun ? `\u{1F9EA} CH\u1EA0Y TH\u1EEC TUY\u1EC2N D\u1EE4NG IDOL (${vnNow.displayDate} ${vnNow.timeStr})` : `\u{1F91D} C\u1EACP NH\u1EACT TUY\u1EC2N D\u1EE4NG IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
   );
+  if (config.autoAssignBeforeOutreach && config.assignToAgent) {
+    lines.push(`\u{1F3E2} Ph\xE2n b\u1ED5 \u0111\u1EA1i di\u1EC7n: ${config.assignToAgent}`);
+  }
   lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
   if (runLog.invitedCount > 0) {
     lines.push(
-      runLog.dryRun ? `\u{1F4CB} [B\u01B0\u1EDBc 2 - \u0110\xE3 \u0111\u0103ng k\xFD] S\u1EB5n s\xE0ng m\u1EDDi H\u0110 ${config.contractYears} n\u0103m: ${runLog.invitedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u2705 [B\u01B0\u1EDBc 2 - \u0110\xE3 \u0111\u0103ng k\xFD] \u0110\xE3 g\u1EEDi ${runLog.invitedCount} L\u1EDDi m\u1EDDi H\u0110 ${config.contractYears} n\u0103m (${state.sentTodayCount}/${config.maxInvitesPerDay} h\xF4m nay):`
+      runLog.dryRun ? `\u{1F4CB} [\u0110\xE3 \u0111\u0103ng k\xFD] S\u1EB5n s\xE0ng m\u1EDDi H\u0110 ${config.contractYears} n\u0103m: ${runLog.invitedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u2705 V\u1EEBa g\u1EEDi ${runLog.invitedCount} L\u1EDDi m\u1EDDi H\u0110 ${config.contractYears} n\u0103m (${state.sentTodayCount}/${config.maxInvitesPerDay} h\xF4m nay):`
     );
     runLog.invitedUsernames.slice(0, 12).forEach((u, idx) => {
       lines.push(`  ${idx + 1}. @${u}`);
@@ -2571,7 +2658,7 @@ function buildRecruiterZaloMessage(params) {
   if (runLog.outreachedCount > 0) {
     if (runLog.invitedCount > 0) lines.push("");
     lines.push(
-      runLog.dryRun ? `\u{1F4AC} [B\u01B0\u1EDBc 1 - Kh\xE1m ph\xE1] S\u1EB5n s\xE0ng g\u1EEDi Th\u1EBB \u0111\u0103ng k\xFD qua IM: ${runLog.outreachedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u{1F4AC} [B\u01B0\u1EDBc 1 - Kh\xE1m ph\xE1] \u0110\xE3 nh\u1EAFn k\xE8m Th\u1EBB \u0110\u0103ng k\xFD cho ${runLog.outreachedCount} Idol (${state.outreachedTodayCount}/${config.maxOutreachPerDay} h\xF4m nay):`
+      runLog.dryRun ? `\u{1F4AC} [Kh\xE1m ph\xE1] S\u1EB5n s\xE0ng g\u1EEDi Th\u1EBB \u0111\u0103ng k\xFD qua IM: ${runLog.outreachedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u{1F4AC} V\u1EEBa nh\u1EAFn k\xE8m Th\u1EBB \u0110\u0103ng k\xFD cho ${runLog.outreachedCount} Idol (${state.outreachedTodayCount}/${config.maxOutreachPerDay} h\xF4m nay):`
     );
     runLog.outreachedUsernames.slice(0, 12).forEach((u, idx) => {
       lines.push(`  ${idx + 1}. @${u}`);
@@ -2579,21 +2666,21 @@ function buildRecruiterZaloMessage(params) {
   }
   if (runLog.newlyAccepted.length > 0) {
     lines.push("");
-    lines.push(`\u{1F389} V\u1EEBa CH\u1EA4P NH\u1EACN gia nh\u1EADp team (${runLog.newlyAccepted.length}):`);
+    lines.push(`\u{1F389} V\u1EEAA GIA NH\u1EACP TEAM TH\xC0NH C\xD4NG (${runLog.newlyAccepted.length}):`);
     runLog.newlyAccepted.slice(0, 8).forEach((u) => {
-      lines.push(`  \u25B8 @${u} \u2192 K\xE8m c\u1EB7p ngay 7 ng\xE0y \u0111\u1EA7u \u0111\u1EC3 \u0103n m\u1ED1c th\u01B0\u1EDFng Idol m\u1EDBi!`);
+      lines.push(`  \u25B8 @${u} \u2192 K\xE8m ngay 7 ng\xE0y \u0111\u1EA7u & kh\xF3a l\u1ECBch LIVE \u2265 1h/ng\xE0y!`);
     });
   }
   if (runLog.trialStuck.length > 0) {
     lines.push("");
-    lines.push(`\u26A0\uFE0F \u0110ang k\u1EB9t Th\u1EED th\xE1ch LIVE 10p/30p (${runLog.trialStuck.length}):`);
+    lines.push(`\u{1F4FA} IDOL M\u1EDAI C\u1EA6N M\u1EDE LIVE NGAY \u2014 K\u1EB8T TH\u1EEC TH\xC1CH 10p/30p (${runLog.trialStuck.length}):`);
     runLog.trialStuck.slice(0, 8).forEach((u) => {
-      lines.push(`  \u25B8 @${u} \u2192 Nh\u1EAFc m\u1EDF s\xF3ng \u0111\u1EE7 30 ph\xFAt \u0111\u1EC3 ho\xE0n t\u1EA5t v\xE0o team!`);
+      lines.push(`  \u25B8 @${u} \u2192 Nh\u1EAFc m\u1EDF s\xF3ng \u0111\u1EE7 30 ph\xFAt \u0111\u1EC3 ch\xEDnh th\u1EE9c v\xE0o team!`);
     });
   }
   if (newPremiumCandidates.length > 0) {
     lines.push("");
-    lines.push(`\u2B50 Ph\xE1t hi\u1EC7n ${newPremiumCandidates.length} \u1EE9ng vi\xEAn Cao c\u1EA5p (\u0111\xE3 gi\u1EEF l\u1EA1i \u0111\u1EC3 anh duy\u1EC7t tay \u2014 b\u1EA3o v\u1EC7 v\xE9 Cao c\u1EA5p):`);
+    lines.push(`\u2B50 Ph\xE1t hi\u1EC7n ${newPremiumCandidates.length} \u1EE9ng vi\xEAn Cao c\u1EA5p (\u0111\xE3 gi\u1EEF l\u1EA1i cho anh duy\u1EC7t tay):`);
     newPremiumCandidates.slice(0, 5).forEach((p) => {
       lines.push(
         `  \u25B8 @${p.username} (${p.followers.toLocaleString("vi-VN")} FL${p.diamonds30d > 0 ? ` \xB7 ${p.diamonds30d.toLocaleString("vi-VN")} KC/30d` : ""})`
@@ -2601,7 +2688,69 @@ function buildRecruiterZaloMessage(params) {
     });
   }
   lines.push("");
-  lines.push(`\u{1F6E1}\uFE0F \u0110\xE3 kh\xF3a b\u1EA3o v\u1EC7 v\xE9 L\u1EDDi m\u1EDDi cao c\u1EA5p${state.premiumRemainingCount !== null ? ` (c\xF2n ${state.premiumRemainingCount} v\xE9)` : ""}`);
+  lines.push(`\u{1F6E1}\uFE0F \u0110\xE3 kh\xF3a b\u1EA3o v\u1EC7 v\xE9 Cao c\u1EA5p${state.premiumRemainingCount !== null ? ` (c\xF2n ${state.premiumRemainingCount} v\xE9)` : ""}`);
+  lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
+  return lines.join("\n").trim();
+}
+function buildDailyRecruiterWrapMessage(config, state, vnNow) {
+  const invited = state.todayInvitedUsernames ?? [];
+  const outreached = state.todayOutreachedUsernames ?? [];
+  const accepted = state.todayAcceptedUsernames ?? [];
+  const trialStuck = state.todayTrialStuckUsernames ?? [];
+  const premCount = state.premiumCandidates.length;
+  const hasActivity = state.sentTodayCount > 0 || state.outreachedTodayCount > 0 || accepted.length > 0 || trialStuck.length > 0;
+  if (!hasActivity) return null;
+  const lines = [];
+  lines.push(`\u{1F91D} T\u1ED4NG K\u1EBET TUY\u1EC2N D\u1EE4NG IDOL H\xD4M NAY`);
+  lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate}  |  \u23F0 20:00`);
+  lines.push(`\u{1F3E2} Ph\xE2n b\u1ED5 \u0111\u1EA1i di\u1EC7n: ${config.assignToAgent || "samedia2312@gmail.com"}`);
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  lines.push("");
+  lines.push(`\u{1F4CA} 1. K\u1EBET QU\u1EA2 CH\u1EA0Y T\u1EF0 \u0110\u1ED8NG H\xD4M NAY`);
+  lines.push(`\u2022 G\u1EEDi Th\u1EBB \u0110\u0103ng k\xFD (IM): ${state.outreachedTodayCount} / ${config.maxOutreachPerDay} b\u1EA1n`);
+  lines.push(`\u2022 G\u1EEDi L\u1EDDi m\u1EDDi H\u0110 ${config.contractYears} n\u0103m: ${state.sentTodayCount} / ${config.maxInvitesPerDay} b\u1EA1n (L\u1EDDi m\u1EDDi th\u01B0\u1EDDng)`);
+  lines.push(
+    `\u2022 V\xE9 Cao c\u1EA5p \u0111ang b\u1EA3o v\u1EC7: ${state.premiumRemainingCount !== null ? `C\xF2n ${state.premiumRemainingCount} v\xE9` : "\u0110ang kh\xF3a an to\xE0n"}`
+  );
+  if (invited.length > 0) {
+    lines.push("");
+    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
+    lines.push(`\u2705 2. \u0110\xC3 G\u1EECI L\u1EDCI M\u1EDCI CH\xCDNH TH\u1EE8C (${invited.length})`);
+    invited.slice(0, 15).forEach((u, i) => lines.push(`  ${i + 1}. @${u}`));
+  }
+  if (accepted.length > 0) {
+    lines.push("");
+    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
+    lines.push(`\u{1F389} 3. V\u1EEAA GIA NH\u1EACP TEAM TH\xC0NH C\xD4NG (${accepted.length})`);
+    accepted.slice(0, 10).forEach((u) => {
+      lines.push(`  \u25B8 @${u} \u2192 K\xE8m 7 ng\xE0y \u0111\u1EA7u & nh\u1EAFc LIVE \u2265 1h/ng\xE0y (phi\xEAn \u2265 25p)`);
+    });
+  }
+  if (trialStuck.length > 0) {
+    lines.push("");
+    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
+    lines.push(`\u26A0\uFE0F 4. C\u1EA6N NH\u1EAEC \u2014 K\u1EB8T TH\u1EEC TH\xC1CH LIVE 10p/30p (${trialStuck.length})`);
+    trialStuck.slice(0, 10).forEach((u) => {
+      lines.push(`  \u25B8 @${u} \u2192 Nh\u1EAFc m\u1EDF s\xF3ng \u0111\u1EE7 30p \u0111\u1EC3 ho\xE0n t\u1EA5t gia nh\u1EADp`);
+    });
+  }
+  if (premCount > 0) {
+    lines.push("");
+    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
+    lines.push(`\u2B50 5. \u1EE8NG VI\xCAN CAO C\u1EA4P CH\u1EDC ANH DUY\u1EC6T (${premCount})`);
+    state.premiumCandidates.slice(0, 5).forEach((p) => {
+      lines.push(
+        `  \u25B8 @${p.username} (${p.followers.toLocaleString("vi-VN")} FL${p.diamonds30d > 0 ? ` \xB7 ${p.diamonds30d.toLocaleString("vi-VN")} KC/30d` : ""})`
+      );
+    });
+  }
+  if (outreached.length > 0 && invited.length === 0) {
+    lines.push("");
+    lines.push(`\u{1F4AC} M\u1EDBi nh\u1EAFn Th\u1EBB \u0110\u0103ng k\xFD cho: ${outreached.slice(0, 8).map((u) => `@${u}`).join(", ")}${outreached.length > 8 ? ` (+${outreached.length - 8})` : ""}`);
+  }
+  lines.push("");
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  lines.push(`\u{1F6E1}\uFE0F \u0110\xE3 kh\xF3a b\u1EA3o v\u1EC7 v\xE9 Cao c\u1EA5p \xB7 Kh\xF4ng m\u1EDDi tr\xF9ng`);
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
 }
@@ -4461,6 +4610,7 @@ function saveZaloConfig(cfg) {
 function loadZaloState() {
   const empty = {
     lastAutoSentDate: null,
+    lastEveningReminderDate: null,
     lastAttemptDate: null,
     failedAttemptsToday: 0,
     history: []
@@ -4469,7 +4619,12 @@ function loadZaloState() {
     if (fs2.existsSync(ZALO_STATE_FILE)) {
       const parsed = JSON.parse(fs2.readFileSync(ZALO_STATE_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
-        return { ...empty, ...parsed, history: Array.isArray(parsed.history) ? parsed.history : [] };
+        return {
+          ...empty,
+          ...parsed,
+          lastEveningReminderDate: parsed.lastEveningReminderDate ?? null,
+          history: Array.isArray(parsed.history) ? parsed.history : []
+        };
       }
     }
   } catch {
@@ -4608,6 +4763,11 @@ function loadRecruiterState() {
           ...parsed,
           sentTodayCount: isNewDay ? 0 : Number(parsed.sentTodayCount || 0),
           outreachedTodayCount: isNewDay ? 0 : Number(parsed.outreachedTodayCount || 0),
+          todayInvitedUsernames: isNewDay ? [] : Array.isArray(parsed.todayInvitedUsernames) ? parsed.todayInvitedUsernames : [],
+          todayOutreachedUsernames: isNewDay ? [] : Array.isArray(parsed.todayOutreachedUsernames) ? parsed.todayOutreachedUsernames : [],
+          todayAcceptedUsernames: isNewDay ? [] : Array.isArray(parsed.todayAcceptedUsernames) ? parsed.todayAcceptedUsernames : [],
+          todayTrialStuckUsernames: isNewDay ? [] : Array.isArray(parsed.todayTrialStuckUsernames) ? parsed.todayTrialStuckUsernames : [],
+          lastDailyWrapDate: parsed.lastDailyWrapDate ?? null,
           completedSlotsToday: isNewDay ? [] : Array.isArray(parsed.completedSlotsToday) ? parsed.completedSlotsToday : [],
           processedUsernames: parsed.processedUsernames && typeof parsed.processedUsernames === "object" ? parsed.processedUsernames : {},
           premiumCandidates: Array.isArray(parsed.premiumCandidates) ? parsed.premiumCandidates : [],
@@ -5075,6 +5235,22 @@ async function executeAutoRecruiterRun(trigger, options) {
     const relDiff = diffRelationOutcomes(res.relationEntries, state);
     state.seenAcceptedUsernames = relDiff.nextSeenAccepted;
     state.seenTrialStuckUsernames = relDiff.nextSeenTrialStuck;
+    const appendUnique = (arr, items) => Array.from(/* @__PURE__ */ new Set([...arr || [], ...items]));
+    if (!effectiveDryRun) {
+      state.todayInvitedUsernames = appendUnique(state.todayInvitedUsernames, res.invitedUsernames);
+      state.todayOutreachedUsernames = appendUnique(
+        state.todayOutreachedUsernames,
+        res.outreachedUsernames
+      );
+      state.todayAcceptedUsernames = appendUnique(
+        state.todayAcceptedUsernames,
+        relDiff.newlyAccepted.map((x) => x.username)
+      );
+      state.todayTrialStuckUsernames = appendUnique(
+        state.todayTrialStuckUsernames,
+        relDiff.newlyTrialStuck.map((x) => x.username)
+      );
+    }
     state.lastStatus = res.status === "ok" ? effectiveDryRun ? "dry_run" : "ok" : res.status;
     state.lastMessage = res.message;
     const runLog = {
@@ -5126,6 +5302,9 @@ var zaloSchedulerBusy = false;
 var autoSyncAttemptDate = "";
 var autoSyncFailCountToday = 0;
 var lastAutoSyncAttemptTs = 0;
+var lastEveningSyncDate = "";
+var eveningReminderAttemptDate = "";
+var eveningReminderFailCountToday = 0;
 function parseTimeToMinutes(hhmm) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "08:00").trim());
   if (!m) return 8 * 60;
@@ -5149,35 +5328,87 @@ async function runZaloSchedulerTick() {
   try {
     const vnNow = getVnTimeParts();
     const zCfg = loadZaloConfig();
-    if (!zCfg.enabled || !zCfg.targetGroupId.trim()) return;
+    if (!zCfg.targetGroupId.trim()) return;
     const zState = loadZaloState();
-    if (zState.lastAutoSentDate === vnNow.dateStr) return;
-    if (zState.lastAttemptDate !== vnNow.dateStr) {
-      zState.failedAttemptsToday = 0;
+    if (zCfg.enabled && zState.lastAutoSentDate !== vnNow.dateStr) {
+      if (zState.lastAttemptDate !== vnNow.dateStr) {
+        zState.failedAttemptsToday = 0;
+      }
+      const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
+      const inZaloWindow = vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
+      const waitForSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2;
+      if (inZaloWindow && zState.failedAttemptsToday < 3 && !waitForSync) {
+        console.log(
+          `[KPI SCHEDULER] \u23F0 \u0110\xFAng l\u1ECBch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) \u2014 \u0110ang g\u1EEDi b\xE1o c\xE1o KPI v\xE0o nh\xF3m Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
+        );
+        const log = await dispatchZaloReport(zCfg, "auto_schedule");
+        zState.lastAttemptDate = vnNow.dateStr;
+        zState.history.unshift(log);
+        if (log.ok) {
+          zState.lastAutoSentDate = vnNow.dateStr;
+          zState.failedAttemptsToday = 0;
+          console.log(`[KPI SCHEDULER] \u2705 ${log.statusMessage}`);
+        } else {
+          zState.failedAttemptsToday += 1;
+          console.warn(
+            `[KPI SCHEDULER] \u26A0\uFE0F L\u1EA7n th\u1EED ${zState.failedAttemptsToday}/3 th\u1EA5t b\u1EA1i: ${log.statusMessage}`
+          );
+        }
+        saveZaloState(zState);
+      }
     }
-    const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
-    const inZaloWindow = vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
-    if (!inZaloWindow || zState.failedAttemptsToday >= 3) return;
-    if (backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2) {
-      return;
+    if (eveningReminderAttemptDate !== vnNow.dateStr) {
+      eveningReminderAttemptDate = vnNow.dateStr;
+      eveningReminderFailCountToday = 0;
     }
-    console.log(
-      `[KPI SCHEDULER] \u23F0 \u0110\xFAng l\u1ECBch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) \u2014 \u0110ang g\u1EEDi b\xE1o c\xE1o KPI v\xE0o nh\xF3m Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
-    );
-    const log = await dispatchZaloReport(zCfg, "auto_schedule");
-    zState.lastAttemptDate = vnNow.dateStr;
-    zState.history.unshift(log);
-    if (log.ok) {
-      zState.lastAutoSentDate = vnNow.dateStr;
-      zState.failedAttemptsToday = 0;
-      console.log(`[KPI SCHEDULER] \u2705 ${log.statusMessage}`);
-    } else {
-      zState.failedAttemptsToday += 1;
-      console.warn(
-        `[KPI SCHEDULER] \u26A0\uFE0F L\u1EA7n th\u1EED ${zState.failedAttemptsToday}/3 th\u1EA5t b\u1EA1i: ${log.statusMessage}`
-      );
+    if (zCfg.enabled && zCfg.eveningLiveReminderEnabled !== false && zState.lastEveningReminderDate !== vnNow.dateStr && eveningReminderFailCountToday < 3) {
+      const eveMin = parseTimeToMinutes(zCfg.eveningLiveReminderTime || "19:00");
+      const inEveWindow = vnNow.minutesSinceMidnight >= eveMin && vnNow.minutesSinceMidnight < eveMin + 60;
+      const waitForSprintSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < eveMin + 2;
+      if (inEveWindow && !waitForSprintSync) {
+        console.log(
+          `[KPI SCHEDULER] \u{1F4FA} \u0110\xFAng l\u1ECBch ${zCfg.eveningLiveReminderTime || "19:00"} VN (${vnNow.displayDate}) \u2014 \u0110ang g\u1EEDi tin Nh\u1EAFc Idol c\u1EA7n l\xEAn LIVE t\u1ED1i nay...`
+        );
+        const log = await dispatchZaloReport(zCfg, "auto_schedule", {
+          forceReportType: "evening_live"
+        });
+        zState.history.unshift(log);
+        if (log.ok) {
+          zState.lastEveningReminderDate = vnNow.dateStr;
+          eveningReminderFailCountToday = 0;
+          console.log(`[KPI SCHEDULER] \u2705 Nh\u1EAFc LIVE t\u1ED1i: ${log.statusMessage}`);
+        } else {
+          eveningReminderFailCountToday += 1;
+          console.warn(
+            `[KPI SCHEDULER] \u26A0\uFE0F Nh\u1EAFc LIVE t\u1ED1i l\u1EA7n ${eveningReminderFailCountToday}/3 th\u1EA5t b\u1EA1i: ${log.statusMessage}`
+          );
+        }
+        saveZaloState(zState);
+      }
     }
-    saveZaloState(zState);
+    const recCfg = loadRecruiterConfig();
+    const recState = loadRecruiterState();
+    if (recCfg.enabled && !recCfg.dryRun && recCfg.alertZaloSummary && recState.lastDailyWrapDate !== vnNow.dateStr) {
+      const wrapMin = 20 * 60;
+      const inWrapWindow = vnNow.minutesSinceMidnight >= wrapMin && vnNow.minutesSinceMidnight < wrapMin + 60;
+      const waitForBatch = backstageSyncInProgress && vnNow.minutesSinceMidnight < wrapMin + 5;
+      if (inWrapWindow && !waitForBatch) {
+        const wrapMsg = buildDailyRecruiterWrapMessage(recCfg, recState, vnNow);
+        if (wrapMsg) {
+          console.log(
+            `[RECRUITER SCHEDULER] \u{1F91D} \u0110\xFAng 20:00 VN (${vnNow.displayDate}) \u2014 \u0110ang g\u1EEDi T\u1ED5ng k\u1EBFt tuy\u1EC3n d\u1EE5ng cu\u1ED1i ng\xE0y v\xE0o Zalo...`
+          );
+          const sendRes = await sendRawZaloMessage(zCfg, wrapMsg);
+          if (sendRes.ok) {
+            recState.lastDailyWrapDate = vnNow.dateStr;
+            saveRecruiterState(recState);
+            console.log(`[RECRUITER SCHEDULER] \u2705 T\u1ED5ng k\u1EBFt 20:00: ${sendRes.statusMessage}`);
+          } else {
+            console.warn(`[RECRUITER SCHEDULER] \u26A0\uFE0F L\u1ED7i g\u1EEDi t\u1ED5ng k\u1EBFt 20:00: ${sendRes.statusMessage}`);
+          }
+        }
+      }
+    }
   } catch (err) {
     console.error("[KPI SCHEDULER] Unexpected Zalo error:", err);
   } finally {
@@ -5221,12 +5452,33 @@ async function runChromeSchedulerTick() {
         }
       }
     }
+    const daysInVnMonth = new Date(Date.UTC(vnNow.year, vnNow.month, 0)).getUTCDate();
+    const isLast5SprintDays = daysInVnMonth - vnNow.dayOfMonth <= 4;
+    if (bsCfg.autoSyncEnabled && isLast5SprintDays && lastEveningSyncDate !== vnNow.dateStr && vnNow.minutesSinceMidnight >= 18 * 60 + 45 && vnNow.minutesSinceMidnight < 19 * 60 && !backstageSyncInProgress) {
+      lastEveningSyncDate = vnNow.dateStr;
+      console.log(
+        `[BACKSTAGE SCHEDULER] \u{1F680} 5 ng\xE0y cu\u1ED1i th\xE1ng (${vnNow.displayDate}) \u2014 \u0110\u1ED3ng b\u1ED9 Backstage 18:50 tr\u01B0\u1EDBc b\u1EA3n tin Nh\u1EAFc LIVE 19:00...`
+      );
+      try {
+        const log = await withHardTimeout(
+          executeChromeBackstageSync("chrome_manual"),
+          18e4,
+          "\u0110\u1ED3ng b\u1ED9 n\u01B0\u1EDBc r\xFAt 18:50"
+        );
+        console.log(`[BACKSTAGE SCHEDULER] [18:50 ${log.status.toUpperCase()}] ${log.message}`);
+      } catch (err) {
+        backstageSyncInProgress = false;
+        console.warn(
+          `[BACKSTAGE SCHEDULER] \u26A0\uFE0F Timeout/l\u1ED7i \u0111\u1ED3ng b\u1ED9 18:50: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
     const wdCfg = loadWatchdogConfig();
     if (wdCfg.enabled && !isWithinQuietHours(vnNow, wdCfg.quietHoursStart, wdCfg.quietHoursEnd)) {
       const syncMin = parseTimeToMinutes(bsCfg.syncTime);
       const zCfg = loadZaloConfig();
       const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
-      const nearScheduledJob = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5;
+      const nearScheduledJob = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5 || bsCfg.autoSyncEnabled && isLast5SprintDays && vnNow.minutesSinceMidnight >= 18 * 60 + 45 && vnNow.minutesSinceMidnight <= 19 * 60 + 2;
       if (!nearScheduledJob) {
         const wdState = loadWatchdogState();
         const intervalMs = Math.max(15, wdCfg.intervalMinutes || 60) * 6e4;
@@ -5250,30 +5502,27 @@ async function runChromeSchedulerTick() {
       const nearKpiOrZalo = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 15 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10;
       if (!nearKpiOrZalo && !backstageSyncInProgress) {
         const recState = loadRecruiterState();
-        const underDailyCap = recState.sentTodayCount < recCfg.maxInvitesPerDay || recCfg.outreachDiscoveryEnabled && recState.outreachedTodayCount < recCfg.maxOutreachPerDay;
-        if (underDailyCap) {
-          const dueSlot = recCfg.scheduleTimes.find((slot) => {
-            if (recState.completedSlotsToday.includes(slot)) return false;
-            const slotMin = parseTimeToMinutes(slot);
-            return vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45;
-          });
-          if (dueSlot) {
-            console.log(
-              `[RECRUITER SCHEDULER] \u{1F91D} \u0110\xFAng khung gi\u1EDD r\u1EA3nh ${dueSlot} VN (${vnNow.displayDate}) \u2014 B\u1EAFt \u0111\u1EA7u \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng (${recCfg.dryRun ? "DRY-RUN" : "LIVE"})...`
+        const dueSlot = recCfg.scheduleTimes.find((slot) => {
+          if (recState.completedSlotsToday.includes(slot)) return false;
+          const slotMin = parseTimeToMinutes(slot);
+          return vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45;
+        });
+        if (dueSlot) {
+          console.log(
+            `[RECRUITER SCHEDULER] \u{1F91D} \u0110\xFAng khung gi\u1EDD r\u1EA3nh ${dueSlot} VN (${vnNow.displayDate}) \u2014 B\u1EAFt \u0111\u1EA7u \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng & ki\u1EC3m tra gia nh\u1EADp (${recCfg.dryRun ? "DRY-RUN" : "LIVE"})...`
+          );
+          try {
+            const out = await withHardTimeout(
+              executeAutoRecruiterRun("auto_schedule", { slotLabel: dueSlot }),
+              36e4,
+              "T\u1EF1 \u0111\u1ED9ng m\u1EDDi nh\xE0 s\xE1ng t\u1EA1o"
             );
-            try {
-              const out = await withHardTimeout(
-                executeAutoRecruiterRun("auto_schedule", { slotLabel: dueSlot }),
-                36e4,
-                "T\u1EF1 \u0111\u1ED9ng m\u1EDDi nh\xE0 s\xE1ng t\u1EA1o"
-              );
-              console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
-            } catch (err) {
-              backstageSyncInProgress = false;
-              console.warn(
-                `[RECRUITER SCHEDULER] \u26A0\uFE0F Timeout/l\u1ED7i: ${err instanceof Error ? err.message : String(err)}`
-              );
-            }
+            console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
+          } catch (err) {
+            backstageSyncInProgress = false;
+            console.warn(
+              `[RECRUITER SCHEDULER] \u26A0\uFE0F Timeout/l\u1ED7i: ${err instanceof Error ? err.message : String(err)}`
+            );
           }
         }
       }
@@ -5323,9 +5572,12 @@ app.get("/api/health", (_req, res) => {
     vnTime: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
     scheduleEnabled: zCfg.enabled,
     scheduleTime: zCfg.scheduleTime,
+    eveningLiveReminderEnabled: zCfg.eveningLiveReminderEnabled !== false,
+    eveningLiveReminderTime: zCfg.eveningLiveReminderTime || "19:00",
     targetGroupId: zCfg.targetGroupId,
     targetGroupName: zCfg.targetGroupName,
     lastAutoSentDate: zState.lastAutoSentDate,
+    lastEveningReminderDate: zState.lastEveningReminderDate ?? null,
     failedAttemptsToday: zState.failedAttemptsToday,
     backstageAutoSyncEnabled: bsCfg.autoSyncEnabled,
     backstageSyncTime: bsCfg.syncTime,
@@ -5529,6 +5781,8 @@ app.put("/api/zalo/config", (req, res) => {
     includeTopYesterday: patch.includeTopYesterday !== void 0 ? Boolean(patch.includeTopYesterday) : cur.includeTopYesterday,
     includeActionChecklist: patch.includeActionChecklist !== void 0 ? Boolean(patch.includeActionChecklist) : cur.includeActionChecklist,
     autoMonthlyWrapOnDay1: patch.autoMonthlyWrapOnDay1 !== void 0 ? Boolean(patch.autoMonthlyWrapOnDay1) : cur.autoMonthlyWrapOnDay1,
+    eveningLiveReminderEnabled: patch.eveningLiveReminderEnabled !== void 0 ? Boolean(patch.eveningLiveReminderEnabled) : cur.eveningLiveReminderEnabled !== false,
+    eveningLiveReminderTime: typeof patch.eveningLiveReminderTime === "string" && /^\d{2}:\d{2}$/.test(patch.eveningLiveReminderTime) ? patch.eveningLiveReminderTime : cur.eveningLiveReminderTime || "19:00",
     dashboardUrl: typeof patch.dashboardUrl === "string" ? patch.dashboardUrl.trim() : cur.dashboardUrl
   };
   saveZaloConfig(next);
@@ -5550,7 +5804,7 @@ app.get("/api/zalo/groups", async (req, res) => {
 });
 app.post("/api/zalo/preview", (req, res) => {
   const cfg = { ...loadZaloConfig(), ...req.body?.config || {} };
-  const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "daily" ? "daily" : void 0;
+  const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
     watchdogSummary: buildWatchdogDailySummary()
@@ -5559,7 +5813,7 @@ app.post("/api/zalo/preview", (req, res) => {
 });
 app.post("/api/zalo/send-now", async (req, res) => {
   const cfg = { ...loadZaloConfig(), ...req.body?.config || {} };
-  const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "daily" ? "daily" : void 0;
+  const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
   const log = await dispatchZaloReport(cfg, "manual_test", {
     forceReportType,
     customMessage: typeof req.body?.customMessage === "string" ? req.body.customMessage : void 0

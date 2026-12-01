@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDailyRecruiterWrapMessage,
   buildRecruiterZaloMessage,
   diffRelationOutcomes,
   evaluateCandidateForAutoInvite,
@@ -210,6 +211,44 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     expect(msg!).toContain('@new_star');
     expect(msg!).toContain('@stuck_girl');
     expect(msg!).toContain('@vip_creator');
+    expect(msg!).toContain('samedia2312@gmail.com');
+    expect(msg!).toContain('IDOL MỚI CẦN MỞ LIVE NGAY');
     expect(msg!).toContain('HĐ 2 năm');
+  });
+
+  it('builds 20:00 daily recruitment wrap-up only when today had activity and never starts with #', () => {
+    const cfg = getDefaultRecruiterConfig();
+    const vnNow = getVnTimeParts(new Date('2026-12-02T13:00:00Z')); // 20:00 VN
+    const idleState = getInitialRecruiterState();
+    expect(buildDailyRecruiterWrapMessage(cfg, idleState, vnNow)).toBeNull();
+
+    const activeState = {
+      ...idleState,
+      sentTodayCount: 4,
+      outreachedTodayCount: 9,
+      premiumRemainingCount: 7,
+      todayInvitedUsernames: ['thanhtrconth1', 'caue20917'],
+      todayOutreachedUsernames: ['new_girl_1', 'new_girl_2'],
+      todayAcceptedUsernames: ['new_star'],
+      todayTrialStuckUsernames: ['stuck_girl'],
+      premiumCandidates: [
+        {
+          username: 'vip_creator',
+          nickname: 'VIP',
+          followers: 250_000,
+          diamonds30d: 90_000,
+          discoveredAtVn: '02/12/2026 10:05:00',
+        },
+      ],
+    };
+    const wrap = buildDailyRecruiterWrapMessage(cfg, activeState, vnNow);
+    expect(wrap).not.toBeNull();
+    expect(wrap!.startsWith('#')).toBe(false);
+    expect(wrap!).toContain('TỔNG KẾT TUYỂN DỤNG IDOL HÔM NAY');
+    expect(wrap!).toContain('samedia2312@gmail.com');
+    expect(wrap!).toContain('@thanhtrconth1');
+    expect(wrap!).toContain('@new_star');
+    expect(wrap!).toContain('@stuck_girl');
+    expect(wrap!).toContain('@vip_creator');
   });
 });

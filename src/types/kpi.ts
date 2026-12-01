@@ -227,6 +227,8 @@ export interface ZaloReportConfig {
   includeTopYesterday: boolean;
   includeActionChecklist: boolean;
   autoMonthlyWrapOnDay1: boolean;
+  eveningLiveReminderEnabled?: boolean; // default true: send 19:00 VN "Idol cần lên LIVE tối nay"
+  eveningLiveReminderTime?: string; // default "19:00"
   dashboardUrl: string;
 }
 
@@ -235,7 +237,7 @@ export interface ZaloDeliveryLog {
   sentAt: string; // ISO string
   sentAtVn: string; // DD/MM/YYYY HH:mm:ss
   trigger: 'auto_schedule' | 'manual_test';
-  reportType: 'daily' | 'monthly_wrap';
+  reportType: 'daily' | 'monthly_wrap' | 'evening_live';
   targetGroupId: string;
   targetGroupName: string;
   companyId: string;
@@ -246,6 +248,7 @@ export interface ZaloDeliveryLog {
 
 export interface ZaloReportState {
   lastAutoSentDate: string | null; // YYYY-MM-DD in Asia/Ho_Chi_Minh
+  lastEveningReminderDate?: string | null; // YYYY-MM-DD VN for 19:00 LIVE reminder
   lastAttemptDate: string | null;
   failedAttemptsToday: number;
   history: ZaloDeliveryLog[];
@@ -514,6 +517,11 @@ export interface AutoRecruiterState {
   lastRunDate: string | null; // YYYY-MM-DD VN
   sentTodayCount: number;
   outreachedTodayCount: number;
+  todayInvitedUsernames?: string[];
+  todayOutreachedUsernames?: string[];
+  todayAcceptedUsernames?: string[];
+  todayTrialStuckUsernames?: string[];
+  lastDailyWrapDate?: string | null; // YYYY-MM-DD VN for 20:00 daily recruitment wrap
   completedSlotsToday: string[];
   lastStatus: 'never' | 'ok' | 'dry_run' | 'auth_required' | 'error';
   lastMessage: string;

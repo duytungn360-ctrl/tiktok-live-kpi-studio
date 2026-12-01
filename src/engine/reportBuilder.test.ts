@@ -101,4 +101,22 @@ describe('Zalo 08:00 AM Report Builder', () => {
     expect(res.messages[2]).not.toContain('nghỉ ≥ 2 ngày');
     expect(res.messages[2]).not.toContain('Gọi ngay Idol trụ cột nghỉ');
   });
+
+  it('builds 19:00 Evening LIVE Reminder that is strictly USD-free, never starts with #, and lists Idol LIVE goals', () => {
+    const datasets = getInitialDatasets();
+    const config = getDefaultZaloConfig();
+    const res = buildZaloReportMessage(datasets, config, {
+      now: new Date('2026-11-29T12:00:00Z'), // 19:00 VN
+      forceReportType: 'evening_live',
+    });
+
+    expect(res.reportType).toBe('evening_live');
+    expect(res.messages.length).toBe(1);
+    expect(res.message.startsWith('#')).toBe(false);
+    expect(res.message).not.toContain('$');
+    expect(res.message).toContain('NHẮC IDOL CẦN LÊN LIVE TỐI NAY');
+    expect(res.message).toContain('IDOL CẦN LÊN SÓNG PK');
+    expect(res.message).toContain('IDOL CẦN MỞ LIVE ĐỦ GIỜ');
+    expect(res.message).toContain('06:59 sáng mai');
+  });
 });

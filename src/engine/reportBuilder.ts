@@ -112,6 +112,8 @@ export function getDefaultZaloConfig(): ZaloReportConfig {
     includeTopYesterday: true,
     includeActionChecklist: true,
     autoMonthlyWrapOnDay1: true,
+    eveningLiveReminderEnabled: true,
+    eveningLiveReminderTime: '19:00',
     dashboardUrl: '',
   };
 }
@@ -178,17 +180,29 @@ export function buildZaloReportMessage(
   config: ZaloReportConfig,
   options?: {
     now?: Date;
-    forceReportType?: 'daily' | 'monthly_wrap';
+    forceReportType?: 'daily' | 'monthly_wrap' | 'evening_live';
     watchdogSummary?: WatchdogBriefingSummary;
   }
 ): {
-  reportType: 'daily' | 'monthly_wrap';
+  reportType: 'daily' | 'monthly_wrap' | 'evening_live';
   datasetMonth: string;
   message: string;
   messages: string[];
 } {
   const nowDate = options?.now ?? new Date();
   const vnNow = getVnTimeParts(nowDate);
+
+  if (options?.forceReportType === 'evening_live') {
+    const { current } = selectTargetDataset(datasets, config.reportMonth, vnNow, false);
+    const msg = buildEveningLiveReminderMessage(current, config, vnNow, nowDate);
+    return {
+      reportType: 'evening_live',
+      datasetMonth: current.month,
+      message: msg,
+      messages: [msg],
+    };
+  }
+
   const isDay1Wrap =
     options?.forceReportType === 'monthly_wrap' ||
     (options?.forceReportType !== 'daily' &&
@@ -852,6 +866,112 @@ function buildMonthlyWrapMessage(
   if (config.dashboardUrl.trim()) {
     lines.push(`🌐 Web KPI: ${config.dashboardUrl.trim()}`);
   }
+  lines.push(`🤖 TikTok LIVE KPI Studio`);
+
+  return lines.join('\n').trim();
+}
+
+/**
+ * Builds the 19:00 VN Evening LIVE Reminder (strictly USD-free, never starts with '#')
+ * before prime-time PK hours (20:00–23:30) so staff immediately remind Idols who need LIVE hours/days/PK tonight!
+ */
+export function buildEveningLiveReminderMessage(
+  dataset: MonthDataset,
+  config: ZaloReportConfig,
+  vnNow: VnNowParts,
+  nowDate: Date
+): string {
+  const summary = evaluateMonth(dataset);
+  const remainingDays = getRemainingDaysUtc(dataset, nowDate);
+  const effectiveRemDays = Math.max(1, remainingDays);
+  const roadmaps = buildAgencyBonusRoadmaps(dataset, summary, nowDate);
+
+  const lines: string[] = [];
+  // NEVER start with '#' (safe for shared zalo-gateway selfListen!)
+  lines.push(`📺 NHẮC IDOL CẦN LÊN LIVE TỐI NAY`);
+  lines.push(`🗓️ ${vnNow.displayDate}  |  ⏰ ${config.eveningLiveReminderTime || '19:00'} (Trước khung giờ vàng 20h–23h30)`);
+  lines.push(`⏳ Còn ${remainingDays} ngày chốt tháng (chốt ngày lúc 06:59 sáng mai)`);
+  lines.push(`═══════════════════`);
+
+  // 1. Prime-time PK / Tier push Idols
+  const pkTasks = roadmaps.milestone1Safe?.tasks ?? [];
+  if (pkTasks.length > 0) {
+    lines.push('');
+    lines.push(`🔥 1. IDOL CẦN LÊN SÓNG PK CHỐT BẬC TỐI NAY:`);
+    pkTasks.slice(0, 3).forEach((t, idx) => {
+      const shortGoal = t.reason
+        .split('+')[0]
+        .trim()
+        .replace(/\s*\([^)]*\)/g, '')
+        .replace(/\$[\d.,]+/g, '');
+      lines.push(
+        `  ${idx + 1}. @${t.creatorId} → Mục tiêu +${formatDiamonds(t.dailyDiamonds)} KC tối nay (${shortGoal})`
+      );
+    });
+  }
+
+  // 2. Idols needing LIVE hours/days to unlock Activity Level Up (ZERO extra diamonds needed!)
+  const hourNeedList = summary.creatorEvaluations
+    .filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1_000 || ev.creator.prevMonthDiamonds >= 20_000))
+    .map((ev) => {
+      const rec = computeDailyLiveRecommendation(
+        ev.daysToNextActivity,
+        ev.hoursToNextActivity,
+        effectiveRemDays
+      );
+      return { ev, rec };
+    })
+    .filter((x) => x.ev.daysToNextActivity <= Math.max(remainingDays, 1) && x.rec.targetHours <= 7)
+    .sort((a, b) => b.ev.creator.diamonds - a.ev.creator.diamonds);
+
+  if (hourNeedList.length > 0) {
+    lines.push('');
+    lines.push(`⏱️ 2. IDOL CẦN MỞ LIVE ĐỦ GIỜ (TĂNG CẤP NĂNG ĐỘNG):`);
+    hourNeedList.slice(0, 8).forEach(({ ev, rec }) => {
+      const totalStr =
+        ev.daysToNextActivity > 0
+          ? `+${ev.daysToNextActivity}d & +${formatHoursCeil(ev.hoursToNextActivity)}`
+          : `+${formatHoursCeil(ev.hoursToNextActivity)}`;
+      lines.push(
+        `  ▸ @${ev.creator.id}: ${rec.label} (còn thiếu ${totalStr} → lên Cấp ${ev.nextActivityLevel})`
+      );
+    });
+  }
+
+  // 3. Star Creators still building toward 20/20 days
+  const starNeedLive = summary.creatorEvaluations.filter(
+    (ev) =>
+      (ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) &&
+      ev.creator.starDays < 20 &&
+      20 - ev.creator.starDays <= remainingDays + 2
+  );
+  if (starNeedLive.length > 0) {
+    lines.push('');
+    lines.push(`⭐ 3. NHÓM NGÔI SAO CẦN DUY TRÌ NGÀY LIVE (${starNeedLive.length} Idol):`);
+    starNeedLive.slice(0, 6).forEach((ev) => {
+      lines.push(
+        `  ▸ @${ev.creator.id} (${ev.creator.starDays}/20d) → Cần ≥ 1h/ngày & phiên ≥ 25p`
+      );
+    });
+  }
+
+  // Fallback for very early days of the month (Day 1-2 with 0 diamonds yet)
+  if (pkTasks.length === 0 && hourNeedList.length === 0 && starNeedLive.length === 0) {
+    const bounceOrTop = summary.creatorEvaluations
+      .filter((e) => e.creator.prevMonthDiamonds >= 10_000 || e.creator.starMaintainEligible)
+      .slice(0, 6);
+    lines.push('');
+    lines.push(`🚀 KHỞI ĐỘNG ĐẦU THÁNG — NHẮC TOP IDOL MỞ SÓNG SỚM:`);
+    bounceOrTop.forEach((ev) => {
+      lines.push(
+        `  ▸ @${ev.creator.id} (Tháng trước B${ev.creator.prevMonthTier}) → Chốt lịch ≥ 5d/tuần & ≥ 1h/ngày`
+      );
+    });
+  }
+
+  lines.push('');
+  lines.push(`═══════════════════`);
+  lines.push(`📌 Lưu ý: 1 ngày LIVE hợp lệ cần ≥ 1 giờ (mỗi phiên ≥ 25 phút), chốt lúc 06:59 sáng mai!`);
   lines.push(`🤖 TikTok LIVE KPI Studio`);
 
   return lines.join('\n').trim();

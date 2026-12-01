@@ -43,6 +43,11 @@ export function getInitialRecruiterState(): AutoRecruiterState {
     lastRunDate: null,
     sentTodayCount: 0,
     outreachedTodayCount: 0,
+    todayInvitedUsernames: [],
+    todayOutreachedUsernames: [],
+    todayAcceptedUsernames: [],
+    todayTrialStuckUsernames: [],
+    lastDailyWrapDate: null,
     completedSlotsToday: [],
     lastStatus: 'never',
     lastMessage: 'Chưa chạy quét tuyển dụng lần nào.',
@@ -307,15 +312,18 @@ export function buildRecruiterZaloMessage(params: {
   lines.push(
     runLog.dryRun
       ? `🧪 CHẠY THỬ TUYỂN DỤNG IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
-      : `🤝 BÁO CÁO TỰ ĐỘNG MỜI IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
+      : `🤝 CẬP NHẬT TUYỂN DỤNG IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
   );
+  if (config.autoAssignBeforeOutreach && config.assignToAgent) {
+    lines.push(`🏢 Phân bổ đại diện: ${config.assignToAgent}`);
+  }
   lines.push(`═══════════════════`);
 
   if (runLog.invitedCount > 0) {
     lines.push(
       runLog.dryRun
-        ? `📋 [Bước 2 - Đã đăng ký] Sẵn sàng mời HĐ ${config.contractYears} năm: ${runLog.invitedCount} Idol (Chưa gửi thật):`
-        : `✅ [Bước 2 - Đã đăng ký] Đã gửi ${runLog.invitedCount} Lời mời HĐ ${config.contractYears} năm (${state.sentTodayCount}/${config.maxInvitesPerDay} hôm nay):`
+        ? `📋 [Đã đăng ký] Sẵn sàng mời HĐ ${config.contractYears} năm: ${runLog.invitedCount} Idol (Chưa gửi thật):`
+        : `✅ Vừa gửi ${runLog.invitedCount} Lời mời HĐ ${config.contractYears} năm (${state.sentTodayCount}/${config.maxInvitesPerDay} hôm nay):`
     );
     runLog.invitedUsernames.slice(0, 12).forEach((u, idx) => {
       lines.push(`  ${idx + 1}. @${u}`);
@@ -326,8 +334,8 @@ export function buildRecruiterZaloMessage(params: {
     if (runLog.invitedCount > 0) lines.push('');
     lines.push(
       runLog.dryRun
-        ? `💬 [Bước 1 - Khám phá] Sẵn sàng gửi Thẻ đăng ký qua IM: ${runLog.outreachedCount} Idol (Chưa gửi thật):`
-        : `💬 [Bước 1 - Khám phá] Đã nhắn kèm Thẻ Đăng ký cho ${runLog.outreachedCount} Idol (${state.outreachedTodayCount}/${config.maxOutreachPerDay} hôm nay):`
+        ? `💬 [Khám phá] Sẵn sàng gửi Thẻ đăng ký qua IM: ${runLog.outreachedCount} Idol (Chưa gửi thật):`
+        : `💬 Vừa nhắn kèm Thẻ Đăng ký cho ${runLog.outreachedCount} Idol (${state.outreachedTodayCount}/${config.maxOutreachPerDay} hôm nay):`
     );
     runLog.outreachedUsernames.slice(0, 12).forEach((u, idx) => {
       lines.push(`  ${idx + 1}. @${u}`);
@@ -336,23 +344,23 @@ export function buildRecruiterZaloMessage(params: {
 
   if (runLog.newlyAccepted.length > 0) {
     lines.push('');
-    lines.push(`🎉 Vừa CHẤP NHẬN gia nhập team (${runLog.newlyAccepted.length}):`);
+    lines.push(`🎉 VỪA GIA NHẬP TEAM THÀNH CÔNG (${runLog.newlyAccepted.length}):`);
     runLog.newlyAccepted.slice(0, 8).forEach((u) => {
-      lines.push(`  ▸ @${u} → Kèm cặp ngay 7 ngày đầu để ăn mốc thưởng Idol mới!`);
+      lines.push(`  ▸ @${u} → Kèm ngay 7 ngày đầu & khóa lịch LIVE ≥ 1h/ngày!`);
     });
   }
 
   if (runLog.trialStuck.length > 0) {
     lines.push('');
-    lines.push(`⚠️ Đang kẹt Thử thách LIVE 10p/30p (${runLog.trialStuck.length}):`);
+    lines.push(`📺 IDOL MỚI CẦN MỞ LIVE NGAY — KẸT THỬ THÁCH 10p/30p (${runLog.trialStuck.length}):`);
     runLog.trialStuck.slice(0, 8).forEach((u) => {
-      lines.push(`  ▸ @${u} → Nhắc mở sóng đủ 30 phút để hoàn tất vào team!`);
+      lines.push(`  ▸ @${u} → Nhắc mở sóng đủ 30 phút để chính thức vào team!`);
     });
   }
 
   if (newPremiumCandidates.length > 0) {
     lines.push('');
-    lines.push(`⭐ Phát hiện ${newPremiumCandidates.length} ứng viên Cao cấp (đã giữ lại để anh duyệt tay — bảo vệ vé Cao cấp):`);
+    lines.push(`⭐ Phát hiện ${newPremiumCandidates.length} ứng viên Cao cấp (đã giữ lại cho anh duyệt tay):`);
     newPremiumCandidates.slice(0, 5).forEach((p) => {
       lines.push(
         `  ▸ @${p.username} (${p.followers.toLocaleString('vi-VN')} FL${p.diamonds30d > 0 ? ` · ${p.diamonds30d.toLocaleString('vi-VN')} KC/30d` : ''})`
@@ -361,8 +369,90 @@ export function buildRecruiterZaloMessage(params: {
   }
 
   lines.push('');
-  lines.push(`🛡️ Đã khóa bảo vệ vé Lời mời cao cấp${state.premiumRemainingCount !== null ? ` (còn ${state.premiumRemainingCount} vé)` : ''}`);
+  lines.push(`🛡️ Đã khóa bảo vệ vé Cao cấp${state.premiumRemainingCount !== null ? ` (còn ${state.premiumRemainingCount} vé)` : ''}`);
   lines.push(`🤖 TikTok LIVE KPI Studio`);
 
+  return lines.join('\n').trim();
+}
+
+/**
+ * Builds the 20:00 VN daily consolidated recruitment wrap-up message (sent once/day if any activity occurred).
+ */
+export function buildDailyRecruiterWrapMessage(
+  config: AutoRecruiterConfig,
+  state: AutoRecruiterState,
+  vnNow: VnNowParts
+): string | null {
+  const invited = state.todayInvitedUsernames ?? [];
+  const outreached = state.todayOutreachedUsernames ?? [];
+  const accepted = state.todayAcceptedUsernames ?? [];
+  const trialStuck = state.todayTrialStuckUsernames ?? [];
+  const premCount = state.premiumCandidates.length;
+
+  const hasActivity =
+    state.sentTodayCount > 0 ||
+    state.outreachedTodayCount > 0 ||
+    accepted.length > 0 ||
+    trialStuck.length > 0;
+  if (!hasActivity) return null;
+
+  const lines: string[] = [];
+  lines.push(`🤝 TỔNG KẾT TUYỂN DỤNG IDOL HÔM NAY`);
+  lines.push(`🗓️ ${vnNow.displayDate}  |  ⏰ 20:00`);
+  lines.push(`🏢 Phân bổ đại diện: ${config.assignToAgent || 'samedia2312@gmail.com'}`);
+  lines.push(`═══════════════════`);
+  lines.push('');
+  lines.push(`📊 1. KẾT QUẢ CHẠY TỰ ĐỘNG HÔM NAY`);
+  lines.push(`• Gửi Thẻ Đăng ký (IM): ${state.outreachedTodayCount} / ${config.maxOutreachPerDay} bạn`);
+  lines.push(`• Gửi Lời mời HĐ ${config.contractYears} năm: ${state.sentTodayCount} / ${config.maxInvitesPerDay} bạn (Lời mời thường)`);
+  lines.push(
+    `• Vé Cao cấp đang bảo vệ: ${state.premiumRemainingCount !== null ? `Còn ${state.premiumRemainingCount} vé` : 'Đang khóa an toàn'}`
+  );
+
+  if (invited.length > 0) {
+    lines.push('');
+    lines.push(`───────────────────`);
+    lines.push(`✅ 2. ĐÃ GỬI LỜI MỜI CHÍNH THỨC (${invited.length})`);
+    invited.slice(0, 15).forEach((u, i) => lines.push(`  ${i + 1}. @${u}`));
+  }
+
+  if (accepted.length > 0) {
+    lines.push('');
+    lines.push(`───────────────────`);
+    lines.push(`🎉 3. VỪA GIA NHẬP TEAM THÀNH CÔNG (${accepted.length})`);
+    accepted.slice(0, 10).forEach((u) => {
+      lines.push(`  ▸ @${u} → Kèm 7 ngày đầu & nhắc LIVE ≥ 1h/ngày (phiên ≥ 25p)`);
+    });
+  }
+
+  if (trialStuck.length > 0) {
+    lines.push('');
+    lines.push(`───────────────────`);
+    lines.push(`⚠️ 4. CẦN NHẮC — KẸT THỬ THÁCH LIVE 10p/30p (${trialStuck.length})`);
+    trialStuck.slice(0, 10).forEach((u) => {
+      lines.push(`  ▸ @${u} → Nhắc mở sóng đủ 30p để hoàn tất gia nhập`);
+    });
+  }
+
+  if (premCount > 0) {
+    lines.push('');
+    lines.push(`───────────────────`);
+    lines.push(`⭐ 5. ỨNG VIÊN CAO CẤP CHỜ ANH DUYỆT (${premCount})`);
+    state.premiumCandidates.slice(0, 5).forEach((p) => {
+      lines.push(
+        `  ▸ @${p.username} (${p.followers.toLocaleString('vi-VN')} FL${p.diamonds30d > 0 ? ` · ${p.diamonds30d.toLocaleString('vi-VN')} KC/30d` : ''})`
+      );
+    });
+  }
+
+  if (outreached.length > 0 && invited.length === 0) {
+    lines.push('');
+    lines.push(`💬 Mới nhắn Thẻ Đăng ký cho: ${outreached.slice(0, 8).map((u) => `@${u}`).join(', ')}${outreached.length > 8 ? ` (+${outreached.length - 8})` : ''}`);
+  }
+
+  lines.push('');
+  lines.push(`═══════════════════`);
+  lines.push(`🛡️ Đã khóa bảo vệ vé Cao cấp · Không mời trùng`);
+  lines.push(`🤖 TikTok LIVE KPI Studio`);
   return lines.join('\n').trim();
 }

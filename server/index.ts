@@ -9,6 +9,7 @@ import {
   getDefaultBackstageConfig,
 } from '../src/engine/backstageSync';
 import {
+  buildDailyRecruiterWrapMessage,
   buildRecruiterZaloMessage,
   diffRelationOutcomes,
   getDefaultRecruiterConfig,
@@ -145,6 +146,7 @@ function saveZaloConfig(cfg: ZaloReportConfig) {
 function loadZaloState(): ZaloReportState {
   const empty: ZaloReportState = {
     lastAutoSentDate: null,
+    lastEveningReminderDate: null,
     lastAttemptDate: null,
     failedAttemptsToday: 0,
     history: [],
@@ -153,7 +155,12 @@ function loadZaloState(): ZaloReportState {
     if (fs.existsSync(ZALO_STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(ZALO_STATE_FILE, 'utf8'));
       if (parsed && typeof parsed === 'object') {
-        return { ...empty, ...parsed, history: Array.isArray(parsed.history) ? parsed.history : [] };
+        return {
+          ...empty,
+          ...parsed,
+          lastEveningReminderDate: parsed.lastEveningReminderDate ?? null,
+          history: Array.isArray(parsed.history) ? parsed.history : [],
+        };
       }
     }
   } catch {
@@ -316,6 +323,27 @@ function loadRecruiterState(): AutoRecruiterState {
           ...parsed,
           sentTodayCount: isNewDay ? 0 : Number(parsed.sentTodayCount || 0),
           outreachedTodayCount: isNewDay ? 0 : Number(parsed.outreachedTodayCount || 0),
+          todayInvitedUsernames: isNewDay
+            ? []
+            : Array.isArray(parsed.todayInvitedUsernames)
+            ? parsed.todayInvitedUsernames
+            : [],
+          todayOutreachedUsernames: isNewDay
+            ? []
+            : Array.isArray(parsed.todayOutreachedUsernames)
+            ? parsed.todayOutreachedUsernames
+            : [],
+          todayAcceptedUsernames: isNewDay
+            ? []
+            : Array.isArray(parsed.todayAcceptedUsernames)
+            ? parsed.todayAcceptedUsernames
+            : [],
+          todayTrialStuckUsernames: isNewDay
+            ? []
+            : Array.isArray(parsed.todayTrialStuckUsernames)
+            ? parsed.todayTrialStuckUsernames
+            : [],
+          lastDailyWrapDate: parsed.lastDailyWrapDate ?? null,
           completedSlotsToday: isNewDay
             ? []
             : Array.isArray(parsed.completedSlotsToday)
@@ -502,7 +530,7 @@ async function sendRawZaloMessage(
 async function dispatchZaloReport(
   config: ZaloReportConfig,
   trigger: 'auto_schedule' | 'manual_test',
-  options?: { forceReportType?: 'daily' | 'monthly_wrap'; customMessage?: string }
+  options?: { forceReportType?: 'daily' | 'monthly_wrap' | 'evening_live'; customMessage?: string }
 ): Promise<ZaloDeliveryLog> {
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
@@ -882,6 +910,25 @@ async function executeAutoRecruiterRun(
     state.seenAcceptedUsernames = relDiff.nextSeenAccepted;
     state.seenTrialStuckUsernames = relDiff.nextSeenTrialStuck;
 
+    // Accumulate today's activity for the 20:00 VN daily recruitment wrap-up
+    const appendUnique = (arr: string[] | undefined, items: string[]) =>
+      Array.from(new Set([...(arr || []), ...items]));
+    if (!effectiveDryRun) {
+      state.todayInvitedUsernames = appendUnique(state.todayInvitedUsernames, res.invitedUsernames);
+      state.todayOutreachedUsernames = appendUnique(
+        state.todayOutreachedUsernames,
+        res.outreachedUsernames
+      );
+      state.todayAcceptedUsernames = appendUnique(
+        state.todayAcceptedUsernames,
+        relDiff.newlyAccepted.map((x) => x.username)
+      );
+      state.todayTrialStuckUsernames = appendUnique(
+        state.todayTrialStuckUsernames,
+        relDiff.newlyTrialStuck.map((x) => x.username)
+      );
+    }
+
     state.lastStatus =
       res.status === 'ok' ? (effectiveDryRun ? 'dry_run' : 'ok') : res.status;
     state.lastMessage = res.message;
@@ -935,13 +982,16 @@ async function executeAutoRecruiterRun(
   }
 }
 
-// ── Triple VN Scheduler (Decoupled): 07:45 Backstage Auto-Sync + 08:00 Zalo Report + Hourly Watchdog ──
-// IMPORTANT: Zalo 08:00 dispatch has its OWN independent lock so Chrome/Watchdog can NEVER block 08:00 delivery!
+// ── Multi-Schedule VN Engine (Decoupled): 07:45 Backstage Sync + 08:00 KPI + 18:50 Sprint Sync + 19:00 Evening LIVE + 20:00 Recruit Wrap + Hourly Watchdog ──
+// IMPORTANT: Zalo dispatch has its OWN independent lock so Chrome/Watchdog can NEVER block Zalo delivery!
 let chromeSchedulerBusy = false;
 let zaloSchedulerBusy = false;
 let autoSyncAttemptDate = '';
 let autoSyncFailCountToday = 0;
 let lastAutoSyncAttemptTs = 0;
+let lastEveningSyncDate = '';
+let eveningReminderAttemptDate = '';
+let eveningReminderFailCountToday = 0;
 
 function parseTimeToMinutes(hhmm: string): number {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '08:00').trim());
@@ -970,43 +1020,113 @@ async function runZaloSchedulerTick() {
   try {
     const vnNow = getVnTimeParts();
     const zCfg = loadZaloConfig();
-    if (!zCfg.enabled || !zCfg.targetGroupId.trim()) return;
+    if (!zCfg.targetGroupId.trim()) return;
 
     const zState = loadZaloState();
-    if (zState.lastAutoSentDate === vnNow.dateStr) return;
 
-    if (zState.lastAttemptDate !== vnNow.dateStr) {
-      zState.failedAttemptsToday = 0;
+    // A. Morning 08:00 VN — Daily 3-message KPI Briefing (or Mùng 1 Monthly Wrap)
+    if (zCfg.enabled && zState.lastAutoSentDate !== vnNow.dateStr) {
+      if (zState.lastAttemptDate !== vnNow.dateStr) {
+        zState.failedAttemptsToday = 0;
+      }
+      const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
+      // Wide 60-minute catch-up window (e.g. 08:00–09:00) so brief VPS/Chrome delays NEVER skip the day!
+      const inZaloWindow =
+        vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
+      const waitForSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2;
+
+      if (inZaloWindow && zState.failedAttemptsToday < 3 && !waitForSync) {
+        console.log(
+          `[KPI SCHEDULER] ⏰ Đúng lịch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) — Đang gửi báo cáo KPI vào nhóm Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
+        );
+
+        const log = await dispatchZaloReport(zCfg, 'auto_schedule');
+        zState.lastAttemptDate = vnNow.dateStr;
+        zState.history.unshift(log);
+        if (log.ok) {
+          zState.lastAutoSentDate = vnNow.dateStr;
+          zState.failedAttemptsToday = 0;
+          console.log(`[KPI SCHEDULER] ✅ ${log.statusMessage}`);
+        } else {
+          zState.failedAttemptsToday += 1;
+          console.warn(
+            `[KPI SCHEDULER] ⚠️ Lần thử ${zState.failedAttemptsToday}/3 thất bại: ${log.statusMessage}`
+          );
+        }
+        saveZaloState(zState);
+      }
     }
-    const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
-    // Wide 60-minute catch-up window (e.g. 08:00–09:00) so brief VPS/Chrome delays NEVER skip the day!
-    const inZaloWindow =
-      vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
-    if (!inZaloWindow || zState.failedAttemptsToday >= 3) return;
 
-    // If 07:45 Backstage sync is actively finishing right at 08:00–08:02, wait up to 2 mins for fresh data!
-    if (backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2) {
-      return;
+    // B. Evening 19:00 VN — "📺 NHẮC IDOL CẦN LÊN LIVE TỐI NAY" (before 20:00–23:30 prime-time PK, USD-free!)
+    if (eveningReminderAttemptDate !== vnNow.dateStr) {
+      eveningReminderAttemptDate = vnNow.dateStr;
+      eveningReminderFailCountToday = 0;
+    }
+    if (
+      zCfg.enabled &&
+      zCfg.eveningLiveReminderEnabled !== false &&
+      zState.lastEveningReminderDate !== vnNow.dateStr &&
+      eveningReminderFailCountToday < 3
+    ) {
+      const eveMin = parseTimeToMinutes(zCfg.eveningLiveReminderTime || '19:00');
+      const inEveWindow =
+        vnNow.minutesSinceMidnight >= eveMin && vnNow.minutesSinceMidnight < eveMin + 60;
+      // Wait up to 2 mins if the 18:50 sprint Backstage refresh is finishing right at 19:00
+      const waitForSprintSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < eveMin + 2;
+
+      if (inEveWindow && !waitForSprintSync) {
+        console.log(
+          `[KPI SCHEDULER] 📺 Đúng lịch ${zCfg.eveningLiveReminderTime || '19:00'} VN (${vnNow.displayDate}) — Đang gửi tin Nhắc Idol cần lên LIVE tối nay...`
+        );
+        const log = await dispatchZaloReport(zCfg, 'auto_schedule', {
+          forceReportType: 'evening_live',
+        });
+        zState.history.unshift(log);
+        if (log.ok) {
+          zState.lastEveningReminderDate = vnNow.dateStr;
+          eveningReminderFailCountToday = 0;
+          console.log(`[KPI SCHEDULER] ✅ Nhắc LIVE tối: ${log.statusMessage}`);
+        } else {
+          eveningReminderFailCountToday += 1;
+          console.warn(
+            `[KPI SCHEDULER] ⚠️ Nhắc LIVE tối lần ${eveningReminderFailCountToday}/3 thất bại: ${log.statusMessage}`
+          );
+        }
+        saveZaloState(zState);
+      }
     }
 
-    console.log(
-      `[KPI SCHEDULER] ⏰ Đúng lịch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) — Đang gửi báo cáo KPI vào nhóm Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
-    );
-
-    const log = await dispatchZaloReport(zCfg, 'auto_schedule');
-    zState.lastAttemptDate = vnNow.dateStr;
-    zState.history.unshift(log);
-    if (log.ok) {
-      zState.lastAutoSentDate = vnNow.dateStr;
-      zState.failedAttemptsToday = 0;
-      console.log(`[KPI SCHEDULER] ✅ ${log.statusMessage}`);
-    } else {
-      zState.failedAttemptsToday += 1;
-      console.warn(
-        `[KPI SCHEDULER] ⚠️ Lần thử ${zState.failedAttemptsToday}/3 thất bại: ${log.statusMessage}`
-      );
+    // C. Daily 20:00 VN — "🤝 TỔNG KẾT TUYỂN DỤNG IDOL HÔM NAY" (only sent if today had recruitment activity!)
+    const recCfg = loadRecruiterConfig();
+    const recState = loadRecruiterState();
+    if (
+      recCfg.enabled &&
+      !recCfg.dryRun &&
+      recCfg.alertZaloSummary &&
+      recState.lastDailyWrapDate !== vnNow.dateStr
+    ) {
+      const wrapMin = 20 * 60;
+      const inWrapWindow =
+        vnNow.minutesSinceMidnight >= wrapMin && vnNow.minutesSinceMidnight < wrapMin + 60;
+      // Wait up to 5 mins if the 19:30 recruiter batch is still finishing right at 20:00
+      const waitForBatch = backstageSyncInProgress && vnNow.minutesSinceMidnight < wrapMin + 5;
+      if (inWrapWindow && !waitForBatch) {
+        const wrapMsg = buildDailyRecruiterWrapMessage(recCfg, recState, vnNow);
+        if (wrapMsg) {
+          console.log(
+            `[RECRUITER SCHEDULER] 🤝 Đúng 20:00 VN (${vnNow.displayDate}) — Đang gửi Tổng kết tuyển dụng cuối ngày vào Zalo...`
+          );
+          const sendRes = await sendRawZaloMessage(zCfg, wrapMsg);
+          if (sendRes.ok) {
+            recState.lastDailyWrapDate = vnNow.dateStr;
+            saveRecruiterState(recState);
+            console.log(`[RECRUITER SCHEDULER] ✅ Tổng kết 20:00: ${sendRes.statusMessage}`);
+          } else {
+            console.warn(`[RECRUITER SCHEDULER] ⚠️ Lỗi gửi tổng kết 20:00: ${sendRes.statusMessage}`);
+          }
+        }
+      }
     }
-    saveZaloState(zState);
   } catch (err) {
     console.error('[KPI SCHEDULER] Unexpected Zalo error:', err);
   } finally {
@@ -1055,19 +1175,53 @@ async function runChromeSchedulerTick() {
       }
     }
 
+    // 1b. Last 5 Days Sprint Refresh — 18:50 VN Backstage sync right before the 19:00 Evening LIVE reminder!
+    const daysInVnMonth = new Date(Date.UTC(vnNow.year, vnNow.month, 0)).getUTCDate();
+    const isLast5SprintDays = daysInVnMonth - vnNow.dayOfMonth <= 4;
+    if (
+      bsCfg.autoSyncEnabled &&
+      isLast5SprintDays &&
+      lastEveningSyncDate !== vnNow.dateStr &&
+      vnNow.minutesSinceMidnight >= 18 * 60 + 45 &&
+      vnNow.minutesSinceMidnight < 19 * 60 &&
+      !backstageSyncInProgress
+    ) {
+      lastEveningSyncDate = vnNow.dateStr;
+      console.log(
+        `[BACKSTAGE SCHEDULER] 🚀 5 ngày cuối tháng (${vnNow.displayDate}) — Đồng bộ Backstage 18:50 trước bản tin Nhắc LIVE 19:00...`
+      );
+      try {
+        const log = await withHardTimeout(
+          executeChromeBackstageSync('chrome_manual'),
+          180_000,
+          'Đồng bộ nước rút 18:50'
+        );
+        console.log(`[BACKSTAGE SCHEDULER] [18:50 ${log.status.toUpperCase()}] ${log.message}`);
+      } catch (err) {
+        backstageSyncInProgress = false;
+        console.warn(
+          `[BACKSTAGE SCHEDULER] ⚠️ Timeout/lỗi đồng bộ 18:50: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
     // 2. Hourly Watchdog — TikTok Notifications & Violation Center (respects quiet hours 00:00–07:00)
     const wdCfg = loadWatchdogConfig();
     if (
       wdCfg.enabled &&
       !isWithinQuietHours(vnNow, wdCfg.quietHoursStart, wdCfg.quietHoursEnd)
     ) {
-      // Avoid 07:40–08:05 window reserved for 07:45 KPI sync + 08:00 Zalo report
+      // Avoid 07:40–08:05 window reserved for 07:45 KPI sync + 08:00 Zalo report (and 18:45–19:05 on sprint days)
       const syncMin = parseTimeToMinutes(bsCfg.syncTime);
       const zCfg = loadZaloConfig();
       const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
       const nearScheduledJob =
         (bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10) ||
-        (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5);
+        (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5) ||
+        (bsCfg.autoSyncEnabled &&
+          isLast5SprintDays &&
+          vnNow.minutesSinceMidnight >= 18 * 60 + 45 &&
+          vnNow.minutesSinceMidnight <= 19 * 60 + 2);
 
       if (!nearScheduledJob) {
         const wdState = loadWatchdogState();
@@ -1087,6 +1241,8 @@ async function runChromeSchedulerTick() {
 
     // 3. Idle-Slot Auto-Recruiter — runs strictly on configured slots (e.g. 10:00, 14:30, 19:30 VN)
     //    NEVER runs during quiet hours (00:00–07:00) or near 07:45 KPI sync / 08:00 Zalo report!
+    //    NOTE: Even if today's invite cap was reached earlier, scheduled slots still inspect /relation
+    //    to report newly joined Idols & Trial-LIVE stuck Idols immediately to Zalo (with 0 extra invites).
     const recCfg = loadRecruiterConfig();
     if (recCfg.enabled && !isWithinQuietHours(vnNow, '00:00', '07:00')) {
       const syncMin = parseTimeToMinutes(bsCfg.syncTime);
@@ -1098,35 +1254,29 @@ async function runChromeSchedulerTick() {
 
       if (!nearKpiOrZalo && !backstageSyncInProgress) {
         const recState = loadRecruiterState();
-        const underDailyCap =
-          recState.sentTodayCount < recCfg.maxInvitesPerDay ||
-          (recCfg.outreachDiscoveryEnabled &&
-            recState.outreachedTodayCount < recCfg.maxOutreachPerDay);
-        if (underDailyCap) {
-          const dueSlot = recCfg.scheduleTimes.find((slot) => {
-            if (recState.completedSlotsToday.includes(slot)) return false;
-            const slotMin = parseTimeToMinutes(slot);
-            return (
-              vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45
+        const dueSlot = recCfg.scheduleTimes.find((slot) => {
+          if (recState.completedSlotsToday.includes(slot)) return false;
+          const slotMin = parseTimeToMinutes(slot);
+          return (
+            vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45
+          );
+        });
+        if (dueSlot) {
+          console.log(
+            `[RECRUITER SCHEDULER] 🤝 Đúng khung giờ rảnh ${dueSlot} VN (${vnNow.displayDate}) — Bắt đầu đợt tuyển dụng & kiểm tra gia nhập (${recCfg.dryRun ? 'DRY-RUN' : 'LIVE'})...`
+          );
+          try {
+            const out = await withHardTimeout(
+              executeAutoRecruiterRun('auto_schedule', { slotLabel: dueSlot }),
+              360_000,
+              'Tự động mời nhà sáng tạo'
             );
-          });
-          if (dueSlot) {
-            console.log(
-              `[RECRUITER SCHEDULER] 🤝 Đúng khung giờ rảnh ${dueSlot} VN (${vnNow.displayDate}) — Bắt đầu đợt tuyển dụng (${recCfg.dryRun ? 'DRY-RUN' : 'LIVE'})...`
+            console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
+          } catch (err) {
+            backstageSyncInProgress = false;
+            console.warn(
+              `[RECRUITER SCHEDULER] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
             );
-            try {
-              const out = await withHardTimeout(
-                executeAutoRecruiterRun('auto_schedule', { slotLabel: dueSlot }),
-                360_000,
-                'Tự động mời nhà sáng tạo'
-              );
-              console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
-            } catch (err) {
-              backstageSyncInProgress = false;
-              console.warn(
-                `[RECRUITER SCHEDULER] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
-              );
-            }
           }
         }
       }
@@ -1189,9 +1339,12 @@ app.get('/api/health', (_req, res) => {
     vnTime: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
     scheduleEnabled: zCfg.enabled,
     scheduleTime: zCfg.scheduleTime,
+    eveningLiveReminderEnabled: zCfg.eveningLiveReminderEnabled !== false,
+    eveningLiveReminderTime: zCfg.eveningLiveReminderTime || '19:00',
     targetGroupId: zCfg.targetGroupId,
     targetGroupName: zCfg.targetGroupName,
     lastAutoSentDate: zState.lastAutoSentDate,
+    lastEveningReminderDate: zState.lastEveningReminderDate ?? null,
     failedAttemptsToday: zState.failedAttemptsToday,
     backstageAutoSyncEnabled: bsCfg.autoSyncEnabled,
     backstageSyncTime: bsCfg.syncTime,
@@ -1524,6 +1677,15 @@ app.put('/api/zalo/config', (req, res) => {
       patch.autoMonthlyWrapOnDay1 !== undefined
         ? Boolean(patch.autoMonthlyWrapOnDay1)
         : cur.autoMonthlyWrapOnDay1,
+    eveningLiveReminderEnabled:
+      patch.eveningLiveReminderEnabled !== undefined
+        ? Boolean(patch.eveningLiveReminderEnabled)
+        : cur.eveningLiveReminderEnabled !== false,
+    eveningLiveReminderTime:
+      typeof patch.eveningLiveReminderTime === 'string' &&
+      /^\d{2}:\d{2}$/.test(patch.eveningLiveReminderTime)
+        ? patch.eveningLiveReminderTime
+        : cur.eveningLiveReminderTime || '19:00',
     dashboardUrl:
       typeof patch.dashboardUrl === 'string' ? patch.dashboardUrl.trim() : cur.dashboardUrl,
   };
@@ -1561,6 +1723,8 @@ app.post('/api/zalo/preview', (req, res) => {
   const forceReportType =
     req.body?.reportType === 'monthly_wrap'
       ? 'monthly_wrap'
+      : req.body?.reportType === 'evening_live'
+      ? 'evening_live'
       : req.body?.reportType === 'daily'
       ? 'daily'
       : undefined;
@@ -1576,6 +1740,8 @@ app.post('/api/zalo/send-now', async (req, res) => {
   const forceReportType =
     req.body?.reportType === 'monthly_wrap'
       ? 'monthly_wrap'
+      : req.body?.reportType === 'evening_live'
+      ? 'evening_live'
       : req.body?.reportType === 'daily'
       ? 'daily'
       : undefined;
