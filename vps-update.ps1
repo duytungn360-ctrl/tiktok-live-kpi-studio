@@ -133,14 +133,47 @@ try {
         throw "Repo khong chua dist/ hoac dist-server/server.mjs da build san! Hay chay DAY_BAN_MOI_LEN_GITHUB.bat tren may chinh truoc."
     }
 
-    Write-Host "[3/6] Dang dung rieng KPI Studio tai cong 5178 (KHONG dung cong 5055 / 8080)..." -ForegroundColor Cyan
-    cmd /c 'taskkill /FI "WINDOWTITLE eq TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1' | Out-Null
+    Write-Host "[3/6] Dang dung rieng cua so & tien trinh cu cua KPI Studio (cong 5178)..." -ForegroundColor Cyan
+    Write-Host "    (An toan tuyet doi: KHONG dung vao cac du an khac tren cong 5055 / 8080)" -ForegroundColor DarkGray
+
+    # Layer 1: Stop ONLY cmd.exe windows running START_KPI_STUDIO_VPS.bat (stop :LOOP parent FIRST!)
+    foreach ($titlePat in @(
+        "TIKTOK LIVE KPI STUDIO*",
+        "Administrator: TIKTOK LIVE KPI STUDIO*",
+        "Select TIKTOK LIVE KPI STUDIO*",
+        "Select Administrator: TIKTOK LIVE KPI STUDIO*"
+    )) {
+        cmd /c "taskkill /FI `"WINDOWTITLE eq $titlePat`" /T /F >nul 2>&1" | Out-Null
+    }
+
+    # Layer 2: Surgical WMI match strictly on THIS project's START_KPI_STUDIO_VPS.bat or dist-server\server.mjs
+    try {
+        $procs = Get-WmiObject Win32_Process -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            if (-not $p.CommandLine) { continue }
+            $cl = [string]$p.CommandLine
+            $pId = [int]$p.ProcessId
+            if ($pId -eq $PID) { continue }
+            $isOldLoop = ($p.Name -ieq "cmd.exe") -and ($cl -match "START_KPI_STUDIO_VPS\.bat")
+            $isOldNode = ($p.Name -ieq "node.exe") -and ($cl -match "dist-server[/\\]server\.mjs")
+            if ($isOldLoop -or $isOldNode) {
+                Write-Host "    - Tat tien trinh cu KPI Studio: $($p.Name) (PID $pId)"
+                Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        # fallback to port 5178 check below
+    }
+
+    Start-Sleep -Seconds 1
+
+    # Layer 3: Final safety check strictly on port :5178 ONLY (NEVER touches 5055 / 8080!)
     $portLines = netstat -ano | Select-String ":5178 " | Select-String "LISTENING"
     foreach ($line in $portLines) {
         $parts = ($line.ToString().Trim() -split '\s+')
         $procId = $parts[-1]
-        if ($procId -match '^\d+$' -and [int]$procId -gt 0) {
-            Write-Host "    - Dung PID $procId tren cong 5178..."
+        if ($procId -match '^\d+$' -and [int]$procId -gt 0 -and [int]$procId -ne $PID) {
+            Write-Host "    - Giai phong cong 5178 (PID $procId)..."
             Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
         }
     }
@@ -193,14 +226,30 @@ try {
         }
     }
 
-    Write-Host "[6/6] Dang khoi dong lai KPI Studio (Port 5178)..." -ForegroundColor Cyan
+    Write-Host "[6/6] Dang mo cua so moi KPI Studio (Port 5178) va kiem tra ket noi..." -ForegroundColor Cyan
     Start-Process -FilePath (Join-Path $TargetDir "START_KPI_STUDIO_VPS.bat") -WorkingDirectory $TargetDir
+
+    $healthOk = $false
+    for ($i = 1; $i -le 8; $i++) {
+        Start-Sleep -Seconds 1
+        try {
+            $h = Invoke-WebRequest -Uri "http://127.0.0.1:5178/api/health" -UseBasicParsing -TimeoutSec 2
+            if ($h.StatusCode -eq 200) { $healthOk = $true; break }
+        } catch {
+            # still booting
+        }
+    }
 
     Write-Host ""
     Write-Host "=====================================================================" -ForegroundColor Green
     Write-Host "  [THANH CONG] DA CAP NHAT KPI STUDIO TU GITHUB HOAN TAT!" -ForegroundColor Green
-    Write-Host "  - Du lieu data\ va nhom Zalo cu duoc bao toan 100%!" -ForegroundColor Green
-    Write-Host "  - Du an TikTok Idol Manager (cong 8080 va 5055) KHONG bi anh huong!" -ForegroundColor Green
+    if ($healthOk) {
+        Write-Host "  - Server moi tai http://127.0.0.1:5178 DA SAN SANG (200 OK)!" -ForegroundColor Green
+    } else {
+        Write-Host "  - Cua so moi dang khoi dong... doi 3 giay roi bam F5 tren trinh duyet." -ForegroundColor Yellow
+    }
+    Write-Host "  - Da tat sach cua so cu & giu nguyen 100% du lieu data\ va nhom Zalo!" -ForegroundColor Green
+    Write-Host "  - Cac du an khac (cong 5055 / 8080) KHONG bi dung toi!" -ForegroundColor Green
     Write-Host "  - Hay bam F5 tren trinh duyet http://127.0.0.1:5178" -ForegroundColor Green
     Write-Host "=====================================================================" -ForegroundColor Green
 } finally {

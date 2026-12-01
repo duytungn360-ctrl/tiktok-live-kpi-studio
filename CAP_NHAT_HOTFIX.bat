@@ -32,6 +32,9 @@ echo.
 
 echo [1/5] Dang dung rieng cua so va tien trinh KPI Studio tai cong 5178...
 taskkill /FI "WINDOWTITLE eq TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
+taskkill /FI "WINDOWTITLE eq Administrator: TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
+taskkill /FI "WINDOWTITLE eq Select TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
+taskkill /FI "WINDOWTITLE eq Select Administrator: TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5178 " ^| findstr "LISTENING"') do (
     echo     - Dung PID %%a tren cong 5178...
     taskkill /PID %%a /F >nul 2>&1
