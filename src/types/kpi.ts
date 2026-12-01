@@ -413,5 +413,118 @@ export interface BackstageWatchdogState {
   alertHistory: WatchdogAlertLog[];
 }
 
+export interface AutoRecruiterConfig {
+  enabled: boolean;
+  dryRun: boolean; // true = scan, filter & verify only (no real invite/DM sent); false = live
+  contractYears: 1 | 2 | 3; // default 2
+  language: string; // default "Tiếng Việt"
+  includeExtraServices: boolean; // default false (Dịch vụ cơ bản only)
+  includeMonthlyPayment: boolean; // default false
+  maxInvitesPerDay: number; // default 20 (Stage 2 formal invites for Applied leads)
+  maxInvitesPerRun: number; // default 7
+  outreachDiscoveryEnabled: boolean; // default true (Stage 1: send official Registration Card via IM to Discovery leads)
+  maxOutreachPerDay: number; // default 20
+  maxOutreachPerRun: number; // default 7
+  outreachMessageTemplate: string; // polite intro sent with the official "Đăng ký gia nhập Đại lý" card
+  scheduleTimes: string[]; // default ["10:00", "14:30", "19:30"] VN (outside 07:45 / 08:00)
+  requireVideos: boolean; // default true (videos >= 1 for discovery leads)
+  minFollowers: number; // default 0
+  maxFollowers: number; // default 200_000 (standard invite ceiling)
+  allowTrialLiveChallenge: boolean; // default true ("Tiếp tục mời")
+  onlyStandardInvites: boolean; // default true (HARD LOCK protecting 7 Premium invites!)
+  prioritizeAppliedLeads: boolean; // default true ("Đã đăng ký" first)
+  alertZaloSummary: boolean; // default true
+}
+
+export interface RecruiterLeadCandidate {
+  username: string;
+  userId?: string;
+  nickname?: string;
+  isApplied: boolean; // true = "Đã đăng ký", false = "Khám phá nhà sáng tạo"
+  followers: number;
+  likes: number;
+  videos: number;
+  diamonds30d: number;
+  liveSessions30d: number;
+  liveHours30d: number;
+  leadSource?: string;
+  // Populated via batch_check_anchor (official TikTok pre-check)
+  anchorStatus?: number; // 0 = Có sẵn
+  canUseStandard?: boolean; // CanUseInvitationType includes 3
+  canUsePremiumOnly?: boolean; // !includes(3) && includes(6)
+  hasBricRisk?: boolean;
+  directWithdraw15d?: number;
+  needsTrialLive?: boolean;
+  displayReason?: number;
+}
+
+export interface RecruiterProcessedEntry {
+  status:
+    | 'invited'
+    | 'outreached'
+    | 'skipped_premium'
+    | 'skipped_risk'
+    | 'skipped_ineligible'
+    | 'skipped_filter'
+    | 'failed';
+  atVn: string;
+  reason: string;
+  followers?: number;
+  videos?: number;
+}
+
+export interface RecruiterPremiumCandidate {
+  username: string;
+  nickname: string;
+  followers: number;
+  diamonds30d: number;
+  discoveredAtVn: string;
+}
+
+export interface RecruiterRelationEntry {
+  username: string;
+  status: string; // "Do đại lý quản lý" | "Thử thách chưa hoàn thành" | ...
+  detail: string;
+  invitedAt: string;
+}
+
+export interface RecruiterRunLog {
+  id: string;
+  ranAtVn: string;
+  trigger: 'auto_schedule' | 'manual';
+  dryRun: boolean;
+  status: 'ok' | 'auth_required' | 'error';
+  scannedCount: number;
+  eligibleCount: number;
+  invitedCount: number;
+  invitedUsernames: string[];
+  outreachedCount: number;
+  outreachedUsernames: string[];
+  skippedPremiumCount: number;
+  newlyAccepted: string[];
+  trialStuck: string[];
+  message: string;
+}
+
+export interface AutoRecruiterState {
+  lastRunAtVn: string | null;
+  lastRunDate: string | null; // YYYY-MM-DD VN
+  sentTodayCount: number;
+  outreachedTodayCount: number;
+  completedSlotsToday: string[];
+  lastStatus: 'never' | 'ok' | 'dry_run' | 'auth_required' | 'error';
+  lastMessage: string;
+  totalSentAllTime: number;
+  totalOutreachedAllTime: number;
+  standardRemainingText: string;
+  premiumRemainingCount: number | null;
+  processedUsernames: Record<string, RecruiterProcessedEntry>;
+  premiumCandidates: RecruiterPremiumCandidate[];
+  seenAcceptedUsernames: string[];
+  seenTrialStuckUsernames: string[];
+  latestPreviewCandidates: RecruiterLeadCandidate[];
+  history: RecruiterRunLog[];
+}
+
 
 

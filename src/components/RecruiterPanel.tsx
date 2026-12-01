@@ -1,0 +1,479 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FlaskConical,
+  Play,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  UserPlus,
+} from 'lucide-react';
+import {
+  getDefaultRecruiterConfig,
+  getInitialRecruiterState,
+} from '../engine/recruiterEngine';
+import type { AutoRecruiterConfig, AutoRecruiterState } from '../types/kpi';
+
+interface Props {
+  serverConnected: boolean;
+}
+
+export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
+  const [config, setConfig] = useState<AutoRecruiterConfig>(getDefaultRecruiterConfig);
+  const [state, setState] = useState<AutoRecruiterState>(getInitialRecruiterState);
+  const [scheduleInput, setScheduleInput] = useState('10:00, 14:30, 19:30');
+  const [saving, setSaving] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const showFeedback = (ok: boolean, text: string) => {
+    setFeedback({ ok, text });
+    setTimeout(() => setFeedback(null), 7000);
+  };
+
+  const fetchStatus = async () => {
+    try {
+      const r = await fetch('/api/recruiter/status');
+      if (r.ok) {
+        const d = await r.json();
+        if (d.config) {
+          setConfig(d.config);
+          if (Array.isArray(d.config.scheduleTimes)) {
+            setScheduleInput(d.config.scheduleTimes.join(', '));
+          }
+        }
+        if (d.state) setState(d.state);
+      }
+    } catch {
+      // offline/local preview
+    }
+  };
+
+  useEffect(() => {
+    if (serverConnected) {
+      void fetchStatus();
+    }
+  }, [serverConnected]);
+
+  const parseScheduleTimes = (raw: string): string[] => {
+    const parsed = raw
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{2}:\d{2}$/.test(s));
+    return parsed.length > 0 ? parsed : ['10:00', '14:30', '19:30'];
+  };
+
+  const saveConfigPayload = async (nextCfg: AutoRecruiterConfig, toastMsg?: string) => {
+    setSaving(true);
+    try {
+      const r = await fetch('/api/recruiter/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: nextCfg }),
+      });
+      if (r.ok) {
+        const d = await r.json();
+        if (d.config) {
+          setConfig(d.config);
+          setScheduleInput((d.config.scheduleTimes || []).join(', '));
+        }
+        if (d.state) setState(d.state);
+        showFeedback(
+          true,
+          toastMsg ||
+            `Đã lưu cấu hình Tự động mời Idol (${nextCfg.enabled ? (nextCfg.dryRun ? 'Đang bật CHẠY THỬ' : 'Đang bật MỜI THẬT') : 'Đang tắt'}).`
+        );
+      } else {
+        showFeedback(false, 'Không lưu được cấu hình lên Server VPS.');
+      }
+    } catch {
+      showFeedback(false, 'Chưa kết nối được Backend Server.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRunNow = async (dryRunOverride: boolean) => {
+    setRunning(true);
+    showFeedback(
+      true,
+      dryRunOverride
+        ? '🧪 Đang mở Chrome Profile quét & kiểm tra ứng viên (Chạy thử — KHÔNG gửi lời mời thật)...'
+        : '🚀 Đang mở Chrome Profile chạy 1 đợt mời nhà sáng tạo thật (giãn nhịp an toàn, bảo vệ 7 vé Cao cấp)...'
+    );
+    try {
+      const r = await fetch('/api/recruiter/run-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dryRun: dryRunOverride }),
+      });
+      const d = await r.json();
+      if (d.state) setState(d.state);
+      showFeedback(Boolean(d.ok), d.log?.message || 'Hoàn tất chạy tuyển dụng.');
+    } catch {
+      showFeedback(false, 'Không gọi được API Tự động mời trên VPS.');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <div className="glass-panel rounded-2xl p-5 space-y-4 border border-violet-500/25">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+            <UserPlus className="h-4 w-4 text-violet-400" />
+            Tự Động Tuyển Dụng & Mời Nhà Sáng Tạo Vào Team (2 Giai Đoạn Khép Kín)
+          </h3>
+          <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+            <strong>Bước 1 (Khám phá):</strong> Tự nhắn chào + gửi thẻ chính chủ <em>"Đăng ký gia nhập Đại lý"</em> qua Tin nhắn tức thì ·{' '}
+            <strong>Bước 2 (Đã đăng ký):</strong> Tự động gửi Lời mời hợp đồng <strong>{config.contractYears} năm</strong> (Lời mời thông thường — không cần mã 6 ký tự).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex items-center gap-2 text-xs font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.enabled}
+              onChange={(e) => {
+                const next = {
+                  ...config,
+                  enabled: e.target.checked,
+                  scheduleTimes: parseScheduleTimes(scheduleInput),
+                };
+                setConfig(next);
+                void saveConfigPayload(
+                  next,
+                  e.target.checked
+                    ? `✅ Đã BẬT lịch Tự động mời Idol (${next.dryRun ? 'Chế độ CHẠY THỬ' : 'Chế độ GỬI THẬT'})!`
+                    : 'Đã TẮT lịch Tự động mời Idol.'
+                );
+              }}
+              className="h-4 w-4 accent-violet-500"
+            />
+            <span className={config.enabled ? 'text-violet-300' : 'text-slate-400'}>
+              {config.enabled ? 'ĐANG BẬT LỊCH TỰ ĐỘNG' : 'Đang tắt tự động'}
+            </span>
+          </label>
+        </div>
+      </div>
+
+      {/* Safety Mode Banner (Dry-Run vs Live) + Hard Premium Lock */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div
+          className={`rounded-xl border p-3 text-xs flex items-center justify-between gap-3 ${
+            config.dryRun
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <div className="font-bold flex items-center gap-1.5">
+              {config.dryRun ? (
+                <>
+                  <FlaskConical className="h-3.5 w-3.5 text-amber-300" />
+                  Đang ở chế độ CHẠY THỬ AN TOÀN (Dry-Run)
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                  Đang ở chế độ GỬI LỜI MỜI THẬT (Live)
+                </>
+              )}
+            </div>
+            <div className="text-[11px] opacity-85">
+              {config.dryRun
+                ? 'Chỉ quét lọc & kiểm tra tới bước Xem trước, chưa bấm gửi thật. Anh test thử 1 lần rồi tắt để chạy thật.'
+                : `Tự động gửi tối đa ${config.maxInvitesPerDay} lời mời HĐ ${config.contractYears} năm & ${config.maxOutreachPerDay} thẻ Đăng ký/ngày.`}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = { ...config, dryRun: !config.dryRun };
+              setConfig(next);
+              void saveConfigPayload(
+                next,
+                next.dryRun
+                  ? '🧪 Đã chuyển về chế độ CHẠY THỬ (Dry-Run — không gửi thật).'
+                  : '🚀 Đã chuyển sang chế độ GỬI LỜI MỜI THẬT (Live) — vẫn khóa cứng bảo vệ vé Cao cấp!'
+              );
+            }}
+            className="shrink-0 rounded-lg bg-slate-900/90 border border-slate-600 hover:bg-slate-800 px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+          >
+            {config.dryRun ? 'Chuyển sang Gửi thật' : 'Về Chạy thử'}
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/30 p-3 text-xs text-cyan-200 flex items-start gap-2.5">
+          <ShieldCheck className="h-4 w-4 text-cyan-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <div className="font-bold">
+              Khóa cứng bảo vệ vé Lời mời cao cấp{' '}
+              {state.premiumRemainingCount !== null ? `(còn ${state.premiumRemainingCount} vé)` : '(7 vé)'}
+            </div>
+            <div className="text-[11px] text-slate-300">
+              Chỉ dùng <strong>Lời mời thông thường (Không giới hạn)</strong>. Gặp ứng viên cần vé Cao cấp hoặc có cờ rủi ro / CAPTCHA sẽ tự dừng & giữ lại báo Zalo.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Counters */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-2.5">
+          <div className="text-[10px] text-slate-400">Lời mời HĐ hôm nay</div>
+          <div className="text-base font-bold text-emerald-300 mt-0.5">
+            {state.sentTodayCount} / {config.maxInvitesPerDay}
+          </div>
+          <div className="text-[10px] text-slate-500">Tổng đã mời: {state.totalSentAllTime}</div>
+        </div>
+        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-2.5">
+          <div className="text-[10px] text-slate-400">Thẻ Đăng ký IM hôm nay</div>
+          <div className="text-base font-bold text-cyan-300 mt-0.5">
+            {state.outreachedTodayCount} / {config.maxOutreachPerDay}
+          </div>
+          <div className="text-[10px] text-slate-500">Tổng đã gửi IM: {state.totalOutreachedAllTime}</div>
+        </div>
+        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-2.5">
+          <div className="text-[10px] text-slate-400">Ứng viên Cao cấp giữ lại</div>
+          <div className="text-base font-bold text-amber-300 mt-0.5">
+            {state.premiumCandidates.length}
+          </div>
+          <div className="text-[10px] text-slate-500">Chờ anh tự duyệt tay</div>
+        </div>
+        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-2.5">
+          <div className="text-[10px] text-slate-400">Lần chạy gần nhất</div>
+          <div className="text-xs font-semibold text-white mt-1 truncate">
+            {state.lastRunAtVn || 'Chưa chạy'}
+          </div>
+          <div className="text-[10px] text-slate-400 truncate">{state.lastStatus}</div>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold flex items-center gap-2 ${
+            feedback.ok
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+          }`}
+        >
+          {feedback.ok ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+          )}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Configuration Grid */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+        <label className="space-y-1">
+          <span className="text-slate-400">Thời hạn hợp đồng quản lý</span>
+          <select
+            value={config.contractYears}
+            onChange={(e) =>
+              setConfig({ ...config, contractYears: Number(e.target.value) as 1 | 2 | 3 })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+          >
+            <option value={1}>1 năm</option>
+            <option value={2}>2 năm (Khuyên dùng)</option>
+            <option value={3}>3 năm</option>
+          </select>
+        </label>
+
+        <label className="space-y-1">
+          <span className="text-slate-400">Tối đa Lời mời HĐ / ngày</span>
+          <input
+            type="number"
+            min={1}
+            max={50}
+            value={config.maxInvitesPerDay}
+            onChange={(e) =>
+              setConfig({ ...config, maxInvitesPerDay: Math.max(1, Number(e.target.value) || 20) })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+          />
+        </label>
+
+        <label className="space-y-1">
+          <span className="text-slate-400">Tối đa Thẻ Đăng ký IM / ngày</span>
+          <input
+            type="number"
+            min={1}
+            max={50}
+            value={config.maxOutreachPerDay}
+            onChange={(e) =>
+              setConfig({ ...config, maxOutreachPerDay: Math.max(1, Number(e.target.value) || 20) })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+          />
+        </label>
+
+        <label className="space-y-1">
+          <span className="text-slate-400">Khung giờ rảnh tự chạy (VN)</span>
+          <input
+            type="text"
+            value={scheduleInput}
+            onChange={(e) => setScheduleInput(e.target.value)}
+            placeholder="10:00, 14:30, 19:30"
+            className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
+          />
+        </label>
+      </div>
+
+      {/* Guardrail Checkboxes */}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs text-slate-300">
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.requireVideos}
+            onChange={(e) => setConfig({ ...config, requireVideos: e.target.checked })}
+            className="accent-violet-500"
+          />
+          <span>Lọc tài khoản có video (bỏ tài khoản trắng 0 video)</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.allowTrialLiveChallenge}
+            onChange={(e) => setConfig({ ...config, allowTrialLiveChallenge: e.target.checked })}
+            className="accent-violet-500"
+          />
+          <span>Tự bấm "Tiếp tục mời" (Thử thách LIVE 10p/30p)</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.outreachDiscoveryEnabled}
+            onChange={(e) => setConfig({ ...config, outreachDiscoveryEnabled: e.target.checked })}
+            className="accent-violet-500"
+          />
+          <span>Tự nhắn & gửi Thẻ Đăng ký cho nhóm Khám phá (Bước 1)</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.alertZaloSummary}
+            onChange={(e) => setConfig({ ...config, alertZaloSummary: e.target.checked })}
+            className="accent-violet-500"
+          />
+          <span>Gửi báo cáo tuyển dụng & Idol vừa gia nhập vào Zalo</span>
+        </label>
+      </div>
+
+      {/* Editable IM Intro Template */}
+      <label className="block space-y-1 text-xs">
+        <span className="text-slate-400">
+          Lời chào tự động gửi kèm thẻ "Đăng ký gia nhập Đại lý" (Bước 1 — nhóm Khám phá):
+        </span>
+        <textarea
+          rows={2}
+          value={config.outreachMessageTemplate}
+          onChange={(e) => setConfig({ ...config, outreachMessageTemplate: e.target.value })}
+          className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 leading-relaxed"
+        />
+      </label>
+
+      {/* Action Buttons */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <button
+          type="button"
+          onClick={() =>
+            void saveConfigPayload({
+              ...config,
+              scheduleTimes: parseScheduleTimes(scheduleInput),
+            })
+          }
+          disabled={saving || !serverConnected}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+        >
+          <Save className="h-3.5 w-3.5" />
+          Lưu cấu hình tuyển dụng
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleRunNow(true)}
+          disabled={running || !serverConnected}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/20 border border-amber-500/40 hover:bg-amber-500/30 px-4 py-2 text-xs font-bold text-amber-200 cursor-pointer disabled:opacity-50"
+        >
+          {running ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
+          Chạy thử lọc & kiểm tra ngay (Dry-Run)
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleRunNow(false)}
+          disabled={running || !serverConnected}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+        >
+          {running ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+          Chạy mời 1 đợt thật ngay
+        </button>
+      </div>
+
+      {/* Latest Status + Preview Candidates + Premium Hold List */}
+      {state.lastMessage && (
+        <div className="rounded-xl bg-slate-950/70 border border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-300">
+          <strong className="text-slate-200">Trạng thái gần nhất:</strong> {state.lastMessage}
+        </div>
+      )}
+
+      {state.premiumCandidates.length > 0 && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-3 space-y-2 text-xs">
+          <div className="font-bold text-amber-300">
+            ⭐ Ứng viên Cao cấp đã giữ lại để anh duyệt tay ({state.premiumCandidates.length})
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {state.premiumCandidates.slice(0, 10).map((p) => (
+              <span
+                key={p.username}
+                className="rounded-lg bg-slate-900 border border-amber-500/30 px-2.5 py-1 text-[11px] text-amber-200"
+              >
+                @{p.username} · {p.followers.toLocaleString('vi-VN')} FL
+                {p.diamonds30d > 0 ? ` · ${p.diamonds30d.toLocaleString('vi-VN')} KC` : ''}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {state.latestPreviewCandidates.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2 text-xs">
+          <div className="font-semibold text-slate-200">
+            Danh sách ứng viên đạt chuẩn gần nhất ({state.latestPreviewCandidates.length} tài khoản)
+          </div>
+          <div className="max-h-40 overflow-y-auto divide-y divide-slate-800/70">
+            {state.latestPreviewCandidates.slice(0, 15).map((c) => (
+              <div key={c.username} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
+                      c.isApplied
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-cyan-500/20 text-cyan-300'
+                    }`}
+                  >
+                    {c.isApplied ? 'Đã đăng ký → Mời HĐ' : 'Khám phá → Thẻ IM'}
+                  </span>
+                  <span className="font-mono text-white truncate">@{c.username}</span>
+                </div>
+                <span className="text-slate-400 shrink-0">
+                  {c.videos} video · {c.followers.toLocaleString('vi-VN')} FL
+                  {c.diamonds30d > 0 ? ` · ${c.diamonds30d.toLocaleString('vi-VN')} KC` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

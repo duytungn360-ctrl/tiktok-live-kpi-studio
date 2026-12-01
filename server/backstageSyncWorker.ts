@@ -20,7 +20,7 @@ export interface BackstageWorkerResult {
   payload?: BackstageSyncPayload;
 }
 
-function resolveProfilePath(rootDir: string, config: BackstageSyncConfig): string {
+export function resolveProfilePath(rootDir: string, config: BackstageSyncConfig): string {
   const dir = path.isAbsolute(config.chromeProfileDir)
     ? config.chromeProfileDir
     : path.resolve(rootDir, config.chromeProfileDir || 'data/chrome_backstage_profile');
@@ -39,7 +39,7 @@ export function hasSavedChromeProfile(rootDir: string, config: BackstageSyncConf
   );
 }
 
-async function launchInstalledChromeContext(
+export async function launchInstalledChromeContext(
   userDataDir: string,
   headless: boolean
 ): Promise<BrowserContext> {
@@ -89,7 +89,7 @@ export async function openBackstageLoginSession(
   };
 }
 
-async function detectAuthOrCaptcha(page: Page): Promise<string | null> {
+export async function detectAuthOrCaptcha(page: Page): Promise<string | null> {
   const url = page.url().toLowerCase();
   if (url.includes('callback_url=') || url.includes('/login') || url.includes('passport')) {
     return 'Phiên đăng nhập TikTok LIVE Backstage đã hết hạn (bị chuyển về trang Đăng nhập).';

@@ -9,6 +9,12 @@ import {
   getDefaultBackstageConfig,
 } from '../src/engine/backstageSync';
 import {
+  buildRecruiterZaloMessage,
+  diffRelationOutcomes,
+  getDefaultRecruiterConfig,
+  getInitialRecruiterState,
+} from '../src/engine/recruiterEngine';
+import {
   buildZaloReportMessage,
   getDefaultZaloConfig,
   getVnTimeParts,
@@ -20,6 +26,8 @@ import {
   isWithinQuietHours,
 } from '../src/engine/watchdogEngine';
 import type {
+  AutoRecruiterConfig,
+  AutoRecruiterState,
   BackstageSyncConfig,
   BackstageSyncLog,
   BackstageSyncPayload,
@@ -27,6 +35,7 @@ import type {
   BackstageWatchdogConfig,
   BackstageWatchdogState,
   MonthDataset,
+  RecruiterRunLog,
   ZaloDeliveryLog,
   ZaloGatewayHealth,
   ZaloGroupInfo,
@@ -39,6 +48,7 @@ import {
   runBackstageAutoSync,
   runBackstageWatchdogScan,
 } from './backstageSyncWorker';
+import { runAutoRecruiterWorker } from './recruiterWorker';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,6 +67,8 @@ const BS_CONFIG_FILE = path.join(DATA_DIR, 'backstage_sync_config.json');
 const BS_STATE_FILE = path.join(DATA_DIR, 'backstage_sync_state.json');
 const WD_CONFIG_FILE = path.join(DATA_DIR, 'watchdog_config.json');
 const WD_STATE_FILE = path.join(DATA_DIR, 'watchdog_state.json');
+const REC_CONFIG_FILE = path.join(DATA_DIR, 'recruiter_config.json');
+const REC_STATE_FILE = path.join(DATA_DIR, 'recruiter_state.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -263,6 +275,80 @@ function loadWatchdogState(): BackstageWatchdogState {
 function saveWatchdogState(state: BackstageWatchdogState) {
   state.alertHistory = state.alertHistory.slice(0, 40);
   atomicWriteJson(WD_STATE_FILE, state);
+}
+
+function loadRecruiterConfig(): AutoRecruiterConfig {
+  const defaults = getDefaultRecruiterConfig();
+  try {
+    if (fs.existsSync(REC_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(REC_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...defaults,
+          ...parsed,
+          scheduleTimes: Array.isArray(parsed.scheduleTimes) && parsed.scheduleTimes.length > 0
+            ? parsed.scheduleTimes
+            : defaults.scheduleTimes,
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  atomicWriteJson(REC_CONFIG_FILE, defaults);
+  return defaults;
+}
+
+function saveRecruiterConfig(cfg: AutoRecruiterConfig) {
+  atomicWriteJson(REC_CONFIG_FILE, cfg);
+}
+
+function loadRecruiterState(): AutoRecruiterState {
+  const empty = getInitialRecruiterState();
+  try {
+    if (fs.existsSync(REC_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(REC_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const vnToday = getVnTimeParts().dateStr;
+        const isNewDay = parsed.lastRunDate && parsed.lastRunDate !== vnToday;
+        return {
+          ...empty,
+          ...parsed,
+          sentTodayCount: isNewDay ? 0 : Number(parsed.sentTodayCount || 0),
+          outreachedTodayCount: isNewDay ? 0 : Number(parsed.outreachedTodayCount || 0),
+          completedSlotsToday: isNewDay
+            ? []
+            : Array.isArray(parsed.completedSlotsToday)
+            ? parsed.completedSlotsToday
+            : [],
+          processedUsernames:
+            parsed.processedUsernames && typeof parsed.processedUsernames === 'object'
+              ? parsed.processedUsernames
+              : {},
+          premiumCandidates: Array.isArray(parsed.premiumCandidates) ? parsed.premiumCandidates : [],
+          seenAcceptedUsernames: Array.isArray(parsed.seenAcceptedUsernames)
+            ? parsed.seenAcceptedUsernames
+            : [],
+          seenTrialStuckUsernames: Array.isArray(parsed.seenTrialStuckUsernames)
+            ? parsed.seenTrialStuckUsernames
+            : [],
+          latestPreviewCandidates: Array.isArray(parsed.latestPreviewCandidates)
+            ? parsed.latestPreviewCandidates
+            : [],
+          history: Array.isArray(parsed.history) ? parsed.history : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveRecruiterState(state: AutoRecruiterState) {
+  state.history = state.history.slice(0, 30);
+  state.premiumCandidates = state.premiumCandidates.slice(0, 50);
+  atomicWriteJson(REC_STATE_FILE, state);
 }
 
 function buildWatchdogDailySummary() {
@@ -672,6 +758,183 @@ async function executeWatchdogScan(trigger: 'auto' | 'manual'): Promise<{
   }
 }
 
+async function executeAutoRecruiterRun(
+  trigger: 'auto_schedule' | 'manual',
+  options?: { dryRunOverride?: boolean; slotLabel?: string }
+): Promise<{ ok: boolean; log: RecruiterRunLog; state: AutoRecruiterState }> {
+  const vnNow = getVnTimeParts();
+  const recCfg = loadRecruiterConfig();
+  const bsCfg = loadBackstageConfig();
+  const zCfg = loadZaloConfig();
+  const state = loadRecruiterState();
+  const effectiveDryRun =
+    options?.dryRunOverride !== undefined ? options.dryRunOverride : recCfg.dryRun;
+
+  if (backstageSyncInProgress) {
+    const busyLog: RecruiterRunLog = {
+      id: `${Date.now()}_busy`,
+      ranAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+      trigger,
+      dryRun: effectiveDryRun,
+      status: 'error',
+      scannedCount: 0,
+      eligibleCount: 0,
+      invitedCount: 0,
+      invitedUsernames: [],
+      outreachedCount: 0,
+      outreachedUsernames: [],
+      skippedPremiumCount: 0,
+      newlyAccepted: [],
+      trialStuck: [],
+      message: 'Đang có tiến trình Chrome Backstage khác chạy (đồng bộ hoặc Watchdog), thử lại sau ít phút.',
+    };
+    return { ok: false, log: busyLog, state };
+  }
+
+  backstageSyncInProgress = true;
+  try {
+    const res = await runAutoRecruiterWorker({
+      rootDir: ROOT_DIR,
+      backstageConfig: bsCfg,
+      recruiterConfig: recCfg,
+      recruiterState: state,
+      dryRun: effectiveDryRun,
+    });
+
+    const nowVnText = `${vnNow.displayDate} ${vnNow.fullTimeStr}`;
+    state.lastRunAtVn = nowVnText;
+    state.lastRunDate = vnNow.dateStr;
+    if (res.premiumRemainingCount !== null) {
+      state.premiumRemainingCount = res.premiumRemainingCount;
+    }
+    if (res.previewCandidates.length > 0) {
+      state.latestPreviewCandidates = res.previewCandidates;
+    }
+
+    // Track newly discovered Premium candidates (never auto-invite — held for manual owner approval!)
+    const existingPremSet = new Set(state.premiumCandidates.map((p) => p.username.toLowerCase()));
+    const newPremList: Array<{ username: string; followers: number; diamonds30d: number }> = [];
+    for (const p of res.skippedPremium) {
+      const k = p.username.toLowerCase();
+      state.processedUsernames[k] = {
+        status: 'skipped_premium',
+        atVn: nowVnText,
+        reason: 'Yêu cầu Lời mời cao cấp — giữ lại để anh duyệt tay',
+        followers: p.followers,
+      };
+      if (!existingPremSet.has(k)) {
+        existingPremSet.add(k);
+        state.premiumCandidates.unshift({
+          username: p.username,
+          nickname: p.nickname,
+          followers: p.followers,
+          diamonds30d: p.diamonds30d,
+          discoveredAtVn: nowVnText,
+        });
+        newPremList.push({
+          username: p.username,
+          followers: p.followers,
+          diamonds30d: p.diamonds30d,
+        });
+      }
+    }
+
+    for (const r of res.skippedRisk) {
+      state.processedUsernames[r.username.toLowerCase()] = {
+        status: 'skipped_risk',
+        atVn: nowVnText,
+        reason: r.reason,
+      };
+    }
+
+    if (!effectiveDryRun) {
+      for (const u of res.invitedUsernames) {
+        state.processedUsernames[u.toLowerCase()] = {
+          status: 'invited',
+          atVn: nowVnText,
+          reason: `Đã gửi Lời mời thường (HĐ ${recCfg.contractYears} năm)`,
+        };
+      }
+      for (const u of res.outreachedUsernames) {
+        const k = u.toLowerCase();
+        if (state.processedUsernames[k]?.status !== 'invited') {
+          state.processedUsernames[k] = {
+            status: 'outreached',
+            atVn: nowVnText,
+            reason: 'Đã nhắn lời chào & gửi thẻ Đăng ký gia nhập Đại lý qua IM',
+          };
+        }
+      }
+      state.sentTodayCount += res.invitedUsernames.length;
+      state.totalSentAllTime += res.invitedUsernames.length;
+      state.outreachedTodayCount += res.outreachedUsernames.length;
+      state.totalOutreachedAllTime += res.outreachedUsernames.length;
+    }
+
+    if (options?.slotLabel && res.status === 'ok') {
+      if (!state.completedSlotsToday.includes(options.slotLabel)) {
+        state.completedSlotsToday.push(options.slotLabel);
+      }
+    }
+
+    // Diff newly accepted & trial-stuck creators on /portal/anchor/relation
+    const relDiff = diffRelationOutcomes(res.relationEntries, state);
+    state.seenAcceptedUsernames = relDiff.nextSeenAccepted;
+    state.seenTrialStuckUsernames = relDiff.nextSeenTrialStuck;
+
+    state.lastStatus =
+      res.status === 'ok' ? (effectiveDryRun ? 'dry_run' : 'ok') : res.status;
+    state.lastMessage = res.message;
+
+    const runLog: RecruiterRunLog = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ranAtVn: nowVnText,
+      trigger,
+      dryRun: effectiveDryRun,
+      status: res.status,
+      scannedCount: res.scannedCount,
+      eligibleCount: res.eligibleCount,
+      invitedCount: res.invitedUsernames.length,
+      invitedUsernames: res.invitedUsernames,
+      outreachedCount: res.outreachedUsernames.length,
+      outreachedUsernames: res.outreachedUsernames,
+      skippedPremiumCount: res.skippedPremium.length,
+      newlyAccepted: relDiff.newlyAccepted.map((x) => x.username),
+      trialStuck: relDiff.newlyTrialStuck.map((x) => x.username),
+      message: res.message,
+    };
+
+    state.history.unshift(runLog);
+    saveRecruiterState(state);
+
+    // Notify Zalo on auth/CAPTCHA stop OR meaningful recruitment summary
+    if (res.status === 'auth_required' && bsCfg.alertZaloOnAuthRequired && zCfg.targetGroupId.trim()) {
+      const alertMsg = [
+        `⚠️ TỰ ĐỘNG MỜI IDOL ĐÃ TẠM DỪNG (${vnNow.displayDate} ${vnNow.timeStr})`,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `• Lý do: ${res.message}`,
+        `• Hệ thống tự dừng an toàn (không vượt CAPTCHA). Anh mở VPS kiểm tra Backstage giúp em nhé!`,
+      ].join('\n');
+      await sendRawZaloMessage(zCfg, alertMsg);
+    } else if (res.status === 'ok' && recCfg.alertZaloSummary && zCfg.targetGroupId.trim() && !effectiveDryRun) {
+      const zaloMsg = buildRecruiterZaloMessage({
+        runLog,
+        config: recCfg,
+        state,
+        vnNow,
+        newPremiumCandidates: newPremList,
+      });
+      if (zaloMsg) {
+        await sendRawZaloMessage(zCfg, zaloMsg);
+      }
+    }
+
+    return { ok: res.status === 'ok', log: runLog, state };
+  } finally {
+    backstageSyncInProgress = false;
+  }
+}
+
 // ── Triple VN Scheduler (Decoupled): 07:45 Backstage Auto-Sync + 08:00 Zalo Report + Hourly Watchdog ──
 // IMPORTANT: Zalo 08:00 dispatch has its OWN independent lock so Chrome/Watchdog can NEVER block 08:00 delivery!
 let chromeSchedulerBusy = false;
@@ -821,6 +1084,53 @@ async function runChromeSchedulerTick() {
         }
       }
     }
+
+    // 3. Idle-Slot Auto-Recruiter — runs strictly on configured slots (e.g. 10:00, 14:30, 19:30 VN)
+    //    NEVER runs during quiet hours (00:00–07:00) or near 07:45 KPI sync / 08:00 Zalo report!
+    const recCfg = loadRecruiterConfig();
+    if (recCfg.enabled && !isWithinQuietHours(vnNow, '00:00', '07:00')) {
+      const syncMin = parseTimeToMinutes(bsCfg.syncTime);
+      const zCfg = loadZaloConfig();
+      const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
+      const nearKpiOrZalo =
+        (bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 15) ||
+        (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10);
+
+      if (!nearKpiOrZalo && !backstageSyncInProgress) {
+        const recState = loadRecruiterState();
+        const underDailyCap =
+          recState.sentTodayCount < recCfg.maxInvitesPerDay ||
+          (recCfg.outreachDiscoveryEnabled &&
+            recState.outreachedTodayCount < recCfg.maxOutreachPerDay);
+        if (underDailyCap) {
+          const dueSlot = recCfg.scheduleTimes.find((slot) => {
+            if (recState.completedSlotsToday.includes(slot)) return false;
+            const slotMin = parseTimeToMinutes(slot);
+            return (
+              vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45
+            );
+          });
+          if (dueSlot) {
+            console.log(
+              `[RECRUITER SCHEDULER] 🤝 Đúng khung giờ rảnh ${dueSlot} VN (${vnNow.displayDate}) — Bắt đầu đợt tuyển dụng (${recCfg.dryRun ? 'DRY-RUN' : 'LIVE'})...`
+            );
+            try {
+              const out = await withHardTimeout(
+                executeAutoRecruiterRun('auto_schedule', { slotLabel: dueSlot }),
+                360_000,
+                'Tự động mời nhà sáng tạo'
+              );
+              console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
+            } catch (err) {
+              backstageSyncInProgress = false;
+              console.warn(
+                `[RECRUITER SCHEDULER] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
+              );
+            }
+          }
+        }
+      }
+    }
   } catch (err) {
     console.error('[CHROME SCHEDULER] Unexpected error:', err);
   } finally {
@@ -889,6 +1199,8 @@ app.get('/api/health', (_req, res) => {
     backstageLastStatus: bsState.lastStatus,
     watchdogEnabled: wdCfg.enabled,
     watchdogHealthScore: wdState.healthScore,
+    recruiterEnabled: loadRecruiterConfig().enabled,
+    recruiterDryRun: loadRecruiterConfig().dryRun,
   });
 });
 
@@ -1051,6 +1363,100 @@ app.put('/api/watchdog/config', (req, res) => {
 app.post('/api/watchdog/scan-now', async (_req, res) => {
   const result = await executeWatchdogScan('manual');
   res.status(result.ok ? 200 : 400).json(result);
+});
+
+// ── Auto-Recruiter Endpoints (Smart Guardrailed Creator Inviter) ──
+app.get('/api/recruiter/status', (_req, res) => {
+  res.json({
+    ok: true,
+    config: loadRecruiterConfig(),
+    state: loadRecruiterState(),
+    vnTime: getVnTimeParts(),
+  });
+});
+
+app.put('/api/recruiter/config', (req, res) => {
+  const cur = loadRecruiterConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const years = Number(p.contractYears);
+  const next: AutoRecruiterConfig = {
+    ...cur,
+    enabled: p.enabled !== undefined ? Boolean(p.enabled) : cur.enabled,
+    dryRun: p.dryRun !== undefined ? Boolean(p.dryRun) : cur.dryRun,
+    contractYears: years === 1 || years === 2 || years === 3 ? years : cur.contractYears,
+    language: typeof p.language === 'string' && p.language.trim() ? p.language.trim() : cur.language,
+    includeExtraServices:
+      p.includeExtraServices !== undefined ? Boolean(p.includeExtraServices) : cur.includeExtraServices,
+    includeMonthlyPayment:
+      p.includeMonthlyPayment !== undefined ? Boolean(p.includeMonthlyPayment) : cur.includeMonthlyPayment,
+    maxInvitesPerDay:
+      Number.isFinite(Number(p.maxInvitesPerDay)) && Number(p.maxInvitesPerDay) >= 1
+        ? Math.min(50, Math.round(Number(p.maxInvitesPerDay)))
+        : cur.maxInvitesPerDay,
+    maxInvitesPerRun:
+      Number.isFinite(Number(p.maxInvitesPerRun)) && Number(p.maxInvitesPerRun) >= 1
+        ? Math.min(20, Math.round(Number(p.maxInvitesPerRun)))
+        : cur.maxInvitesPerRun,
+    outreachDiscoveryEnabled:
+      p.outreachDiscoveryEnabled !== undefined
+        ? Boolean(p.outreachDiscoveryEnabled)
+        : cur.outreachDiscoveryEnabled,
+    maxOutreachPerDay:
+      Number.isFinite(Number(p.maxOutreachPerDay)) && Number(p.maxOutreachPerDay) >= 1
+        ? Math.min(50, Math.round(Number(p.maxOutreachPerDay)))
+        : cur.maxOutreachPerDay,
+    maxOutreachPerRun:
+      Number.isFinite(Number(p.maxOutreachPerRun)) && Number(p.maxOutreachPerRun) >= 1
+        ? Math.min(20, Math.round(Number(p.maxOutreachPerRun)))
+        : cur.maxOutreachPerRun,
+    outreachMessageTemplate:
+      typeof p.outreachMessageTemplate === 'string' && p.outreachMessageTemplate.trim()
+        ? p.outreachMessageTemplate.trim()
+        : cur.outreachMessageTemplate,
+    scheduleTimes:
+      Array.isArray(p.scheduleTimes) && p.scheduleTimes.length > 0
+        ? p.scheduleTimes.filter((s: unknown) => typeof s === 'string' && /^\d{2}:\d{2}$/.test(s))
+        : cur.scheduleTimes,
+    requireVideos: p.requireVideos !== undefined ? Boolean(p.requireVideos) : cur.requireVideos,
+    minFollowers:
+      Number.isFinite(Number(p.minFollowers)) && Number(p.minFollowers) >= 0
+        ? Math.round(Number(p.minFollowers))
+        : cur.minFollowers,
+    maxFollowers:
+      Number.isFinite(Number(p.maxFollowers)) && Number(p.maxFollowers) >= 1000
+        ? Math.min(200_000, Math.round(Number(p.maxFollowers)))
+        : cur.maxFollowers,
+    allowTrialLiveChallenge:
+      p.allowTrialLiveChallenge !== undefined
+        ? Boolean(p.allowTrialLiveChallenge)
+        : cur.allowTrialLiveChallenge,
+    // Always default to true unless explicitly toggled
+    onlyStandardInvites:
+      p.onlyStandardInvites !== undefined ? Boolean(p.onlyStandardInvites) : true,
+    prioritizeAppliedLeads:
+      p.prioritizeAppliedLeads !== undefined
+        ? Boolean(p.prioritizeAppliedLeads)
+        : cur.prioritizeAppliedLeads,
+    alertZaloSummary:
+      p.alertZaloSummary !== undefined ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary,
+  };
+  saveRecruiterConfig(next);
+  res.json({ ok: true, config: next, state: loadRecruiterState() });
+});
+
+app.post('/api/recruiter/run-now', async (req, res) => {
+  const dryRunOverride =
+    req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : undefined;
+  const result = await executeAutoRecruiterRun('manual', { dryRunOverride });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/recruiter/clear-processed', (_req, res) => {
+  const st = loadRecruiterState();
+  st.processedUsernames = {};
+  st.completedSlotsToday = [];
+  saveRecruiterState(st);
+  res.json({ ok: true, state: st });
 });
 
 // ── Zalo Report Endpoints ──

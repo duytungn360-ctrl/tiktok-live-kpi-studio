@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { buildZaloReportMessage, getDefaultZaloConfig } from '../engine/reportBuilder';
 import { BackstageSyncCard } from './BackstageSyncCard';
+import { RecruiterPanel } from './RecruiterPanel';
 import { WatchdogPanel } from './WatchdogPanel';
 import type {
   MonthDataset,
@@ -300,6 +301,9 @@ export const ZaloReportPanel: React.FC<Props> = ({
 
       {/* Automated Notifications & Violation Center Watchdog */}
       <WatchdogPanel serverConnected={serverConnected} />
+
+      {/* Automated 2-Stage Creator Recruitment & Standard Inviter */}
+      <RecruiterPanel serverConnected={serverConnected} />
 
       {/* Main 2-column layout: Settings Left, Live Preview Right */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

@@ -2354,6 +2354,256 @@ function applyBackstageSnapshotToDatasets(datasets, payload, now = /* @__PURE__ 
   };
 }
 
+// src/engine/recruiterEngine.ts
+var DEFAULT_OUTREACH_MESSAGE = 'Ch\xE0o b\u1EA1n! M\xECnh l\xE0 \u0111\u1EA1i di\u1EC7n C\xF4ng ty SA MEDIA ENTERTAINMENT (\u0111\u1ED1i t\xE1c ch\xEDnh th\u1EE9c TikTok LIVE). B\xEAn m\xECnh \u0111ang tuy\u1EC3n nh\xE0 s\xE1ng t\u1EA1o LIVE \u2014 h\u1ED7 tr\u1EE3 m\u1EDF quy\u1EC1n LIVE, gh\xE9p k\xE8o PK, c\u1EA5p Th\u1EBB b\xF9ng n\u1ED5 \u0111\u1EA9y view v\xE0 h\u1ED7 tr\u1EE3 x\u1EED l\xFD vi ph\u1EA1m 1-1. B\u1EA1n b\u1EA5m v\xE0o th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" b\xEAn d\u01B0\u1EDBi \u0111\u1EC3 team m\xECnh g\u1EEDi l\u1EDDi m\u1EDDi ch\xEDnh th\u1EE9c nh\xE9!';
+function getDefaultRecruiterConfig() {
+  return {
+    enabled: false,
+    dryRun: true,
+    // Safe preview first until user verifies filtered candidates & switches to live
+    contractYears: 2,
+    language: "Ti\u1EBFng Vi\u1EC7t",
+    includeExtraServices: false,
+    includeMonthlyPayment: false,
+    maxInvitesPerDay: 20,
+    maxInvitesPerRun: 7,
+    outreachDiscoveryEnabled: true,
+    maxOutreachPerDay: 20,
+    maxOutreachPerRun: 7,
+    outreachMessageTemplate: DEFAULT_OUTREACH_MESSAGE,
+    scheduleTimes: ["10:00", "14:30", "19:30"],
+    requireVideos: true,
+    minFollowers: 0,
+    maxFollowers: 2e5,
+    allowTrialLiveChallenge: true,
+    onlyStandardInvites: true,
+    prioritizeAppliedLeads: true,
+    alertZaloSummary: true
+  };
+}
+function getInitialRecruiterState() {
+  return {
+    lastRunAtVn: null,
+    lastRunDate: null,
+    sentTodayCount: 0,
+    outreachedTodayCount: 0,
+    completedSlotsToday: [],
+    lastStatus: "never",
+    lastMessage: "Ch\u01B0a ch\u1EA1y qu\xE9t tuy\u1EC3n d\u1EE5ng l\u1EA7n n\xE0o.",
+    totalSentAllTime: 0,
+    totalOutreachedAllTime: 0,
+    standardRemainingText: "Kh\xF4ng gi\u1EDBi h\u1EA1n",
+    premiumRemainingCount: null,
+    processedUsernames: {},
+    premiumCandidates: [],
+    seenAcceptedUsernames: [],
+    seenTrialStuckUsernames: [],
+    latestPreviewCandidates: [],
+    history: []
+  };
+}
+function evaluateCandidateForAutoInvite(candidate, config, state) {
+  const key = candidate.username.trim().toLowerCase().replace(/^@/, "");
+  if (!key) {
+    return { action: "skip", skipCode: "skipped_ineligible", reason: "Thi\u1EBFu username" };
+  }
+  const prev = state.processedUsernames[key];
+  if (prev && prev.status === "invited") {
+    return {
+      action: "skip",
+      skipCode: "already_processed",
+      reason: `\u0110\xE3 g\u1EEDi l\u1EDDi m\u1EDDi ch\xEDnh th\u1EE9c tr\u01B0\u1EDBc \u0111\xF3 (${prev.atVn})`
+    };
+  }
+  if (prev && (prev.status === "skipped_premium" || prev.status === "skipped_risk")) {
+    return {
+      action: "skip",
+      skipCode: "already_processed",
+      reason: prev.reason
+    };
+  }
+  if (prev && prev.status === "outreached" && !candidate.isApplied) {
+    return {
+      action: "skip",
+      skipCode: "already_processed",
+      reason: `\u0110\xE3 g\u1EEDi th\u1EBB \u0111\u0103ng k\xFD (${prev.atVn}) \u2014 \u0111ang ch\u1EDD \u1EE9ng vi\xEAn b\u1EA5m \u0110\u0103ng k\xFD`
+    };
+  }
+  if (candidate.hasBricRisk) {
+    return {
+      action: "skip",
+      skipCode: "skipped_risk",
+      reason: "TikTok g\u1EAFn c\u1EDD r\u1EE7i ro (HasBricRisk)"
+    };
+  }
+  if ((candidate.directWithdraw15d ?? 0) > 0) {
+    return {
+      action: "skip",
+      skipCode: "skipped_risk",
+      reason: `T\u1EEBng t\u1EF1 r\xFAt \u0111\u1EA1i l\xFD trong 15 ng\xE0y (${candidate.directWithdraw15d} l\u1EA7n)`
+    };
+  }
+  if (candidate.anchorStatus !== void 0 && candidate.anchorStatus !== 0) {
+    return {
+      action: "skip",
+      skipCode: "skipped_ineligible",
+      reason: `Kh\xF4ng s\u1EB5n s\xE0ng m\u1EDDi (AnchorStatus=${candidate.anchorStatus})`
+    };
+  }
+  const likelyPremiumByMetrics = candidate.followers > 2e5 || candidate.diamonds30d >= 8e4;
+  if (config.onlyStandardInvites) {
+    if (candidate.canUsePremiumOnly || candidate.canUseStandard === void 0 && likelyPremiumByMetrics) {
+      return {
+        action: "skip",
+        skipCode: "skipped_premium",
+        reason: "Y\xEAu c\u1EA7u L\u1EDDi m\u1EDDi cao c\u1EA5p \u2014 gi\u1EEF l\u1EA1i \u0111\u1EC3 ch\u1EE7 \u0111\u1EA1i l\xFD duy\u1EC7t tay"
+      };
+    }
+    if (candidate.canUseStandard === false) {
+      return {
+        action: "skip",
+        skipCode: "skipped_ineligible",
+        reason: "Kh\xF4ng kh\u1EA3 d\u1EE5ng v\u1EDBi L\u1EDDi m\u1EDDi th\xF4ng th\u01B0\u1EDDng"
+      };
+    }
+  }
+  if (candidate.needsTrialLive && !config.allowTrialLiveChallenge) {
+    return {
+      action: "skip",
+      skipCode: "skipped_filter",
+      reason: "Thi\u1EBFu l\u1ECBch s\u1EED ph\xE1t l\u1EA1i (c\u1EA7n th\u1EED th\xE1ch LIVE 10p/30p)"
+    };
+  }
+  if (candidate.isApplied) {
+    return {
+      action: "invite",
+      reason: "\u0110\xE3 \u0111\u0103ng k\xFD gia nh\u1EADp \xB7 S\u1EB5n s\xE0ng g\u1EEDi L\u1EDDi m\u1EDDi th\u01B0\u1EDDng (kh\xF4ng c\u1EA7n m\xE3 6 k\xFD t\u1EF1)"
+    };
+  }
+  if (!config.outreachDiscoveryEnabled) {
+    return {
+      action: "skip",
+      skipCode: "skipped_filter",
+      reason: "\u0110ang t\u1EAFt t\u1EF1 \u0111\u1ED9ng nh\u1EAFn th\u1EBB \u0111\u0103ng k\xFD cho nh\xF3m Kh\xE1m ph\xE1"
+    };
+  }
+  if (config.requireVideos && candidate.videos <= 0 && candidate.liveSessions30d <= 0) {
+    return {
+      action: "skip",
+      skipCode: "skipped_filter",
+      reason: "T\xE0i kho\u1EA3n tr\u1EAFng (0 video & 0 phi\xEAn LIVE)"
+    };
+  }
+  if (config.minFollowers > 0 && candidate.followers < config.minFollowers) {
+    return {
+      action: "skip",
+      skipCode: "skipped_filter",
+      reason: `Follower (${candidate.followers}) < t\u1ED1i thi\u1EC3u (${config.minFollowers})`
+    };
+  }
+  if (config.maxFollowers > 0 && candidate.followers > config.maxFollowers) {
+    return {
+      action: "skip",
+      skipCode: "skipped_filter",
+      reason: `Follower (${candidate.followers}) > tr\u1EA7n L\u1EDDi m\u1EDDi th\u01B0\u1EDDng (${config.maxFollowers})`
+    };
+  }
+  return {
+    action: "outreach",
+    reason: `Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n (${candidate.videos} video \xB7 ${candidate.followers.toLocaleString("vi-VN")} FL) \xB7 G\u1EEDi th\u1EBB \u0110\u0103ng k\xFD qua IM`
+  };
+}
+function rankRecruiterCandidates(candidates, prioritizeApplied = true) {
+  return [...candidates].sort((a, b) => {
+    if (prioritizeApplied && a.isApplied !== b.isApplied) {
+      return a.isApplied ? -1 : 1;
+    }
+    if (b.diamonds30d !== a.diamonds30d) return b.diamonds30d - a.diamonds30d;
+    if (b.liveSessions30d !== a.liveSessions30d) return b.liveSessions30d - a.liveSessions30d;
+    if (b.videos !== a.videos) return b.videos - a.videos;
+    return b.followers - a.followers;
+  });
+}
+function diffRelationOutcomes(entries, prevState) {
+  const isBaseline = prevState.seenAcceptedUsernames.length === 0 && prevState.seenTrialStuckUsernames.length === 0 && prevState.lastStatus === "never";
+  const prevAccepted = new Set(prevState.seenAcceptedUsernames.map((u) => u.toLowerCase()));
+  const prevTrial = new Set(prevState.seenTrialStuckUsernames.map((u) => u.toLowerCase()));
+  const acceptedEntries = entries.filter(
+    (e) => e.status.toLowerCase().includes("do \u0111\u1EA1i l\xFD qu\u1EA3n l\xFD")
+  );
+  const trialEntries = entries.filter(
+    (e) => e.status.toLowerCase().includes("th\u1EED th\xE1ch ch\u01B0a ho\xE0n th\xE0nh")
+  );
+  const newlyAccepted = isBaseline ? [] : acceptedEntries.filter((e) => !prevAccepted.has(e.username.toLowerCase()));
+  const newlyTrialStuck = isBaseline ? [] : trialEntries.filter((e) => !prevTrial.has(e.username.toLowerCase()));
+  const nextSeenAccepted = Array.from(
+    /* @__PURE__ */ new Set([...prevState.seenAcceptedUsernames, ...acceptedEntries.map((e) => e.username)])
+  ).slice(-300);
+  const nextSeenTrialStuck = Array.from(
+    /* @__PURE__ */ new Set([...prevState.seenTrialStuckUsernames, ...trialEntries.map((e) => e.username)])
+  ).slice(-300);
+  return {
+    newlyAccepted,
+    newlyTrialStuck,
+    nextSeenAccepted,
+    nextSeenTrialStuck
+  };
+}
+function buildRecruiterZaloMessage(params) {
+  const { runLog, config, state, vnNow, newPremiumCandidates } = params;
+  const hasNews = runLog.invitedCount > 0 || runLog.outreachedCount > 0 || runLog.newlyAccepted.length > 0 || runLog.trialStuck.length > 0 || newPremiumCandidates.length > 0;
+  if (!hasNews) return null;
+  const lines = [];
+  lines.push(
+    runLog.dryRun ? `\u{1F9EA} CH\u1EA0Y TH\u1EEC TUY\u1EC2N D\u1EE4NG IDOL (${vnNow.displayDate} ${vnNow.timeStr})` : `\u{1F91D} B\xC1O C\xC1O T\u1EF0 \u0110\u1ED8NG M\u1EDCI IDOL (${vnNow.displayDate} ${vnNow.timeStr})`
+  );
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  if (runLog.invitedCount > 0) {
+    lines.push(
+      runLog.dryRun ? `\u{1F4CB} [B\u01B0\u1EDBc 2 - \u0110\xE3 \u0111\u0103ng k\xFD] S\u1EB5n s\xE0ng m\u1EDDi H\u0110 ${config.contractYears} n\u0103m: ${runLog.invitedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u2705 [B\u01B0\u1EDBc 2 - \u0110\xE3 \u0111\u0103ng k\xFD] \u0110\xE3 g\u1EEDi ${runLog.invitedCount} L\u1EDDi m\u1EDDi H\u0110 ${config.contractYears} n\u0103m (${state.sentTodayCount}/${config.maxInvitesPerDay} h\xF4m nay):`
+    );
+    runLog.invitedUsernames.slice(0, 12).forEach((u, idx) => {
+      lines.push(`  ${idx + 1}. @${u}`);
+    });
+  }
+  if (runLog.outreachedCount > 0) {
+    if (runLog.invitedCount > 0) lines.push("");
+    lines.push(
+      runLog.dryRun ? `\u{1F4AC} [B\u01B0\u1EDBc 1 - Kh\xE1m ph\xE1] S\u1EB5n s\xE0ng g\u1EEDi Th\u1EBB \u0111\u0103ng k\xFD qua IM: ${runLog.outreachedCount} Idol (Ch\u01B0a g\u1EEDi th\u1EADt):` : `\u{1F4AC} [B\u01B0\u1EDBc 1 - Kh\xE1m ph\xE1] \u0110\xE3 nh\u1EAFn k\xE8m Th\u1EBB \u0110\u0103ng k\xFD cho ${runLog.outreachedCount} Idol (${state.outreachedTodayCount}/${config.maxOutreachPerDay} h\xF4m nay):`
+    );
+    runLog.outreachedUsernames.slice(0, 12).forEach((u, idx) => {
+      lines.push(`  ${idx + 1}. @${u}`);
+    });
+  }
+  if (runLog.newlyAccepted.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F389} V\u1EEBa CH\u1EA4P NH\u1EACN gia nh\u1EADp team (${runLog.newlyAccepted.length}):`);
+    runLog.newlyAccepted.slice(0, 8).forEach((u) => {
+      lines.push(`  \u25B8 @${u} \u2192 K\xE8m c\u1EB7p ngay 7 ng\xE0y \u0111\u1EA7u \u0111\u1EC3 \u0103n m\u1ED1c th\u01B0\u1EDFng Idol m\u1EDBi!`);
+    });
+  }
+  if (runLog.trialStuck.length > 0) {
+    lines.push("");
+    lines.push(`\u26A0\uFE0F \u0110ang k\u1EB9t Th\u1EED th\xE1ch LIVE 10p/30p (${runLog.trialStuck.length}):`);
+    runLog.trialStuck.slice(0, 8).forEach((u) => {
+      lines.push(`  \u25B8 @${u} \u2192 Nh\u1EAFc m\u1EDF s\xF3ng \u0111\u1EE7 30 ph\xFAt \u0111\u1EC3 ho\xE0n t\u1EA5t v\xE0o team!`);
+    });
+  }
+  if (newPremiumCandidates.length > 0) {
+    lines.push("");
+    lines.push(`\u2B50 Ph\xE1t hi\u1EC7n ${newPremiumCandidates.length} \u1EE9ng vi\xEAn Cao c\u1EA5p (\u0111\xE3 gi\u1EEF l\u1EA1i \u0111\u1EC3 anh duy\u1EC7t tay \u2014 b\u1EA3o v\u1EC7 v\xE9 Cao c\u1EA5p):`);
+    newPremiumCandidates.slice(0, 5).forEach((p) => {
+      lines.push(
+        `  \u25B8 @${p.username} (${p.followers.toLocaleString("vi-VN")} FL${p.diamonds30d > 0 ? ` \xB7 ${p.diamonds30d.toLocaleString("vi-VN")} KC/30d` : ""})`
+      );
+    });
+  }
+  lines.push("");
+  lines.push(`\u{1F6E1}\uFE0F \u0110\xE3 kh\xF3a b\u1EA3o v\u1EC7 v\xE9 L\u1EDDi m\u1EDDi cao c\u1EA5p${state.premiumRemainingCount !== null ? ` (c\xF2n ${state.premiumRemainingCount} v\xE9)` : ""}`);
+  lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
+  return lines.join("\n").trim();
+}
+
 // src/engine/watchdogEngine.ts
 function getDefaultWatchdogConfig() {
   return {
@@ -3379,6 +3629,669 @@ async function runBackstageWatchdogScan(rootDir, config, monthKey) {
   }
 }
 
+// server/recruiterWorker.ts
+function randomDelayMs(minMs, maxMs) {
+  return Math.floor(minMs + Math.random() * Math.max(100, maxMs - minMs));
+}
+function parseNumericIndicator(obj) {
+  if (!obj || typeof obj !== "object") return 0;
+  const o = obj;
+  const dv = o.DataValue || o;
+  const raw = dv.Value ?? dv.value ?? 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+function ingestLeadsResponse(json, map) {
+  const data = json.data || json;
+  const baseMap = data.HostBaseInfoMap || {};
+  const list = Array.isArray(data.LeadList) ? data.LeadList : [];
+  for (const item of list) {
+    const baseInfo = item.LeadBaseInfo || {};
+    const hostId = String(baseInfo.LeadHostID || "");
+    const userObj = hostId && baseMap[hostId] || {};
+    const username = String(userObj.display_id || "").trim().replace(/^@/, "");
+    if (!username) continue;
+    const key = username.toLowerCase();
+    const coll = baseInfo.LeadCollectionData || {};
+    const authData = item.LeadAuthData || {};
+    const dailyData = authData.LeadDailyData || {};
+    const followers = Math.round(parseNumericIndicator(coll.Followers));
+    const likes = Math.round(parseNumericIndicator(coll.Likes));
+    const videos = Math.round(parseNumericIndicator(coll.Videos));
+    const diamonds30d = Math.round(parseNumericIndicator(dailyData.Diamonds30d));
+    const liveSessions30d = Math.round(parseNumericIndicator(dailyData.LiveTimes30d));
+    const liveDurationSec = parseNumericIndicator(dailyData.LiveDuration30d);
+    const liveHours30d = liveDurationSec > 300 ? Math.round(liveDurationSec / 3600 * 100) / 100 : liveDurationSec;
+    const isApplied = Boolean(item.IsApplied);
+    const invType = Number(authData.InvitationType ?? 0);
+    const prev = map.get(key);
+    map.set(key, {
+      username: prev?.username || username,
+      userId: hostId || prev?.userId,
+      nickname: String(userObj.nickname || prev?.nickname || username),
+      isApplied: isApplied || Boolean(prev?.isApplied),
+      followers: Math.max(followers, prev?.followers ?? 0),
+      likes: Math.max(likes, prev?.likes ?? 0),
+      videos: Math.max(videos, prev?.videos ?? 0),
+      diamonds30d: Math.max(diamonds30d, prev?.diamonds30d ?? 0),
+      liveSessions30d: Math.max(liveSessions30d, prev?.liveSessions30d ?? 0),
+      liveHours30d: Math.max(liveHours30d, prev?.liveHours30d ?? 0),
+      canUseStandard: invType === 3 ? true : prev?.canUseStandard,
+      canUsePremiumOnly: invType === 6 ? true : prev?.canUsePremiumOnly
+    });
+  }
+}
+async function ensureListViewOnScoutPage(page) {
+  await page.evaluate(() => {
+    const buttons = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"]'));
+    const listToggle = buttons.find((el) => {
+      const al = (el.getAttribute("aria-label") || el.getAttribute("data-id") || "").toLowerCase();
+      return al.includes("list") || al.includes("table");
+    });
+    if (listToggle) listToggle.click();
+  }).catch(() => {
+  });
+  await page.waitForTimeout(800);
+}
+async function searchCreatorOnScoutPage(page, username) {
+  const input = page.locator('input[placeholder*="T\xEAn ng\u01B0\u1EDDi d\xF9ng"], input[placeholder*="username" i]').first();
+  if (await input.count() === 0) return false;
+  await input.click({ force: true }).catch(() => {
+  });
+  await input.fill("");
+  await page.waitForTimeout(200);
+  await input.fill(username);
+  await input.press("Enter").catch(() => {
+  });
+  await page.waitForTimeout(2200);
+  return true;
+}
+async function closeAnyModal(page) {
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press("Escape").catch(() => {
+    });
+    await page.waitForTimeout(350);
+  }
+  await page.evaluate(() => {
+    const closeBtns = Array.from(
+      document.querySelectorAll(
+        '.semi-modal-close, .semi-sidesheet-close, button[aria-label="close" i]'
+      )
+    );
+    closeBtns.forEach((b) => b.click());
+  }).catch(() => {
+  });
+  await page.waitForTimeout(400);
+}
+async function processAppliedLeadFormalInvite(params) {
+  const { page, candidate, config, dryRun, latestBatchCheckRef } = params;
+  const authBefore = await detectAuthOrCaptcha(page);
+  if (authBefore) return { outcome: "auth_required", reason: authBefore };
+  const searched = await searchCreatorOnScoutPage(page, candidate.username);
+  if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  let openedInviteWizard = false;
+  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  if (await row.count() === 0) {
+    return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y d\xF2ng @${candidate.username} sau khi t\xECm ki\u1EBFm` };
+  }
+  const directInviteBtn = row.locator("button").filter({ hasText: /^\+?\s*Mời$/i }).first();
+  if (await directInviteBtn.count() > 0 && await directInviteBtn.isVisible().catch(() => false)) {
+    latestBatchCheckRef.data = null;
+    await directInviteBtn.click({ force: true });
+    await page.waitForTimeout(2200);
+    openedInviteWizard = true;
+  } else {
+    const moreBtn = row.locator("button").filter({ hasText: /\.\.\.|⋯|⋮/ }).first();
+    if (await moreBtn.count() > 0) {
+      await moreBtn.click({ force: true });
+      await page.waitForTimeout(600);
+      const detailMenu = page.locator('[role="menuitem"], .semi-dropdown-item, li').filter({ hasText: /Xem chi tiết/i }).first();
+      if (await detailMenu.count() > 0) {
+        await detailMenu.click({ force: true });
+        await page.waitForTimeout(1600);
+      }
+    } else {
+      await row.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1500);
+    }
+    const drawerInviteBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /^\+?\s*Mời$/i }).first();
+    if (await drawerInviteBtn.count() > 0) {
+      latestBatchCheckRef.data = null;
+      await drawerInviteBtn.click({ force: true });
+      await page.waitForTimeout(2500);
+      openedInviteWizard = true;
+    }
+  }
+  if (!openedInviteWizard) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c h\u1ED9p tho\u1EA1i + M\u1EDDi (\u1EE9ng vi\xEAn ch\u01B0a \u1EDF tr\u1EA1ng th\xE1i \u0110\xE3 \u0111\u0103ng k\xFD)" };
+  }
+  const authWiz = await detectAuthOrCaptcha(page);
+  if (authWiz) {
+    await closeAnyModal(page);
+    return { outcome: "auth_required", reason: authWiz };
+  }
+  const checkData = latestBatchCheckRef.data;
+  if (checkData) {
+    const anchorList = Array.isArray(checkData.AnchorList) ? checkData.AnchorList : [];
+    const entry = anchorList[0];
+    if (entry) {
+      const anchorStatus = Number(entry.AnchorStatus ?? 0);
+      const canUseTypes = Array.isArray(entry.CanUseInvitationType) ? entry.CanUseInvitationType.map(Number) : [];
+      const hasBricRisk = Boolean(entry.HasBricRisk);
+      const withdraw15d = Number(entry.DirectWithdrawIn15DayCount180d ?? 0);
+      if (hasBricRisk || withdraw15d > 0) {
+        await closeAnyModal(page);
+        return {
+          outcome: "skipped_risk",
+          reason: hasBricRisk ? "TikTok g\u1EAFn c\u1EDD r\u1EE7i ro (HasBricRisk)" : `T\u1EEBng r\xFAt \u0111\u1EA1i l\xFD trong 15 ng\xE0y (${withdraw15d})`
+        };
+      }
+      if (config.onlyStandardInvites && !canUseTypes.includes(3)) {
+        await closeAnyModal(page);
+        if (canUseTypes.includes(6)) {
+          return { outcome: "skipped_premium", reason: "Y\xEAu c\u1EA7u L\u1EDDi m\u1EDDi cao c\u1EA5p (b\u1EA3o v\u1EC7 7 v\xE9 Cao c\u1EA5p)" };
+        }
+        return { outcome: "failed", reason: `Kh\xF4ng d\xF9ng \u0111\u01B0\u1EE3c L\u1EDDi m\u1EDDi th\u01B0\u1EDDng (types=${JSON.stringify(canUseTypes)})` };
+      }
+      if (anchorStatus !== 0) {
+        await closeAnyModal(page);
+        return { outcome: "failed", reason: `\u1EE8ng vi\xEAn kh\xF4ng s\u1EB5n s\xE0ng m\u1EDDi (AnchorStatus=${anchorStatus})` };
+      }
+    }
+  }
+  const wizardText = await page.evaluate(() => document.body?.innerText || "");
+  if (config.onlyStandardInvites && /Loại lời mời[\s\S]{0,120}Cao cấp/i.test(wizardText) && !/Thông thường/i.test(wizardText)) {
+    await closeAnyModal(page);
+    return { outcome: "skipped_premium", reason: "Giao di\u1EC7n hi\u1EC3n th\u1ECB L\u1EDDi m\u1EDDi cao c\u1EA5p \u2014 \u0111\xE3 ch\u1EB7n an to\xE0n" };
+  }
+  const step1InviteBtn = page.locator('table tbody tr button, [role="dialog"] table button').filter({ hasText: /^Mời$/i }).first();
+  if (await step1InviteBtn.count() === 0) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng th\u1EA5y n\xFAt M\u1EDDi tr\xEAn d\xF2ng B\u01B0\u1EDBc 1" };
+  }
+  await step1InviteBtn.click({ force: true });
+  await page.waitForTimeout(1400);
+  const continueTrialBtn = page.locator("button").filter({ hasText: /Tiếp tục mời/i }).first();
+  if (await continueTrialBtn.count() > 0 && await continueTrialBtn.isVisible().catch(() => false)) {
+    if (!config.allowTrialLiveChallenge) {
+      await closeAnyModal(page);
+      return { outcome: "failed", reason: "B\u1ECF qua v\xEC thi\u1EBFu l\u1ECBch s\u1EED ph\xE1t l\u1EA1i (theo c\u1EA5u h\xECnh)" };
+    }
+    await continueTrialBtn.click({ force: true });
+    await page.waitForTimeout(1600);
+  }
+  const inviteCodeRequired = await page.locator('input#InviteCode[aria-required="true"]').count();
+  if (inviteCodeRequired > 0) {
+    await closeAnyModal(page);
+    return {
+      outcome: "failed",
+      reason: "TikTok y\xEAu c\u1EA7u M\xE3 l\u1EDDi m\u1EDDi 6 ch\u1EEF c\xE1i \u2014 c\u1EA7n \u1EE9ng vi\xEAn b\u1EA5m th\u1EBB \u0110\u0103ng k\xFD tr\u01B0\u1EDBc"
+    };
+  }
+  const nowUtc = /* @__PURE__ */ new Date();
+  const utcDateTitle = `${nowUtc.getUTCFullYear()}-${String(nowUtc.getUTCMonth() + 1).padStart(2, "0")}-${String(nowUtc.getUTCDate()).padStart(2, "0")}`;
+  const startCombo = page.locator('.semi-form-field[x-field-id="SignStartTime"] [role="combobox"], .semi-form-field[x-field-id="SignStartTime"] input').first();
+  if (await startCombo.count() === 0) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 Ng\xE0y b\u1EAFt \u0111\u1EA7u h\u1EE3p \u0111\u1ED3ng (SignStartTime)" };
+  }
+  await startCombo.click({ force: true });
+  await page.waitForTimeout(600);
+  const todayCell = page.locator(`[role="gridcell"][title="${utcDateTitle}"]`).first();
+  if (await todayCell.count() > 0) {
+    await todayCell.click({ force: true });
+  } else {
+    const fallbackToday = page.locator('.semi-datepicker-day-today, [role="gridcell"][aria-current="date"]').first();
+    if (await fallbackToday.count() > 0) {
+      await fallbackToday.click({ force: true });
+    }
+  }
+  await page.waitForTimeout(700);
+  const leaseLabel = `${config.contractYears} n\u0103m`;
+  const leaseCombo = page.locator('#LeaseTime[role="combobox"], .semi-form-field[x-field-id="LeaseTime"] .semi-select').first();
+  await leaseCombo.click({ force: true });
+  await page.waitForTimeout(600);
+  const leaseOption = page.locator('.semi-select-option, [role="option"]').filter({ hasText: new RegExp(`^\\s*${leaseLabel}\\s*$`, "i") }).first();
+  if (await leaseOption.count() === 0) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: `Kh\xF4ng t\xECm th\u1EA5y t\xF9y ch\u1ECDn th\u1EDDi h\u1EA1n "${leaseLabel}"` };
+  }
+  await leaseOption.click({ force: true });
+  await page.waitForTimeout(600);
+  if (config.language) {
+    const langCombo = page.locator('#FirstLanguageLabel[role="combobox"]').first();
+    if (await langCombo.count() > 0) {
+      await langCombo.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(400);
+      const langInput = langCombo.locator("input").first();
+      if (await langInput.count() > 0) {
+        await langInput.fill(config.language).catch(() => {
+        });
+        await page.waitForTimeout(400);
+      }
+      const langOpt = page.locator('.semi-select-option, [role="option"]').filter({ hasText: new RegExp(`^\\s*${config.language}\\s*$`, "i") }).first();
+      if (await langOpt.count() > 0) {
+        await langOpt.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(300);
+      }
+    }
+  }
+  const previewBtn = page.locator('button[data-id="invite-host-preview"]').first();
+  if (await previewBtn.count() === 0) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y n\xFAt Xem tr\u01B0\u1EDBc" };
+  }
+  await previewBtn.click({ force: true });
+  await page.waitForTimeout(1600);
+  const finalSubmitBtn = page.locator('button[data-id="invite-host-invite"]').first();
+  if (await finalSubmitBtn.count() === 0 || await finalSubmitBtn.isDisabled().catch(() => true)) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng sang \u0111\u01B0\u1EE3c b\u01B0\u1EDBc Xem tr\u01B0\u1EDBc ho\u1EB7c n\xFAt M\u1EDDi b\u1ECB kh\xF3a" };
+  }
+  if (dryRun) {
+    await closeAnyModal(page);
+    return {
+      outcome: "invited",
+      reason: `DRY-RUN OK: \u0110\xE3 x\xE1c minh t\u1EDBi n\xFAt G\u1EEDi l\u1EDDi m\u1EDDi (H\u0110 ${leaseLabel} \xB7 L\u1EDDi m\u1EDDi th\u01B0\u1EDDng)`
+    };
+  }
+  await finalSubmitBtn.click({ force: true });
+  await page.waitForTimeout(2500);
+  const authAfter = await detectAuthOrCaptcha(page);
+  if (authAfter) {
+    await closeAnyModal(page);
+    return { outcome: "auth_required", reason: authAfter };
+  }
+  await closeAnyModal(page);
+  return {
+    outcome: "invited",
+    reason: `\u0110\xE3 g\u1EEDi L\u1EDDi m\u1EDDi th\xF4ng th\u01B0\u1EDDng (H\u0110 ${leaseLabel}) th\xE0nh c\xF4ng`
+  };
+}
+async function processDiscoveryLeadOutreach(params) {
+  const { context, page, candidate, config, dryRun } = params;
+  const authBefore = await detectAuthOrCaptcha(page);
+  if (authBefore) return { outcome: "auth_required", reason: authBefore };
+  const searched = await searchCreatorOnScoutPage(page, candidate.username);
+  if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  const row = page.locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]').filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") }).first();
+  if (await row.count() === 0) {
+    return { outcome: "failed", reason: `Kh\xF4ng th\u1EA5y @${candidate.username} tr\xEAn danh s\xE1ch` };
+  }
+  let chatBtn = row.locator("button").filter({ hasText: /Trò chuyện/i }).first();
+  if (await chatBtn.count() === 0) {
+    await row.click({ force: true }).catch(() => {
+    });
+    await page.waitForTimeout(1200);
+    chatBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /Trò chuyện/i }).first();
+  }
+  if (await chatBtn.count() === 0) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y n\xFAt Tr\xF2 chuy\u1EC7n" };
+  }
+  const [imPage] = await Promise.all([
+    context.waitForEvent("page", { timeout: 15e3 }).catch(() => null),
+    chatBtn.click({ force: true })
+  ]);
+  if (!imPage) {
+    await closeAnyModal(page);
+    return { outcome: "failed", reason: "Kh\xF4ng m\u1EDF \u0111\u01B0\u1EE3c tab Tin nh\u1EAFn t\u1EE9c th\xEC (IM)" };
+  }
+  try {
+    await imPage.waitForLoadState("domcontentloaded", { timeout: 25e3 }).catch(() => {
+    });
+    await imPage.waitForTimeout(3500);
+    const authIm = await detectAuthOrCaptcha(imPage);
+    if (authIm) return { outcome: "auth_required", reason: authIm };
+    const textarea = imPage.locator(
+      "textarea.semi-input-textarea, .im-input-input-wrapper textarea"
+    ).first();
+    const cardTrigger = imPage.locator('div[data-id="backstage_IM_input_extension_invitation_card"]').first();
+    if (await textarea.count() === 0 || await cardTrigger.count() === 0) {
+      return { outcome: "failed", reason: "Kh\xF4ng t\u1EA3i \u0111\u01B0\u1EE3c khung chat IM ho\u1EB7c n\xFAt Li\xEAn k\u1EBFt m\u1EDDi" };
+    }
+    const alreadySentCard = await imPage.evaluate(() => {
+      const body = document.body?.innerText || "";
+      return body.includes("\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD") && body.includes("SA MEDIA");
+    }).catch(() => false);
+    if (alreadySentCard) {
+      return { outcome: "skipped_existing_chat", reason: "\u0110\xE3 t\u1EEBng g\u1EEDi th\u1EBB \u0111\u0103ng k\xFD trong khung chat IM tr\u01B0\u1EDBc \u0111\xF3" };
+    }
+    if (dryRun) {
+      return {
+        outcome: "outreached",
+        reason: "DRY-RUN OK: Khung chat IM & th\u1EBB \u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD s\u1EB5n s\xE0ng (ch\u01B0a g\u1EEDi th\u1EADt)"
+      };
+    }
+    const introMsg = (config.outreachMessageTemplate || "").trim();
+    if (introMsg) {
+      await textarea.click({ force: true });
+      await textarea.fill(introMsg);
+      await imPage.waitForTimeout(500);
+      const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
+      if (await sendBtn.count() > 0 && !await sendBtn.isDisabled().catch(() => true)) {
+        await sendBtn.click({ force: true });
+        await imPage.waitForTimeout(1800);
+      }
+    }
+    await cardTrigger.click({ force: true });
+    await imPage.waitForTimeout(900);
+    const regCard = imPage.locator(
+      'div[data-id="backstage_IM_input_sendlink_pm_mt_agencyTTBA_applytojoin_applied"], .im-input-extension-card-item'
+    ).filter({ hasText: /Đăng ký gia nhập Đại lý/i }).first();
+    if (await regCard.count() === 0) {
+      return { outcome: "failed", reason: 'Kh\xF4ng t\xECm th\u1EA5y th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" trong m\u1EE5c Li\xEAn k\u1EBFt m\u1EDDi' };
+    }
+    await regCard.click({ force: true });
+    await imPage.waitForTimeout(2200);
+    const authAfter = await detectAuthOrCaptcha(imPage);
+    if (authAfter) return { outcome: "auth_required", reason: authAfter };
+    return {
+      outcome: "outreached",
+      reason: '\u0110\xE3 nh\u1EAFn l\u1EDDi ch\xE0o & g\u1EEDi th\u1EBB "\u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD" qua IM th\xE0nh c\xF4ng'
+    };
+  } finally {
+    await imPage.close().catch(() => {
+    });
+    await closeAnyModal(page);
+  }
+}
+async function runAutoRecruiterWorker(params) {
+  const { rootDir, backstageConfig, recruiterConfig, recruiterState, dryRun } = params;
+  const emptyOutcome = (status, message) => ({
+    status,
+    message,
+    scannedCount: 0,
+    eligibleCount: 0,
+    invitedUsernames: [],
+    outreachedUsernames: [],
+    skippedPremium: [],
+    skippedRisk: [],
+    failedUsernames: [],
+    previewCandidates: [],
+    relationEntries: [],
+    premiumRemainingCount: recruiterState.premiumRemainingCount
+  });
+  const profileDir = resolveProfilePath(rootDir, backstageConfig);
+  if (!hasSavedChromeProfile(rootDir, backstageConfig)) {
+    return emptyOutcome(
+      "auth_required",
+      "Ch\u01B0a c\xF3 h\u1ED3 s\u01A1 Chrome \u0111\xE3 \u0111\u0103ng nh\u1EADp Backstage tr\xEAn VPS. H\xE3y ch\u1EA1y DANG_NHAP_BACKSTAGE_1_LAN.bat tr\u01B0\u1EDBc!"
+    );
+  }
+  let context = null;
+  try {
+    context = await launchInstalledChromeContext(profileDir, Boolean(backstageConfig.headless));
+    const page = context.pages()[0] ?? await context.newPage();
+    const leadMap = /* @__PURE__ */ new Map();
+    const latestBatchCheckRef = { data: null };
+    let premiumRemainingCount = recruiterState.premiumRemainingCount;
+    page.on("response", async (res) => {
+      try {
+        const url = res.url();
+        if (res.status() !== 200) return;
+        if (url.includes("/host_recruitment/lead/get_leads_v2")) {
+          const json = await res.json();
+          ingestLeadsResponse(json, leadMap);
+        } else if (url.includes("/union_invite/batch_check_anchor")) {
+          const json = await res.json();
+          latestBatchCheckRef.data = json.data || json;
+        } else if (url.includes("/quota/get_broker_remain_quota")) {
+          const json = await res.json();
+          const list = json.List ?? json.data?.List ?? [];
+          const prem = list.find((q) => Number(q.QuotaType) === 6);
+          if (prem && prem.Remain !== void 0) {
+            const n = parseInt(String(prem.Remain), 10);
+            if (Number.isFinite(n)) premiumRemainingCount = n;
+          }
+        }
+      } catch {
+      }
+    });
+    await page.goto("https://live-backstage.tiktok.com/portal/anchor/scout-creators", {
+      waitUntil: "domcontentloaded",
+      timeout: 45e3
+    });
+    await page.waitForTimeout(4500);
+    const auth1 = await detectAuthOrCaptcha(page);
+    if (auth1) return emptyOutcome("auth_required", auth1);
+    await ensureListViewOnScoutPage(page);
+    const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+    if (await ownedTab.count() > 0) {
+      await ownedTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(2200);
+    }
+    const contactedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã liên hệ/i }).first();
+    if (await contactedTab.count() > 0) {
+      await contactedTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(2200);
+    }
+    const reviewTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Cần đánh giá/i }).first();
+    if (await reviewTab.count() > 0) {
+      await reviewTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1800);
+    }
+    const unassignedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
+    if (await unassignedTab.count() > 0) {
+      await unassignedTab.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(2200);
+    }
+    for (let p = 2; p <= 3; p++) {
+      const nextPg = page.locator(`li[aria-label="Page ${p}"]`).first();
+      if (await nextPg.count() === 0) break;
+      await nextPg.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1600);
+    }
+    const pg1 = page.locator('li[aria-label="Page 1"]').first();
+    if (await pg1.count() > 0) {
+      await pg1.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1200);
+    }
+    const allLeads = rankRecruiterCandidates(
+      Array.from(leadMap.values()),
+      recruiterConfig.prioritizeAppliedLeads
+    );
+    const toInviteStage2 = [];
+    const toOutreachStage1 = [];
+    const skippedPremium = [];
+    const skippedRisk = [];
+    for (const lead of allLeads) {
+      const ev = evaluateCandidateForAutoInvite(lead, recruiterConfig, recruiterState);
+      if (ev.action === "invite") {
+        toInviteStage2.push(lead);
+      } else if (ev.action === "outreach") {
+        toOutreachStage1.push(lead);
+      } else if (ev.skipCode === "skipped_premium") {
+        skippedPremium.push({
+          username: lead.username,
+          nickname: lead.nickname || lead.username,
+          followers: lead.followers,
+          diamonds30d: lead.diamonds30d
+        });
+      } else if (ev.skipCode === "skipped_risk") {
+        skippedRisk.push({ username: lead.username, reason: ev.reason });
+      }
+    }
+    const inviteBudget = Math.max(
+      0,
+      Math.min(
+        recruiterConfig.maxInvitesPerRun,
+        recruiterConfig.maxInvitesPerDay - recruiterState.sentTodayCount
+      )
+    );
+    const outreachBudget = recruiterConfig.outreachDiscoveryEnabled ? Math.max(
+      0,
+      Math.min(
+        recruiterConfig.maxOutreachPerRun,
+        recruiterConfig.maxOutreachPerDay - recruiterState.outreachedTodayCount
+      )
+    ) : 0;
+    const invitedUsernames = [];
+    const outreachedUsernames = [];
+    const failedUsernames = [];
+    for (const candidate of toInviteStage2.slice(0, inviteBudget)) {
+      const res = await processAppliedLeadFormalInvite({
+        page,
+        candidate,
+        config: recruiterConfig,
+        dryRun,
+        latestBatchCheckRef
+      });
+      if (res.outcome === "auth_required") {
+        return {
+          status: "auth_required",
+          message: res.reason,
+          scannedCount: allLeads.length,
+          eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+          invitedUsernames,
+          outreachedUsernames,
+          skippedPremium,
+          skippedRisk,
+          failedUsernames,
+          previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 10)],
+          relationEntries: [],
+          premiumRemainingCount
+        };
+      }
+      if (res.outcome === "invited") {
+        invitedUsernames.push(candidate.username);
+      } else if (res.outcome === "skipped_premium") {
+        skippedPremium.push({
+          username: candidate.username,
+          nickname: candidate.nickname || candidate.username,
+          followers: candidate.followers,
+          diamonds30d: candidate.diamonds30d
+        });
+      } else if (res.outcome === "skipped_risk") {
+        skippedRisk.push({ username: candidate.username, reason: res.reason });
+      } else {
+        failedUsernames.push({ username: candidate.username, reason: res.reason });
+      }
+      if (!dryRun && invitedUsernames.length < inviteBudget) {
+        await page.waitForTimeout(randomDelayMs(18e3, 32e3));
+      }
+    }
+    if (outreachBudget > 0 && toOutreachStage1.length > 0) {
+      const uTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
+      if (await uTab.count() > 0) {
+        await uTab.click({ force: true }).catch(() => {
+        });
+        await page.waitForTimeout(1500);
+      }
+      const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
+      let verifiedDryRunIm = false;
+      for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
+        const candidate = toOutreachStage1[i];
+        if (dryRun && i >= liveCap && verifiedDryRunIm) {
+          outreachedUsernames.push(candidate.username);
+          continue;
+        }
+        const res = await processDiscoveryLeadOutreach({
+          context,
+          page,
+          candidate,
+          config: recruiterConfig,
+          dryRun
+        });
+        if (res.outcome === "auth_required") {
+          return {
+            status: "auth_required",
+            message: res.reason,
+            scannedCount: allLeads.length,
+            eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+            invitedUsernames,
+            outreachedUsernames,
+            skippedPremium,
+            skippedRisk,
+            failedUsernames,
+            previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 10)],
+            relationEntries: [],
+            premiumRemainingCount
+          };
+        }
+        if (res.outcome === "outreached") {
+          verifiedDryRunIm = true;
+          outreachedUsernames.push(candidate.username);
+        } else if (res.outcome === "skipped_existing_chat") {
+          failedUsernames.push({ username: candidate.username, reason: res.reason });
+        } else {
+          failedUsernames.push({ username: candidate.username, reason: res.reason });
+        }
+        if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
+          await page.waitForTimeout(randomDelayMs(22e3, 38e3));
+        }
+      }
+    }
+    const relationEntries = [];
+    try {
+      await page.goto("https://live-backstage.tiktok.com/portal/anchor/relation", {
+        waitUntil: "domcontentloaded",
+        timeout: 3e4
+      });
+      await page.waitForTimeout(3e3);
+      const rows = await page.evaluate(() => {
+        const trs = Array.from(
+          document.querySelectorAll('table[role="grid"].semi-table tbody tr.semi-table-row')
+        );
+        return trs.map(
+          (tr) => Array.from(tr.querySelectorAll("td")).map((td) => (td.innerText || "").trim())
+        );
+      });
+      for (const cells of rows) {
+        if (cells.length < 5) continue;
+        const uname = (cells[0] || cells[1] || "").split(/\r?\n/)[0].trim().replace(/^@/, "");
+        if (!uname) continue;
+        const statusCell = cells.find(
+          (c) => /do đại lý quản lý|thử thách chưa hoàn thành|đã từ chối|hết hạn|đang chờ/i.test(c)
+        );
+        if (!statusCell) continue;
+        relationEntries.push({
+          username: uname,
+          status: statusCell.split(/\r?\n/)[0].trim(),
+          detail: statusCell.replace(/\r?\n/g, " \xB7 ").trim(),
+          invitedAt: (cells[4] || "").split(/\r?\n/)[0].trim()
+        });
+      }
+    } catch {
+    }
+    const summaryText = dryRun ? `Ch\u1EA1y th\u1EED th\xE0nh c\xF4ng: qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1 \u2192 s\u1EB5n s\xE0ng m\u1EDDi ch\xEDnh th\u1EE9c ${invitedUsernames.length} b\u1EA1n \u0110\xE3 \u0111\u0103ng k\xFD & g\u1EEDi th\u1EBB \u0111\u0103ng k\xFD ${outreachedUsernames.length} b\u1EA1n Kh\xE1m ph\xE1 (ch\u01B0a g\u1EEDi th\u1EADt).` : `Ho\xE0n t\u1EA5t \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng: \u0111\xE3 g\u1EEDi ${invitedUsernames.length} L\u1EDDi m\u1EDDi H\u0110 ${recruiterConfig.contractYears} n\u0103m & ${outreachedUsernames.length} th\u1EBB \u0110\u0103ng k\xFD qua IM (qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1, gi\u1EEF l\u1EA1i ${skippedPremium.length} \u1EE9ng vi\xEAn Cao c\u1EA5p).`;
+    return {
+      status: "ok",
+      message: summaryText,
+      scannedCount: allLeads.length,
+      eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+      invitedUsernames,
+      outreachedUsernames,
+      skippedPremium,
+      skippedRisk,
+      failedUsernames,
+      previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 15)],
+      relationEntries,
+      premiumRemainingCount
+    };
+  } catch (err) {
+    return emptyOutcome(
+      "error",
+      `L\u1ED7i ti\u1EBFn tr\xECnh T\u1EF1 \u0111\u1ED9ng m\u1EDDi nh\xE0 s\xE1ng t\u1EA1o: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (context) {
+      await context.close().catch(() => {
+      });
+    }
+  }
+}
+
 // server/index.ts
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path2.dirname(__filename);
@@ -3395,6 +4308,8 @@ var BS_CONFIG_FILE = path2.join(DATA_DIR, "backstage_sync_config.json");
 var BS_STATE_FILE = path2.join(DATA_DIR, "backstage_sync_state.json");
 var WD_CONFIG_FILE = path2.join(DATA_DIR, "watchdog_config.json");
 var WD_STATE_FILE = path2.join(DATA_DIR, "watchdog_state.json");
+var REC_CONFIG_FILE = path2.join(DATA_DIR, "recruiter_config.json");
+var REC_STATE_FILE = path2.join(DATA_DIR, "recruiter_state.json");
 fs2.mkdirSync(DATA_DIR, { recursive: true });
 function atomicWriteJson(filePath, data) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
@@ -3570,6 +4485,59 @@ function loadWatchdogState() {
 function saveWatchdogState(state) {
   state.alertHistory = state.alertHistory.slice(0, 40);
   atomicWriteJson(WD_STATE_FILE, state);
+}
+function loadRecruiterConfig() {
+  const defaults = getDefaultRecruiterConfig();
+  try {
+    if (fs2.existsSync(REC_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs2.readFileSync(REC_CONFIG_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        return {
+          ...defaults,
+          ...parsed,
+          scheduleTimes: Array.isArray(parsed.scheduleTimes) && parsed.scheduleTimes.length > 0 ? parsed.scheduleTimes : defaults.scheduleTimes
+        };
+      }
+    }
+  } catch {
+  }
+  atomicWriteJson(REC_CONFIG_FILE, defaults);
+  return defaults;
+}
+function saveRecruiterConfig(cfg) {
+  atomicWriteJson(REC_CONFIG_FILE, cfg);
+}
+function loadRecruiterState() {
+  const empty = getInitialRecruiterState();
+  try {
+    if (fs2.existsSync(REC_STATE_FILE)) {
+      const parsed = JSON.parse(fs2.readFileSync(REC_STATE_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        const vnToday = getVnTimeParts().dateStr;
+        const isNewDay = parsed.lastRunDate && parsed.lastRunDate !== vnToday;
+        return {
+          ...empty,
+          ...parsed,
+          sentTodayCount: isNewDay ? 0 : Number(parsed.sentTodayCount || 0),
+          outreachedTodayCount: isNewDay ? 0 : Number(parsed.outreachedTodayCount || 0),
+          completedSlotsToday: isNewDay ? [] : Array.isArray(parsed.completedSlotsToday) ? parsed.completedSlotsToday : [],
+          processedUsernames: parsed.processedUsernames && typeof parsed.processedUsernames === "object" ? parsed.processedUsernames : {},
+          premiumCandidates: Array.isArray(parsed.premiumCandidates) ? parsed.premiumCandidates : [],
+          seenAcceptedUsernames: Array.isArray(parsed.seenAcceptedUsernames) ? parsed.seenAcceptedUsernames : [],
+          seenTrialStuckUsernames: Array.isArray(parsed.seenTrialStuckUsernames) ? parsed.seenTrialStuckUsernames : [],
+          latestPreviewCandidates: Array.isArray(parsed.latestPreviewCandidates) ? parsed.latestPreviewCandidates : [],
+          history: Array.isArray(parsed.history) ? parsed.history : []
+        };
+      }
+    }
+  } catch {
+  }
+  return empty;
+}
+function saveRecruiterState(state) {
+  state.history = state.history.slice(0, 30);
+  state.premiumCandidates = state.premiumCandidates.slice(0, 50);
+  atomicWriteJson(REC_STATE_FILE, state);
 }
 function buildWatchdogDailySummary() {
   const wd = loadWatchdogState();
@@ -3910,6 +4878,161 @@ async function executeWatchdogScan(trigger) {
     backstageSyncInProgress = false;
   }
 }
+async function executeAutoRecruiterRun(trigger, options) {
+  const vnNow = getVnTimeParts();
+  const recCfg = loadRecruiterConfig();
+  const bsCfg = loadBackstageConfig();
+  const zCfg = loadZaloConfig();
+  const state = loadRecruiterState();
+  const effectiveDryRun = options?.dryRunOverride !== void 0 ? options.dryRunOverride : recCfg.dryRun;
+  if (backstageSyncInProgress) {
+    const busyLog = {
+      id: `${Date.now()}_busy`,
+      ranAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+      trigger,
+      dryRun: effectiveDryRun,
+      status: "error",
+      scannedCount: 0,
+      eligibleCount: 0,
+      invitedCount: 0,
+      invitedUsernames: [],
+      outreachedCount: 0,
+      outreachedUsernames: [],
+      skippedPremiumCount: 0,
+      newlyAccepted: [],
+      trialStuck: [],
+      message: "\u0110ang c\xF3 ti\u1EBFn tr\xECnh Chrome Backstage kh\xE1c ch\u1EA1y (\u0111\u1ED3ng b\u1ED9 ho\u1EB7c Watchdog), th\u1EED l\u1EA1i sau \xEDt ph\xFAt."
+    };
+    return { ok: false, log: busyLog, state };
+  }
+  backstageSyncInProgress = true;
+  try {
+    const res = await runAutoRecruiterWorker({
+      rootDir: ROOT_DIR,
+      backstageConfig: bsCfg,
+      recruiterConfig: recCfg,
+      recruiterState: state,
+      dryRun: effectiveDryRun
+    });
+    const nowVnText = `${vnNow.displayDate} ${vnNow.fullTimeStr}`;
+    state.lastRunAtVn = nowVnText;
+    state.lastRunDate = vnNow.dateStr;
+    if (res.premiumRemainingCount !== null) {
+      state.premiumRemainingCount = res.premiumRemainingCount;
+    }
+    if (res.previewCandidates.length > 0) {
+      state.latestPreviewCandidates = res.previewCandidates;
+    }
+    const existingPremSet = new Set(state.premiumCandidates.map((p) => p.username.toLowerCase()));
+    const newPremList = [];
+    for (const p of res.skippedPremium) {
+      const k = p.username.toLowerCase();
+      state.processedUsernames[k] = {
+        status: "skipped_premium",
+        atVn: nowVnText,
+        reason: "Y\xEAu c\u1EA7u L\u1EDDi m\u1EDDi cao c\u1EA5p \u2014 gi\u1EEF l\u1EA1i \u0111\u1EC3 anh duy\u1EC7t tay",
+        followers: p.followers
+      };
+      if (!existingPremSet.has(k)) {
+        existingPremSet.add(k);
+        state.premiumCandidates.unshift({
+          username: p.username,
+          nickname: p.nickname,
+          followers: p.followers,
+          diamonds30d: p.diamonds30d,
+          discoveredAtVn: nowVnText
+        });
+        newPremList.push({
+          username: p.username,
+          followers: p.followers,
+          diamonds30d: p.diamonds30d
+        });
+      }
+    }
+    for (const r of res.skippedRisk) {
+      state.processedUsernames[r.username.toLowerCase()] = {
+        status: "skipped_risk",
+        atVn: nowVnText,
+        reason: r.reason
+      };
+    }
+    if (!effectiveDryRun) {
+      for (const u of res.invitedUsernames) {
+        state.processedUsernames[u.toLowerCase()] = {
+          status: "invited",
+          atVn: nowVnText,
+          reason: `\u0110\xE3 g\u1EEDi L\u1EDDi m\u1EDDi th\u01B0\u1EDDng (H\u0110 ${recCfg.contractYears} n\u0103m)`
+        };
+      }
+      for (const u of res.outreachedUsernames) {
+        const k = u.toLowerCase();
+        if (state.processedUsernames[k]?.status !== "invited") {
+          state.processedUsernames[k] = {
+            status: "outreached",
+            atVn: nowVnText,
+            reason: "\u0110\xE3 nh\u1EAFn l\u1EDDi ch\xE0o & g\u1EEDi th\u1EBB \u0110\u0103ng k\xFD gia nh\u1EADp \u0110\u1EA1i l\xFD qua IM"
+          };
+        }
+      }
+      state.sentTodayCount += res.invitedUsernames.length;
+      state.totalSentAllTime += res.invitedUsernames.length;
+      state.outreachedTodayCount += res.outreachedUsernames.length;
+      state.totalOutreachedAllTime += res.outreachedUsernames.length;
+    }
+    if (options?.slotLabel && res.status === "ok") {
+      if (!state.completedSlotsToday.includes(options.slotLabel)) {
+        state.completedSlotsToday.push(options.slotLabel);
+      }
+    }
+    const relDiff = diffRelationOutcomes(res.relationEntries, state);
+    state.seenAcceptedUsernames = relDiff.nextSeenAccepted;
+    state.seenTrialStuckUsernames = relDiff.nextSeenTrialStuck;
+    state.lastStatus = res.status === "ok" ? effectiveDryRun ? "dry_run" : "ok" : res.status;
+    state.lastMessage = res.message;
+    const runLog = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ranAtVn: nowVnText,
+      trigger,
+      dryRun: effectiveDryRun,
+      status: res.status,
+      scannedCount: res.scannedCount,
+      eligibleCount: res.eligibleCount,
+      invitedCount: res.invitedUsernames.length,
+      invitedUsernames: res.invitedUsernames,
+      outreachedCount: res.outreachedUsernames.length,
+      outreachedUsernames: res.outreachedUsernames,
+      skippedPremiumCount: res.skippedPremium.length,
+      newlyAccepted: relDiff.newlyAccepted.map((x) => x.username),
+      trialStuck: relDiff.newlyTrialStuck.map((x) => x.username),
+      message: res.message
+    };
+    state.history.unshift(runLog);
+    saveRecruiterState(state);
+    if (res.status === "auth_required" && bsCfg.alertZaloOnAuthRequired && zCfg.targetGroupId.trim()) {
+      const alertMsg = [
+        `\u26A0\uFE0F T\u1EF0 \u0110\u1ED8NG M\u1EDCI IDOL \u0110\xC3 T\u1EA0M D\u1EEANG (${vnNow.displayDate} ${vnNow.timeStr})`,
+        `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+        `\u2022 L\xFD do: ${res.message}`,
+        `\u2022 H\u1EC7 th\u1ED1ng t\u1EF1 d\u1EEBng an to\xE0n (kh\xF4ng v\u01B0\u1EE3t CAPTCHA). Anh m\u1EDF VPS ki\u1EC3m tra Backstage gi\xFAp em nh\xE9!`
+      ].join("\n");
+      await sendRawZaloMessage(zCfg, alertMsg);
+    } else if (res.status === "ok" && recCfg.alertZaloSummary && zCfg.targetGroupId.trim() && !effectiveDryRun) {
+      const zaloMsg = buildRecruiterZaloMessage({
+        runLog,
+        config: recCfg,
+        state,
+        vnNow,
+        newPremiumCandidates: newPremList
+      });
+      if (zaloMsg) {
+        await sendRawZaloMessage(zCfg, zaloMsg);
+      }
+    }
+    return { ok: res.status === "ok", log: runLog, state };
+  } finally {
+    backstageSyncInProgress = false;
+  }
+}
 var chromeSchedulerBusy = false;
 var zaloSchedulerBusy = false;
 var autoSyncAttemptDate = "";
@@ -4031,6 +5154,42 @@ async function runChromeSchedulerTick() {
         }
       }
     }
+    const recCfg = loadRecruiterConfig();
+    if (recCfg.enabled && !isWithinQuietHours(vnNow, "00:00", "07:00")) {
+      const syncMin = parseTimeToMinutes(bsCfg.syncTime);
+      const zCfg = loadZaloConfig();
+      const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
+      const nearKpiOrZalo = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 15 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10;
+      if (!nearKpiOrZalo && !backstageSyncInProgress) {
+        const recState = loadRecruiterState();
+        const underDailyCap = recState.sentTodayCount < recCfg.maxInvitesPerDay || recCfg.outreachDiscoveryEnabled && recState.outreachedTodayCount < recCfg.maxOutreachPerDay;
+        if (underDailyCap) {
+          const dueSlot = recCfg.scheduleTimes.find((slot) => {
+            if (recState.completedSlotsToday.includes(slot)) return false;
+            const slotMin = parseTimeToMinutes(slot);
+            return vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45;
+          });
+          if (dueSlot) {
+            console.log(
+              `[RECRUITER SCHEDULER] \u{1F91D} \u0110\xFAng khung gi\u1EDD r\u1EA3nh ${dueSlot} VN (${vnNow.displayDate}) \u2014 B\u1EAFt \u0111\u1EA7u \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng (${recCfg.dryRun ? "DRY-RUN" : "LIVE"})...`
+            );
+            try {
+              const out = await withHardTimeout(
+                executeAutoRecruiterRun("auto_schedule", { slotLabel: dueSlot }),
+                36e4,
+                "T\u1EF1 \u0111\u1ED9ng m\u1EDDi nh\xE0 s\xE1ng t\u1EA1o"
+              );
+              console.log(`[RECRUITER SCHEDULER] [${out.log.status.toUpperCase()}] ${out.log.message}`);
+            } catch (err) {
+              backstageSyncInProgress = false;
+              console.warn(
+                `[RECRUITER SCHEDULER] \u26A0\uFE0F Timeout/l\u1ED7i: ${err instanceof Error ? err.message : String(err)}`
+              );
+            }
+          }
+        }
+      }
+    }
   } catch (err) {
     console.error("[CHROME SCHEDULER] Unexpected error:", err);
   } finally {
@@ -4085,7 +5244,9 @@ app.get("/api/health", (_req, res) => {
     lastAutoSyncDate: bsState.lastAutoSyncDate,
     backstageLastStatus: bsState.lastStatus,
     watchdogEnabled: wdCfg.enabled,
-    watchdogHealthScore: wdState.healthScore
+    watchdogHealthScore: wdState.healthScore,
+    recruiterEnabled: loadRecruiterConfig().enabled,
+    recruiterDryRun: loadRecruiterConfig().dryRun
   });
 });
 app.get("/api/datasets", (_req, res) => {
@@ -4199,6 +5360,57 @@ app.put("/api/watchdog/config", (req, res) => {
 app.post("/api/watchdog/scan-now", async (_req, res) => {
   const result = await executeWatchdogScan("manual");
   res.status(result.ok ? 200 : 400).json(result);
+});
+app.get("/api/recruiter/status", (_req, res) => {
+  res.json({
+    ok: true,
+    config: loadRecruiterConfig(),
+    state: loadRecruiterState(),
+    vnTime: getVnTimeParts()
+  });
+});
+app.put("/api/recruiter/config", (req, res) => {
+  const cur = loadRecruiterConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const years = Number(p.contractYears);
+  const next = {
+    ...cur,
+    enabled: p.enabled !== void 0 ? Boolean(p.enabled) : cur.enabled,
+    dryRun: p.dryRun !== void 0 ? Boolean(p.dryRun) : cur.dryRun,
+    contractYears: years === 1 || years === 2 || years === 3 ? years : cur.contractYears,
+    language: typeof p.language === "string" && p.language.trim() ? p.language.trim() : cur.language,
+    includeExtraServices: p.includeExtraServices !== void 0 ? Boolean(p.includeExtraServices) : cur.includeExtraServices,
+    includeMonthlyPayment: p.includeMonthlyPayment !== void 0 ? Boolean(p.includeMonthlyPayment) : cur.includeMonthlyPayment,
+    maxInvitesPerDay: Number.isFinite(Number(p.maxInvitesPerDay)) && Number(p.maxInvitesPerDay) >= 1 ? Math.min(50, Math.round(Number(p.maxInvitesPerDay))) : cur.maxInvitesPerDay,
+    maxInvitesPerRun: Number.isFinite(Number(p.maxInvitesPerRun)) && Number(p.maxInvitesPerRun) >= 1 ? Math.min(20, Math.round(Number(p.maxInvitesPerRun))) : cur.maxInvitesPerRun,
+    outreachDiscoveryEnabled: p.outreachDiscoveryEnabled !== void 0 ? Boolean(p.outreachDiscoveryEnabled) : cur.outreachDiscoveryEnabled,
+    maxOutreachPerDay: Number.isFinite(Number(p.maxOutreachPerDay)) && Number(p.maxOutreachPerDay) >= 1 ? Math.min(50, Math.round(Number(p.maxOutreachPerDay))) : cur.maxOutreachPerDay,
+    maxOutreachPerRun: Number.isFinite(Number(p.maxOutreachPerRun)) && Number(p.maxOutreachPerRun) >= 1 ? Math.min(20, Math.round(Number(p.maxOutreachPerRun))) : cur.maxOutreachPerRun,
+    outreachMessageTemplate: typeof p.outreachMessageTemplate === "string" && p.outreachMessageTemplate.trim() ? p.outreachMessageTemplate.trim() : cur.outreachMessageTemplate,
+    scheduleTimes: Array.isArray(p.scheduleTimes) && p.scheduleTimes.length > 0 ? p.scheduleTimes.filter((s) => typeof s === "string" && /^\d{2}:\d{2}$/.test(s)) : cur.scheduleTimes,
+    requireVideos: p.requireVideos !== void 0 ? Boolean(p.requireVideos) : cur.requireVideos,
+    minFollowers: Number.isFinite(Number(p.minFollowers)) && Number(p.minFollowers) >= 0 ? Math.round(Number(p.minFollowers)) : cur.minFollowers,
+    maxFollowers: Number.isFinite(Number(p.maxFollowers)) && Number(p.maxFollowers) >= 1e3 ? Math.min(2e5, Math.round(Number(p.maxFollowers))) : cur.maxFollowers,
+    allowTrialLiveChallenge: p.allowTrialLiveChallenge !== void 0 ? Boolean(p.allowTrialLiveChallenge) : cur.allowTrialLiveChallenge,
+    // Always default to true unless explicitly toggled
+    onlyStandardInvites: p.onlyStandardInvites !== void 0 ? Boolean(p.onlyStandardInvites) : true,
+    prioritizeAppliedLeads: p.prioritizeAppliedLeads !== void 0 ? Boolean(p.prioritizeAppliedLeads) : cur.prioritizeAppliedLeads,
+    alertZaloSummary: p.alertZaloSummary !== void 0 ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary
+  };
+  saveRecruiterConfig(next);
+  res.json({ ok: true, config: next, state: loadRecruiterState() });
+});
+app.post("/api/recruiter/run-now", async (req, res) => {
+  const dryRunOverride = req.body?.dryRun !== void 0 ? Boolean(req.body.dryRun) : void 0;
+  const result = await executeAutoRecruiterRun("manual", { dryRunOverride });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+app.post("/api/recruiter/clear-processed", (_req, res) => {
+  const st = loadRecruiterState();
+  st.processedUsernames = {};
+  st.completedSlotsToday = [];
+  saveRecruiterState(st);
+  res.json({ ok: true, state: st });
 });
 app.get("/api/zalo/config", (_req, res) => {
   res.json({

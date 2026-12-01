@@ -1,0 +1,877 @@
+import type { BrowserContext, Page } from 'playwright-core';
+import {
+  evaluateCandidateForAutoInvite,
+  rankRecruiterCandidates,
+} from '../src/engine/recruiterEngine';
+import type {
+  AutoRecruiterConfig,
+  AutoRecruiterState,
+  BackstageSyncConfig,
+  RecruiterLeadCandidate,
+  RecruiterRelationEntry,
+} from '../src/types/kpi';
+import {
+  detectAuthOrCaptcha,
+  hasSavedChromeProfile,
+  launchInstalledChromeContext,
+  resolveProfilePath,
+} from './backstageSyncWorker';
+
+export interface RecruiterWorkerOutcome {
+  status: 'ok' | 'auth_required' | 'error';
+  message: string;
+  scannedCount: number;
+  eligibleCount: number;
+  invitedUsernames: string[];
+  outreachedUsernames: string[];
+  skippedPremium: Array<{ username: string; nickname: string; followers: number; diamonds30d: number }>;
+  skippedRisk: Array<{ username: string; reason: string }>;
+  failedUsernames: Array<{ username: string; reason: string }>;
+  previewCandidates: RecruiterLeadCandidate[];
+  relationEntries: RecruiterRelationEntry[];
+  premiumRemainingCount: number | null;
+}
+
+function randomDelayMs(minMs: number, maxMs: number): number {
+  return Math.floor(minMs + Math.random() * Math.max(100, maxMs - minMs));
+}
+
+function parseNumericIndicator(obj: unknown): number {
+  if (!obj || typeof obj !== 'object') return 0;
+  const o = obj as Record<string, unknown>;
+  const dv = (o.DataValue as Record<string, unknown>) || o;
+  const raw = dv.Value ?? dv.value ?? 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function ingestLeadsResponse(
+  json: Record<string, unknown>,
+  map: Map<string, RecruiterLeadCandidate>
+) {
+  const data = (json.data as Record<string, unknown>) || json;
+  const baseMap = (data.HostBaseInfoMap as Record<string, Record<string, unknown>>) || {};
+  const list = Array.isArray(data.LeadList) ? (data.LeadList as Array<Record<string, unknown>>) : [];
+
+  for (const item of list) {
+    const baseInfo = (item.LeadBaseInfo as Record<string, unknown>) || {};
+    const hostId = String(baseInfo.LeadHostID || '');
+    const userObj = (hostId && baseMap[hostId]) || {};
+    const username = String(userObj.display_id || '')
+      .trim()
+      .replace(/^@/, '');
+    if (!username) continue;
+
+    const key = username.toLowerCase();
+    const coll = (baseInfo.LeadCollectionData as Record<string, unknown>) || {};
+    const authData = (item.LeadAuthData as Record<string, unknown>) || {};
+    const dailyData = (authData.LeadDailyData as Record<string, unknown>) || {};
+
+    const followers = Math.round(parseNumericIndicator(coll.Followers));
+    const likes = Math.round(parseNumericIndicator(coll.Likes));
+    const videos = Math.round(parseNumericIndicator(coll.Videos));
+    const diamonds30d = Math.round(parseNumericIndicator(dailyData.Diamonds30d));
+    const liveSessions30d = Math.round(parseNumericIndicator(dailyData.LiveTimes30d));
+    const liveDurationSec = parseNumericIndicator(dailyData.LiveDuration30d);
+    const liveHours30d =
+      liveDurationSec > 300 ? Math.round((liveDurationSec / 3600) * 100) / 100 : liveDurationSec;
+    const isApplied = Boolean(item.IsApplied);
+    const invType = Number(authData.InvitationType ?? 0);
+
+    const prev = map.get(key);
+    map.set(key, {
+      username: prev?.username || username,
+      userId: hostId || prev?.userId,
+      nickname: String(userObj.nickname || prev?.nickname || username),
+      isApplied: isApplied || Boolean(prev?.isApplied),
+      followers: Math.max(followers, prev?.followers ?? 0),
+      likes: Math.max(likes, prev?.likes ?? 0),
+      videos: Math.max(videos, prev?.videos ?? 0),
+      diamonds30d: Math.max(diamonds30d, prev?.diamonds30d ?? 0),
+      liveSessions30d: Math.max(liveSessions30d, prev?.liveSessions30d ?? 0),
+      liveHours30d: Math.max(liveHours30d, prev?.liveHours30d ?? 0),
+      canUseStandard: invType === 3 ? true : prev?.canUseStandard,
+      canUsePremiumOnly: invType === 6 ? true : prev?.canUsePremiumOnly,
+    });
+  }
+}
+
+async function ensureListViewOnScoutPage(page: Page) {
+  await page
+    .evaluate(() => {
+      // Turn off autoplay if toggle exists, and prefer compact table/list view if available
+      const buttons = Array.from(document.querySelectorAll('button, [role="radio"], [role="button"]'));
+      const listToggle = buttons.find((el) => {
+        const al = (el.getAttribute('aria-label') || el.getAttribute('data-id') || '').toLowerCase();
+        return al.includes('list') || al.includes('table');
+      });
+      if (listToggle) (listToggle as HTMLElement).click();
+    })
+    .catch(() => {});
+  await page.waitForTimeout(800);
+}
+
+async function searchCreatorOnScoutPage(page: Page, username: string) {
+  const input = page
+    .locator('input[placeholder*="Tên người dùng"], input[placeholder*="username" i]')
+    .first();
+  if ((await input.count()) === 0) return false;
+  await input.click({ force: true }).catch(() => {});
+  await input.fill('');
+  await page.waitForTimeout(200);
+  await input.fill(username);
+  await input.press('Enter').catch(() => {});
+  await page.waitForTimeout(2200);
+  return true;
+}
+
+async function closeAnyModal(page: Page) {
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(350);
+  }
+  await page
+    .evaluate(() => {
+      const closeBtns = Array.from(
+        document.querySelectorAll(
+          '.semi-modal-close, .semi-sidesheet-close, button[aria-label="close" i]'
+        )
+      );
+      closeBtns.forEach((b) => (b as HTMLElement).click());
+    })
+    .catch(() => {});
+  await page.waitForTimeout(400);
+}
+
+/**
+ * Executes Stage 2 (Formal 2-Year Standard Contract Invite for "Đã đăng ký" Applied leads — NO 6-letter InviteCode needed!)
+ * Strictly respects dryRun, Premium Invite lock (only Standard type 3), and CAPTCHA stop!
+ */
+async function processAppliedLeadFormalInvite(params: {
+  page: Page;
+  candidate: RecruiterLeadCandidate;
+  config: AutoRecruiterConfig;
+  dryRun: boolean;
+  latestBatchCheckRef: { data: Record<string, unknown> | null };
+}): Promise<{
+  outcome: 'invited' | 'skipped_premium' | 'skipped_risk' | 'auth_required' | 'failed';
+  reason: string;
+}> {
+  const { page, candidate, config, dryRun, latestBatchCheckRef } = params;
+  const authBefore = await detectAuthOrCaptcha(page);
+  if (authBefore) return { outcome: 'auth_required', reason: authBefore };
+
+  const searched = await searchCreatorOnScoutPage(page, candidate.username);
+  if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
+
+  // Open creator detail drawer ("Xem chi tiết" via "..." menu or clicking creator row)
+  let openedInviteWizard = false;
+
+  // Try clicking "..." menu on matching row -> "Xem chi tiết" -> "+ Mời"
+  const row = page
+    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
+    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+    .first();
+
+  if ((await row.count()) === 0) {
+    return { outcome: 'failed', reason: `Không thấy dòng @${candidate.username} sau khi tìm kiếm` };
+  }
+
+  // Click "..." or direct "Mời" button if present on row/card
+  const directInviteBtn = row.locator('button').filter({ hasText: /^\+?\s*Mời$/i }).first();
+  if ((await directInviteBtn.count()) > 0 && (await directInviteBtn.isVisible().catch(() => false))) {
+    latestBatchCheckRef.data = null;
+    await directInviteBtn.click({ force: true });
+    await page.waitForTimeout(2200);
+    openedInviteWizard = true;
+  } else {
+    // Open "..." menu -> "Xem chi tiết" -> "+ Mời"
+    const moreBtn = row.locator('button').filter({ hasText: /\.\.\.|⋯|⋮/ }).first();
+    if ((await moreBtn.count()) > 0) {
+      await moreBtn.click({ force: true });
+      await page.waitForTimeout(600);
+      const detailMenu = page
+        .locator('[role="menuitem"], .semi-dropdown-item, li')
+        .filter({ hasText: /Xem chi tiết/i })
+        .first();
+      if ((await detailMenu.count()) > 0) {
+        await detailMenu.click({ force: true });
+        await page.waitForTimeout(1600);
+      }
+    } else {
+      await row.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1500);
+    }
+
+    const drawerInviteBtn = page
+      .locator('.semi-sidesheet button, [role="dialog"] button')
+      .filter({ hasText: /^\+?\s*Mời$/i })
+      .first();
+    if ((await drawerInviteBtn.count()) > 0) {
+      latestBatchCheckRef.data = null;
+      await drawerInviteBtn.click({ force: true });
+      await page.waitForTimeout(2500);
+      openedInviteWizard = true;
+    }
+  }
+
+  if (!openedInviteWizard) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không mở được hộp thoại + Mời (ứng viên chưa ở trạng thái Đã đăng ký)' };
+  }
+
+  const authWiz = await detectAuthOrCaptcha(page);
+  if (authWiz) {
+    await closeAnyModal(page);
+    return { outcome: 'auth_required', reason: authWiz };
+  }
+
+  // HARD SECURITY VERIFICATION from live batch_check_anchor API!
+  const checkData = latestBatchCheckRef.data;
+  if (checkData) {
+    const anchorList = Array.isArray(checkData.AnchorList)
+      ? (checkData.AnchorList as Array<Record<string, unknown>>)
+      : [];
+    const entry = anchorList[0];
+    if (entry) {
+      const anchorStatus = Number(entry.AnchorStatus ?? 0);
+      const canUseTypes = Array.isArray(entry.CanUseInvitationType)
+        ? (entry.CanUseInvitationType as number[]).map(Number)
+        : [];
+      const hasBricRisk = Boolean(entry.HasBricRisk);
+      const withdraw15d = Number(entry.DirectWithdrawIn15DayCount180d ?? 0);
+
+      if (hasBricRisk || withdraw15d > 0) {
+        await closeAnyModal(page);
+        return {
+          outcome: 'skipped_risk',
+          reason: hasBricRisk ? 'TikTok gắn cờ rủi ro (HasBricRisk)' : `Từng rút đại lý trong 15 ngày (${withdraw15d})`,
+        };
+      }
+      if (config.onlyStandardInvites && !canUseTypes.includes(3)) {
+        await closeAnyModal(page);
+        if (canUseTypes.includes(6)) {
+          return { outcome: 'skipped_premium', reason: 'Yêu cầu Lời mời cao cấp (bảo vệ 7 vé Cao cấp)' };
+        }
+        return { outcome: 'failed', reason: `Không dùng được Lời mời thường (types=${JSON.stringify(canUseTypes)})` };
+      }
+      if (anchorStatus !== 0) {
+        await closeAnyModal(page);
+        return { outcome: 'failed', reason: `Ứng viên không sẵn sàng mời (AnchorStatus=${anchorStatus})` };
+      }
+    }
+  }
+
+  // Double-check visible table row inside Step 1 wizard strictly shows "Thông thường" (NEVER "Cao cấp"!)
+  const wizardText = await page.evaluate(() => document.body?.innerText || '');
+  if (config.onlyStandardInvites && /Loại lời mời[\s\S]{0,120}Cao cấp/i.test(wizardText) && !/Thông thường/i.test(wizardText)) {
+    await closeAnyModal(page);
+    return { outcome: 'skipped_premium', reason: 'Giao diện hiển thị Lời mời cao cấp — đã chặn an toàn' };
+  }
+
+  // Click row "Mời" button inside Step 1 table
+  const step1InviteBtn = page
+    .locator('table tbody tr button, [role="dialog"] table button')
+    .filter({ hasText: /^Mời$/i })
+    .first();
+  if ((await step1InviteBtn.count()) === 0) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không thấy nút Mời trên dòng Bước 1' };
+  }
+  await step1InviteBtn.click({ force: true });
+  await page.waitForTimeout(1400);
+
+  // Handle Trial LIVE Challenge modal ("Không đủ lịch sử phát lại" -> "Tiếp tục mời")
+  const continueTrialBtn = page.locator('button').filter({ hasText: /Tiếp tục mời/i }).first();
+  if ((await continueTrialBtn.count()) > 0 && (await continueTrialBtn.isVisible().catch(() => false))) {
+    if (!config.allowTrialLiveChallenge) {
+      await closeAnyModal(page);
+      return { outcome: 'failed', reason: 'Bỏ qua vì thiếu lịch sử phát lại (theo cấu hình)' };
+    }
+    await continueTrialBtn.click({ force: true });
+    await page.waitForTimeout(1600);
+  }
+
+  // Confirm we reached Step 2 ("Chỉnh sửa lời mời") and there is NO required InviteCode!
+  const inviteCodeRequired = await page.locator('input#InviteCode[aria-required="true"]').count();
+  if (inviteCodeRequired > 0) {
+    await closeAnyModal(page);
+    return {
+      outcome: 'failed',
+      reason: 'TikTok yêu cầu Mã lời mời 6 chữ cái — cần ứng viên bấm thẻ Đăng ký trước',
+    };
+  }
+
+  // 1. Fill SignStartTime (today UTC+0 date gridcell: title="YYYY-MM-DD")
+  const nowUtc = new Date();
+  const utcDateTitle = `${nowUtc.getUTCFullYear()}-${String(nowUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(nowUtc.getUTCDate()).padStart(2, '0')}`;
+  const startCombo = page
+    .locator('.semi-form-field[x-field-id="SignStartTime"] [role="combobox"], .semi-form-field[x-field-id="SignStartTime"] input')
+    .first();
+  if ((await startCombo.count()) === 0) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không tìm thấy ô Ngày bắt đầu hợp đồng (SignStartTime)' };
+  }
+  await startCombo.click({ force: true });
+  await page.waitForTimeout(600);
+  const todayCell = page.locator(`[role="gridcell"][title="${utcDateTitle}"]`).first();
+  if ((await todayCell.count()) > 0) {
+    await todayCell.click({ force: true });
+  } else {
+    // Fallback: click first enabled today/current day cell in Semi DatePicker
+    const fallbackToday = page.locator('.semi-datepicker-day-today, [role="gridcell"][aria-current="date"]').first();
+    if ((await fallbackToday.count()) > 0) {
+      await fallbackToday.click({ force: true });
+    }
+  }
+  await page.waitForTimeout(700);
+
+  // 2. Select LeaseTime ("1 năm" | "2 năm" | "3 năm") — defaults to "2 năm"
+  const leaseLabel = `${config.contractYears} năm`;
+  const leaseCombo = page.locator('#LeaseTime[role="combobox"], .semi-form-field[x-field-id="LeaseTime"] .semi-select').first();
+  await leaseCombo.click({ force: true });
+  await page.waitForTimeout(600);
+  const leaseOption = page
+    .locator('.semi-select-option, [role="option"]')
+    .filter({ hasText: new RegExp(`^\\s*${leaseLabel}\\s*$`, 'i') })
+    .first();
+  if ((await leaseOption.count()) === 0) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: `Không tìm thấy tùy chọn thời hạn "${leaseLabel}"` };
+  }
+  await leaseOption.click({ force: true });
+  await page.waitForTimeout(600);
+
+  // 3. Optional Language ("Tiếng Việt") — filterable select
+  if (config.language) {
+    const langCombo = page.locator('#FirstLanguageLabel[role="combobox"]').first();
+    if ((await langCombo.count()) > 0) {
+      await langCombo.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(400);
+      const langInput = langCombo.locator('input').first();
+      if ((await langInput.count()) > 0) {
+        await langInput.fill(config.language).catch(() => {});
+        await page.waitForTimeout(400);
+      }
+      const langOpt = page
+        .locator('.semi-select-option, [role="option"]')
+        .filter({ hasText: new RegExp(`^\\s*${config.language}\\s*$`, 'i') })
+        .first();
+      if ((await langOpt.count()) > 0) {
+        await langOpt.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(300);
+      }
+    }
+  }
+
+  // Keep ONLY default Dịch vụ cơ bản & DO NOT tick Thanh toán hằng tháng!
+  // 4. Click "Xem trước" (button[data-id="invite-host-preview"])
+  const previewBtn = page.locator('button[data-id="invite-host-preview"]').first();
+  if ((await previewBtn.count()) === 0) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không tìm thấy nút Xem trước' };
+  }
+  await previewBtn.click({ force: true });
+  await page.waitForTimeout(1600);
+
+  // 5. Verify Step 3 Preview & final Submit button (button[data-id="invite-host-invite"])
+  const finalSubmitBtn = page.locator('button[data-id="invite-host-invite"]').first();
+  if ((await finalSubmitBtn.count()) === 0 || (await finalSubmitBtn.isDisabled().catch(() => true))) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không sang được bước Xem trước hoặc nút Mời bị khóa' };
+  }
+
+  if (dryRun) {
+    await closeAnyModal(page);
+    return {
+      outcome: 'invited',
+      reason: `DRY-RUN OK: Đã xác minh tới nút Gửi lời mời (HĐ ${leaseLabel} · Lời mời thường)`,
+    };
+  }
+
+  // LIVE SEND: Click final official "Mời" button!
+  await finalSubmitBtn.click({ force: true });
+  await page.waitForTimeout(2500);
+
+  const authAfter = await detectAuthOrCaptcha(page);
+  if (authAfter) {
+    await closeAnyModal(page);
+    return { outcome: 'auth_required', reason: authAfter };
+  }
+
+  await closeAnyModal(page);
+  return {
+    outcome: 'invited',
+    reason: `Đã gửi Lời mời thông thường (HĐ ${leaseLabel}) thành công`,
+  };
+}
+
+/**
+ * Executes Stage 1 (Send polite intro + official "Đăng ký gia nhập Đại lý" Registration Card via Backstage IM)
+ * for filtered Discovery leads ("Khám phá nhà sáng tạo").
+ */
+async function processDiscoveryLeadOutreach(params: {
+  context: BrowserContext;
+  page: Page;
+  candidate: RecruiterLeadCandidate;
+  config: AutoRecruiterConfig;
+  dryRun: boolean;
+}): Promise<{ outcome: 'outreached' | 'skipped_existing_chat' | 'auth_required' | 'failed'; reason: string }> {
+  const { context, page, candidate, config, dryRun } = params;
+  const authBefore = await detectAuthOrCaptcha(page);
+  if (authBefore) return { outcome: 'auth_required', reason: authBefore };
+
+  const searched = await searchCreatorOnScoutPage(page, candidate.username);
+  if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
+
+  const row = page
+    .locator('tr.semi-table-row, [class*="lead-card" i], [class*="creator-card" i]')
+    .filter({ hasText: new RegExp(candidate.username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') })
+    .first();
+
+  if ((await row.count()) === 0) {
+    return { outcome: 'failed', reason: `Không thấy @${candidate.username} trên danh sách` };
+  }
+
+  // Find "Trò chuyện" button on the row (or inside "Xem chi tiết")
+  let chatBtn = row.locator('button').filter({ hasText: /Trò chuyện/i }).first();
+  if ((await chatBtn.count()) === 0) {
+    await row.click({ force: true }).catch(() => {});
+    await page.waitForTimeout(1200);
+    chatBtn = page.locator('.semi-sidesheet button, [role="dialog"] button').filter({ hasText: /Trò chuyện/i }).first();
+  }
+  if ((await chatBtn.count()) === 0) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không tìm thấy nút Trò chuyện' };
+  }
+
+  // Click "Trò chuyện" and capture newly opened IM tab
+  const [imPage] = await Promise.all([
+    context.waitForEvent('page', { timeout: 15_000 }).catch(() => null),
+    chatBtn.click({ force: true }),
+  ]);
+
+  if (!imPage) {
+    await closeAnyModal(page);
+    return { outcome: 'failed', reason: 'Không mở được tab Tin nhắn tức thì (IM)' };
+  }
+
+  try {
+    await imPage.waitForLoadState('domcontentloaded', { timeout: 25_000 }).catch(() => {});
+    await imPage.waitForTimeout(3500);
+
+    const authIm = await detectAuthOrCaptcha(imPage);
+    if (authIm) return { outcome: 'auth_required', reason: authIm };
+
+    const textarea = imPage
+      .locator(
+        'textarea.semi-input-textarea, .im-input-input-wrapper textarea'
+      )
+      .first();
+    const cardTrigger = imPage
+      .locator('div[data-id="backstage_IM_input_extension_invitation_card"]')
+      .first();
+
+    if ((await textarea.count()) === 0 || (await cardTrigger.count()) === 0) {
+      return { outcome: 'failed', reason: 'Không tải được khung chat IM hoặc nút Liên kết mời' };
+    }
+
+    // Safety dedup: check if this conversation already contains an outgoing Registration Card!
+    const alreadySentCard = await imPage
+      .evaluate(() => {
+        const body = document.body?.innerText || '';
+        return body.includes('Đăng ký gia nhập Đại lý') && body.includes('SA MEDIA');
+      })
+      .catch(() => false);
+    if (alreadySentCard) {
+      return { outcome: 'skipped_existing_chat', reason: 'Đã từng gửi thẻ đăng ký trong khung chat IM trước đó' };
+    }
+
+    if (dryRun) {
+      return {
+        outcome: 'outreached',
+        reason: 'DRY-RUN OK: Khung chat IM & thẻ Đăng ký gia nhập Đại lý sẵn sàng (chưa gửi thật)',
+      };
+    }
+
+    // 1. Send polite intro message
+    const introMsg = (config.outreachMessageTemplate || '').trim();
+    if (introMsg) {
+      await textarea.click({ force: true });
+      await textarea.fill(introMsg);
+      await imPage.waitForTimeout(500);
+      const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
+      if ((await sendBtn.count()) > 0 && !(await sendBtn.isDisabled().catch(() => true))) {
+        await sendBtn.click({ force: true });
+        await imPage.waitForTimeout(1800);
+      }
+    }
+
+    // 2. Open "Liên kết mời" popover and click official "Đăng ký gia nhập Đại lý" card
+    await cardTrigger.click({ force: true });
+    await imPage.waitForTimeout(900);
+    const regCard = imPage
+      .locator(
+        'div[data-id="backstage_IM_input_sendlink_pm_mt_agencyTTBA_applytojoin_applied"], .im-input-extension-card-item'
+      )
+      .filter({ hasText: /Đăng ký gia nhập Đại lý/i })
+      .first();
+    if ((await regCard.count()) === 0) {
+      return { outcome: 'failed', reason: 'Không tìm thấy thẻ "Đăng ký gia nhập Đại lý" trong mục Liên kết mời' };
+    }
+    await regCard.click({ force: true });
+    await imPage.waitForTimeout(2200);
+
+    const authAfter = await detectAuthOrCaptcha(imPage);
+    if (authAfter) return { outcome: 'auth_required', reason: authAfter };
+
+    return {
+      outcome: 'outreached',
+      reason: 'Đã nhắn lời chào & gửi thẻ "Đăng ký gia nhập Đại lý" qua IM thành công',
+    };
+  } finally {
+    await imPage.close().catch(() => {});
+    await closeAnyModal(page);
+  }
+}
+
+export async function runAutoRecruiterWorker(params: {
+  rootDir: string;
+  backstageConfig: BackstageSyncConfig;
+  recruiterConfig: AutoRecruiterConfig;
+  recruiterState: AutoRecruiterState;
+  dryRun: boolean;
+}): Promise<RecruiterWorkerOutcome> {
+  const { rootDir, backstageConfig, recruiterConfig, recruiterState, dryRun } = params;
+
+  const emptyOutcome = (
+    status: RecruiterWorkerOutcome['status'],
+    message: string
+  ): RecruiterWorkerOutcome => ({
+    status,
+    message,
+    scannedCount: 0,
+    eligibleCount: 0,
+    invitedUsernames: [],
+    outreachedUsernames: [],
+    skippedPremium: [],
+    skippedRisk: [],
+    failedUsernames: [],
+    previewCandidates: [],
+    relationEntries: [],
+    premiumRemainingCount: recruiterState.premiumRemainingCount,
+  });
+
+  const profileDir = resolveProfilePath(rootDir, backstageConfig);
+  if (!hasSavedChromeProfile(rootDir, backstageConfig)) {
+    return emptyOutcome(
+      'auth_required',
+      'Chưa có hồ sơ Chrome đã đăng nhập Backstage trên VPS. Hãy chạy DANG_NHAP_BACKSTAGE_1_LAN.bat trước!'
+    );
+  }
+
+  let context: BrowserContext | null = null;
+  try {
+    context = await launchInstalledChromeContext(profileDir, Boolean(backstageConfig.headless));
+    const page = context.pages()[0] ?? (await context.newPage());
+
+    const leadMap = new Map<string, RecruiterLeadCandidate>();
+    const latestBatchCheckRef: { data: Record<string, unknown> | null } = { data: null };
+    let premiumRemainingCount: number | null = recruiterState.premiumRemainingCount;
+
+    page.on('response', async (res) => {
+      try {
+        const url = res.url();
+        if (res.status() !== 200) return;
+        if (url.includes('/host_recruitment/lead/get_leads_v2')) {
+          const json = (await res.json()) as Record<string, unknown>;
+          ingestLeadsResponse(json, leadMap);
+        } else if (url.includes('/union_invite/batch_check_anchor')) {
+          const json = (await res.json()) as { data?: Record<string, unknown> };
+          latestBatchCheckRef.data = json.data || (json as unknown as Record<string, unknown>);
+        } else if (url.includes('/quota/get_broker_remain_quota')) {
+          const json = (await res.json()) as {
+            List?: Array<{ QuotaType?: number; Remain?: string | number }>;
+            data?: { List?: Array<{ QuotaType?: number; Remain?: string | number }> };
+          };
+          const list = json.List ?? json.data?.List ?? [];
+          const prem = list.find((q) => Number(q.QuotaType) === 6);
+          if (prem && prem.Remain !== undefined) {
+            const n = parseInt(String(prem.Remain), 10);
+            if (Number.isFinite(n)) premiumRemainingCount = n;
+          }
+        }
+      } catch {
+        // ignore non-json responses
+      }
+    });
+
+    // 1. Open Scout Creators ("Chiêu mộ nhà sáng tạo")
+    await page.goto('https://live-backstage.tiktok.com/portal/anchor/scout-creators', {
+      waitUntil: 'domcontentloaded',
+      timeout: 45_000,
+    });
+    await page.waitForTimeout(4500);
+
+    const auth1 = await detectAuthOrCaptcha(page);
+    if (auth1) return emptyOutcome('auth_required', auth1);
+
+    await ensureListViewOnScoutPage(page);
+
+    // Click "Đã sở hữu" tab to capture any Applied ("Đã đăng ký") leads first!
+    const ownedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã sở hữu/i }).first();
+    if ((await ownedTab.count()) > 0) {
+      await ownedTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(2200);
+    }
+
+    // Click "Đã liên hệ" tab too (creators who registered via QR/IM link move here with tag "Đã đăng ký"!)
+    const contactedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Đã liên hệ/i }).first();
+    if ((await contactedTab.count()) > 0) {
+      await contactedTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(2200);
+    }
+
+    // Return to "Cần đánh giá" -> "Chưa chỉ định" and paginate first 3 pages (~30 freshest leads)
+    const reviewTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Cần đánh giá/i }).first();
+    if ((await reviewTab.count()) > 0) {
+      await reviewTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1800);
+    }
+    const unassignedTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
+    if ((await unassignedTab.count()) > 0) {
+      await unassignedTab.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(2200);
+    }
+    for (let p = 2; p <= 3; p++) {
+      const nextPg = page.locator(`li[aria-label="Page ${p}"]`).first();
+      if ((await nextPg.count()) === 0) break;
+      await nextPg.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1600);
+    }
+    // Go back to Page 1 cleanly
+    const pg1 = page.locator('li[aria-label="Page 1"]').first();
+    if ((await pg1.count()) > 0) {
+      await pg1.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+
+    const allLeads = rankRecruiterCandidates(
+      Array.from(leadMap.values()),
+      recruiterConfig.prioritizeAppliedLeads
+    );
+
+    // Filter leads deterministically via recruiterEngine
+    const toInviteStage2: RecruiterLeadCandidate[] = [];
+    const toOutreachStage1: RecruiterLeadCandidate[] = [];
+    const skippedPremium: Array<{ username: string; nickname: string; followers: number; diamonds30d: number }> = [];
+    const skippedRisk: Array<{ username: string; reason: string }> = [];
+
+    for (const lead of allLeads) {
+      const ev = evaluateCandidateForAutoInvite(lead, recruiterConfig, recruiterState);
+      if (ev.action === 'invite') {
+        toInviteStage2.push(lead);
+      } else if (ev.action === 'outreach') {
+        toOutreachStage1.push(lead);
+      } else if (ev.skipCode === 'skipped_premium') {
+        skippedPremium.push({
+          username: lead.username,
+          nickname: lead.nickname || lead.username,
+          followers: lead.followers,
+          diamonds30d: lead.diamonds30d,
+        });
+      } else if (ev.skipCode === 'skipped_risk') {
+        skippedRisk.push({ username: lead.username, reason: ev.reason });
+      }
+    }
+
+    const inviteBudget = Math.max(
+      0,
+      Math.min(
+        recruiterConfig.maxInvitesPerRun,
+        recruiterConfig.maxInvitesPerDay - recruiterState.sentTodayCount
+      )
+    );
+    const outreachBudget = recruiterConfig.outreachDiscoveryEnabled
+      ? Math.max(
+          0,
+          Math.min(
+            recruiterConfig.maxOutreachPerRun,
+            recruiterConfig.maxOutreachPerDay - recruiterState.outreachedTodayCount
+          )
+        )
+      : 0;
+
+    const invitedUsernames: string[] = [];
+    const outreachedUsernames: string[] = [];
+    const failedUsernames: Array<{ username: string; reason: string }> = [];
+
+    // 2. Execute Stage 2 FIRST (Applied "Đã đăng ký" leads -> Formal 2-Year Standard Invite!)
+    for (const candidate of toInviteStage2.slice(0, inviteBudget)) {
+      // Ensure we search across Đã sở hữu / Đã liên hệ / Cần đánh giá
+      const res = await processAppliedLeadFormalInvite({
+        page,
+        candidate,
+        config: recruiterConfig,
+        dryRun,
+        latestBatchCheckRef,
+      });
+
+      if (res.outcome === 'auth_required') {
+        return {
+          status: 'auth_required',
+          message: res.reason,
+          scannedCount: allLeads.length,
+          eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+          invitedUsernames,
+          outreachedUsernames,
+          skippedPremium,
+          skippedRisk,
+          failedUsernames,
+          previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 10)],
+          relationEntries: [],
+          premiumRemainingCount,
+        };
+      }
+      if (res.outcome === 'invited') {
+        invitedUsernames.push(candidate.username);
+      } else if (res.outcome === 'skipped_premium') {
+        skippedPremium.push({
+          username: candidate.username,
+          nickname: candidate.nickname || candidate.username,
+          followers: candidate.followers,
+          diamonds30d: candidate.diamonds30d,
+        });
+      } else if (res.outcome === 'skipped_risk') {
+        skippedRisk.push({ username: candidate.username, reason: res.reason });
+      } else {
+        failedUsernames.push({ username: candidate.username, reason: res.reason });
+      }
+
+      if (!dryRun && invitedUsernames.length < inviteBudget) {
+        await page.waitForTimeout(randomDelayMs(18_000, 32_000));
+      }
+    }
+
+    // 3. Execute Stage 1 (Discovery leads -> Polite IM + Official "Đăng ký gia nhập Đại lý" card!)
+    if (outreachBudget > 0 && toOutreachStage1.length > 0) {
+      // Make sure we are back on "Chưa chỉ định" tab for discovery leads
+      const uTab = page.locator('[role="tab"], .semi-tabs-tab, button').filter({ hasText: /Chưa chỉ định/i }).first();
+      if ((await uTab.count()) > 0) {
+        await uTab.click({ force: true }).catch(() => {});
+        await page.waitForTimeout(1500);
+      }
+
+      // In dryRun, cap live IM tab opens to 1 verification probe so dry-run stays super fast (<25s),
+      // while reporting ALL filtered candidates in outreachedUsernames preview!
+      const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
+      let verifiedDryRunIm = false;
+
+      for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
+        const candidate = toOutreachStage1[i];
+        if (dryRun && i >= liveCap && verifiedDryRunIm) {
+          outreachedUsernames.push(candidate.username);
+          continue;
+        }
+        const res = await processDiscoveryLeadOutreach({
+          context,
+          page,
+          candidate,
+          config: recruiterConfig,
+          dryRun,
+        });
+        if (res.outcome === 'auth_required') {
+          return {
+            status: 'auth_required',
+            message: res.reason,
+            scannedCount: allLeads.length,
+            eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+            invitedUsernames,
+            outreachedUsernames,
+            skippedPremium,
+            skippedRisk,
+            failedUsernames,
+            previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 10)],
+            relationEntries: [],
+            premiumRemainingCount,
+          };
+        }
+        if (res.outcome === 'outreached') {
+          verifiedDryRunIm = true;
+          outreachedUsernames.push(candidate.username);
+        } else if (res.outcome === 'skipped_existing_chat') {
+          failedUsernames.push({ username: candidate.username, reason: res.reason });
+        } else {
+          failedUsernames.push({ username: candidate.username, reason: res.reason });
+        }
+
+        if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
+          await page.waitForTimeout(randomDelayMs(22_000, 38_000));
+        }
+      }
+    }
+
+    // 4. Lightweight scan of /portal/anchor/relation ("Đã mời", page 1) to track newly accepted & trial-stuck!
+    const relationEntries: RecruiterRelationEntry[] = [];
+    try {
+      await page.goto('https://live-backstage.tiktok.com/portal/anchor/relation', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      });
+      await page.waitForTimeout(3000);
+      const rows = await page.evaluate(() => {
+        const trs = Array.from(
+          document.querySelectorAll('table[role="grid"].semi-table tbody tr.semi-table-row')
+        );
+        return trs.map((tr) =>
+          Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim())
+        );
+      });
+      for (const cells of rows) {
+        if (cells.length < 5) continue;
+        const uname = (cells[0] || cells[1] || '').split(/\r?\n/)[0].trim().replace(/^@/, '');
+        if (!uname) continue;
+        const statusCell = cells.find((c) =>
+          /do đại lý quản lý|thử thách chưa hoàn thành|đã từ chối|hết hạn|đang chờ/i.test(c)
+        );
+        if (!statusCell) continue;
+        relationEntries.push({
+          username: uname,
+          status: statusCell.split(/\r?\n/)[0].trim(),
+          detail: statusCell.replace(/\r?\n/g, ' · ').trim(),
+          invitedAt: (cells[4] || '').split(/\r?\n/)[0].trim(),
+        });
+      }
+    } catch {
+      // non-fatal relation scan error
+    }
+
+    const summaryText = dryRun
+      ? `Chạy thử thành công: quét ${allLeads.length} hồ sơ → sẵn sàng mời chính thức ${invitedUsernames.length} bạn Đã đăng ký & gửi thẻ đăng ký ${outreachedUsernames.length} bạn Khám phá (chưa gửi thật).`
+      : `Hoàn tất đợt tuyển dụng: đã gửi ${invitedUsernames.length} Lời mời HĐ ${recruiterConfig.contractYears} năm & ${outreachedUsernames.length} thẻ Đăng ký qua IM (quét ${allLeads.length} hồ sơ, giữ lại ${skippedPremium.length} ứng viên Cao cấp).`;
+
+    return {
+      status: 'ok',
+      message: summaryText,
+      scannedCount: allLeads.length,
+      eligibleCount: toInviteStage2.length + toOutreachStage1.length,
+      invitedUsernames,
+      outreachedUsernames,
+      skippedPremium,
+      skippedRisk,
+      failedUsernames,
+      previewCandidates: [...toInviteStage2.slice(0, 10), ...toOutreachStage1.slice(0, 15)],
+      relationEntries,
+      premiumRemainingCount,
+    };
+  } catch (err) {
+    return emptyOutcome(
+      'error',
+      `Lỗi tiến trình Tự động mời nhà sáng tạo: ${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+  }
+}
