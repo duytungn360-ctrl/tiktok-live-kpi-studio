@@ -174,10 +174,12 @@ async function readVisibleSemiTableWithHeaders(page: Page): Promise<{
     const table = document.querySelector('table[role="grid"].semi-table');
     if (!table) return { headers: [], rows: [] };
     const headers = Array.from(table.querySelectorAll('thead th')).map((th) =>
-      (th.innerText || '').trim().toLowerCase()
+      ((th as HTMLElement).innerText || th.textContent || '').trim().toLowerCase()
     );
     const rows = Array.from(table.querySelectorAll('tbody tr.semi-table-row')).map((tr) =>
-      Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim())
+      Array.from(tr.querySelectorAll('td')).map((td) =>
+        ((td as HTMLElement).innerText || td.textContent || '').trim()
+      )
     );
     return { headers, rows };
   });

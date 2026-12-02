@@ -990,9 +990,11 @@ let zaloSchedulerBusy = false;
 let autoSyncAttemptDate = '';
 let autoSyncFailCountToday = 0;
 let lastAutoSyncAttemptTs = 0;
+let lastZaloMorningAttemptTs = 0;
 let lastEveningSyncDate = '';
 let eveningReminderAttemptDate = '';
 let eveningReminderFailCountToday = 0;
+let lastEveningReminderAttemptTs = 0;
 
 function parseTimeToMinutes(hhmm: string): number {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '08:00').trim());
@@ -1035,8 +1037,11 @@ async function runZaloSchedulerTick() {
       const inZaloWindow =
         vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
       const waitForSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2;
+      const retryCooldownReady =
+        zState.failedAttemptsToday === 0 || Date.now() - lastZaloMorningAttemptTs >= 3 * 60_000;
 
-      if (inZaloWindow && zState.failedAttemptsToday < 3 && !waitForSync) {
+      if (inZaloWindow && zState.failedAttemptsToday < 5 && !waitForSync && retryCooldownReady) {
+        lastZaloMorningAttemptTs = Date.now();
         console.log(
           `[KPI SCHEDULER] ⏰ Đúng lịch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) — Đang gửi báo cáo KPI vào nhóm Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
         );
@@ -1051,7 +1056,7 @@ async function runZaloSchedulerTick() {
         } else {
           zState.failedAttemptsToday += 1;
           console.warn(
-            `[KPI SCHEDULER] ⚠️ Lần thử ${zState.failedAttemptsToday}/3 thất bại: ${log.statusMessage}`
+            `[KPI SCHEDULER] ⚠️ Lần thử ${zState.failedAttemptsToday}/5 thất bại (sẽ thử lại sau 3 phút): ${log.statusMessage}`
           );
         }
         saveZaloState(zState);
@@ -1074,8 +1079,12 @@ async function runZaloSchedulerTick() {
         vnNow.minutesSinceMidnight >= eveMin && vnNow.minutesSinceMidnight < eveMin + 60;
       // Wait up to 2 mins if the 18:50 sprint Backstage refresh is finishing right at 19:00
       const waitForSprintSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < eveMin + 2;
+      const eveCooldownReady =
+        eveningReminderFailCountToday === 0 ||
+        Date.now() - lastEveningReminderAttemptTs >= 3 * 60_000;
 
-      if (inEveWindow && !waitForSprintSync) {
+      if (inEveWindow && !waitForSprintSync && eveCooldownReady) {
+        lastEveningReminderAttemptTs = Date.now();
         console.log(
           `[KPI SCHEDULER] 📺 Đúng lịch ${zCfg.eveningLiveReminderTime || '19:00'} VN (${vnNow.displayDate}) — Đang gửi tin Nhắc Idol cần lên LIVE tối nay...`
         );
@@ -1177,7 +1186,8 @@ async function runChromeSchedulerTick() {
     }
 
     // 1b. Last 5 Days Sprint Refresh — 18:50 VN Backstage sync right before the 19:00 Evening LIVE reminder!
-    const daysInVnMonth = new Date(Date.UTC(vnNow.year, vnNow.month, 0)).getUTCDate();
+    const [vnY, vnM] = vnNow.monthKey.split('-').map(Number);
+    const daysInVnMonth = new Date(Date.UTC(vnY || 2026, vnM || 1, 0)).getUTCDate();
     const isLast5SprintDays = daysInVnMonth - vnNow.dayOfMonth <= 4;
     if (
       bsCfg.autoSyncEnabled &&

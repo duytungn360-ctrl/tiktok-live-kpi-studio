@@ -3105,10 +3105,12 @@ async function readVisibleSemiTableWithHeaders(page) {
     const table = document.querySelector('table[role="grid"].semi-table');
     if (!table) return { headers: [], rows: [] };
     const headers = Array.from(table.querySelectorAll("thead th")).map(
-      (th) => (th.innerText || "").trim().toLowerCase()
+      (th) => (th.innerText || th.textContent || "").trim().toLowerCase()
     );
     const rows = Array.from(table.querySelectorAll("tbody tr.semi-table-row")).map(
-      (tr) => Array.from(tr.querySelectorAll("td")).map((td) => (td.innerText || "").trim())
+      (tr) => Array.from(tr.querySelectorAll("td")).map(
+        (td) => (td.innerText || td.textContent || "").trim()
+      )
     );
     return { headers, rows };
   });
@@ -5472,9 +5474,11 @@ var zaloSchedulerBusy = false;
 var autoSyncAttemptDate = "";
 var autoSyncFailCountToday = 0;
 var lastAutoSyncAttemptTs = 0;
+var lastZaloMorningAttemptTs = 0;
 var lastEveningSyncDate = "";
 var eveningReminderAttemptDate = "";
 var eveningReminderFailCountToday = 0;
+var lastEveningReminderAttemptTs = 0;
 function parseTimeToMinutes(hhmm) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "08:00").trim());
   if (!m) return 8 * 60;
@@ -5507,7 +5511,9 @@ async function runZaloSchedulerTick() {
       const targetMin = parseTimeToMinutes(zCfg.scheduleTime);
       const inZaloWindow = vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 60;
       const waitForSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < targetMin + 2;
-      if (inZaloWindow && zState.failedAttemptsToday < 3 && !waitForSync) {
+      const retryCooldownReady = zState.failedAttemptsToday === 0 || Date.now() - lastZaloMorningAttemptTs >= 3 * 6e4;
+      if (inZaloWindow && zState.failedAttemptsToday < 5 && !waitForSync && retryCooldownReady) {
+        lastZaloMorningAttemptTs = Date.now();
         console.log(
           `[KPI SCHEDULER] \u23F0 \u0110\xFAng l\u1ECBch ${zCfg.scheduleTime} VN (${vnNow.displayDate} ${vnNow.fullTimeStr}) \u2014 \u0110ang g\u1EEDi b\xE1o c\xE1o KPI v\xE0o nh\xF3m Zalo "${zCfg.targetGroupName || zCfg.targetGroupId}"...`
         );
@@ -5521,7 +5527,7 @@ async function runZaloSchedulerTick() {
         } else {
           zState.failedAttemptsToday += 1;
           console.warn(
-            `[KPI SCHEDULER] \u26A0\uFE0F L\u1EA7n th\u1EED ${zState.failedAttemptsToday}/3 th\u1EA5t b\u1EA1i: ${log.statusMessage}`
+            `[KPI SCHEDULER] \u26A0\uFE0F L\u1EA7n th\u1EED ${zState.failedAttemptsToday}/5 th\u1EA5t b\u1EA1i (s\u1EBD th\u1EED l\u1EA1i sau 3 ph\xFAt): ${log.statusMessage}`
           );
         }
         saveZaloState(zState);
@@ -5535,7 +5541,9 @@ async function runZaloSchedulerTick() {
       const eveMin = parseTimeToMinutes(zCfg.eveningLiveReminderTime || "19:00");
       const inEveWindow = vnNow.minutesSinceMidnight >= eveMin && vnNow.minutesSinceMidnight < eveMin + 60;
       const waitForSprintSync = backstageSyncInProgress && vnNow.minutesSinceMidnight < eveMin + 2;
-      if (inEveWindow && !waitForSprintSync) {
+      const eveCooldownReady = eveningReminderFailCountToday === 0 || Date.now() - lastEveningReminderAttemptTs >= 3 * 6e4;
+      if (inEveWindow && !waitForSprintSync && eveCooldownReady) {
+        lastEveningReminderAttemptTs = Date.now();
         console.log(
           `[KPI SCHEDULER] \u{1F4FA} \u0110\xFAng l\u1ECBch ${zCfg.eveningLiveReminderTime || "19:00"} VN (${vnNow.displayDate}) \u2014 \u0110ang g\u1EEDi tin Nh\u1EAFc Idol c\u1EA7n l\xEAn LIVE t\u1ED1i nay...`
         );
@@ -5622,7 +5630,8 @@ async function runChromeSchedulerTick() {
         }
       }
     }
-    const daysInVnMonth = new Date(Date.UTC(vnNow.year, vnNow.month, 0)).getUTCDate();
+    const [vnY, vnM] = vnNow.monthKey.split("-").map(Number);
+    const daysInVnMonth = new Date(Date.UTC(vnY || 2026, vnM || 1, 0)).getUTCDate();
     const isLast5SprintDays = daysInVnMonth - vnNow.dayOfMonth <= 4;
     if (bsCfg.autoSyncEnabled && isLast5SprintDays && lastEveningSyncDate !== vnNow.dateStr && vnNow.minutesSinceMidnight >= 18 * 60 + 45 && vnNow.minutesSinceMidnight < 19 * 60 && !backstageSyncInProgress) {
       lastEveningSyncDate = vnNow.dateStr;
