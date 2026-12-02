@@ -27,7 +27,7 @@ export interface GeneratedWatchdogAlert {
 
 export function getDefaultWatchdogConfig(): BackstageWatchdogConfig {
   return {
-    enabled: false,
+    enabled: true,
     intervalMinutes: 60,
     quietHoursStart: '00:00',
     quietHoursEnd: '07:00',

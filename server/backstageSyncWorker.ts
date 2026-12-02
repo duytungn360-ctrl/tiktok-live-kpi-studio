@@ -153,6 +153,28 @@ export async function detectAuthOrCaptcha(page: Page): Promise<string | null> {
   return null;
 }
 
+/**
+ * Checks session auth cleanly:
+ * - If CAPTCHA is detected: STOP IMMEDIATELY (never wait out or bypass CAPTCHA!).
+ * - If a transient login redirect occurs on cold Chrome open (before TikTok SSO cookie settles),
+ *   perform 1 polite soft navigation to targetUrl to let existing browser cookies complete SSO.
+ */
+export async function verifySessionWithSoftReload(
+  page: Page,
+  targetUrl: string
+): Promise<string | null> {
+  const firstCheck = await detectAuthOrCaptcha(page);
+  if (!firstCheck) return null;
+  if (/captcha|xác minh/i.test(firstCheck)) {
+    return firstCheck;
+  }
+  // 1 gentle reload to let saved persistent cookies finish TikTok SSO redirect
+  await page.waitForTimeout(3000);
+  await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  await page.waitForTimeout(4500);
+  return detectAuthOrCaptcha(page);
+}
+
 async function dismissBackstageOverlays(page: Page) {
   await page
     .evaluate(() => {
@@ -410,8 +432,8 @@ export async function runBackstageAutoSync(
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await page.waitForTimeout(5000);
 
-    // 1. Strict Auth / CAPTCHA check — NEVER bypass!
-    const authIssue = await detectAuthOrCaptcha(page);
+    // 1. Strict Auth / CAPTCHA check — NEVER bypass! (1 soft cookie reload only on cold SSO bounce)
+    const authIssue = await verifySessionWithSoftReload(page, targetUrl);
     if (authIssue) {
       return { status: 'auth_required', message: authIssue };
     }
@@ -896,7 +918,7 @@ export async function runBackstageWatchdogScan(
     await page.goto(violationUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await page.waitForTimeout(4500);
 
-    const authIssue = await detectAuthOrCaptcha(page);
+    const authIssue = await verifySessionWithSoftReload(page, violationUrl);
     if (authIssue) {
       return { status: 'auth_required', message: authIssue };
     }

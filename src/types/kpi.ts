@@ -214,6 +214,7 @@ export interface DailySeriesPoint {
 
 export interface ZaloReportConfig {
   enabled: boolean;
+  explicitlyDisabled?: boolean;
   scheduleTime: string; // HH:MM in Asia/Ho_Chi_Minh (default "08:00")
   timezone: string; // "Asia/Ho_Chi_Minh"
   zaloGatewayUrl: string; // Default "http://127.0.0.1:5055"
@@ -317,6 +318,7 @@ export interface BackstageSyncPayload {
 
 export interface BackstageSyncConfig {
   autoSyncEnabled: boolean;
+  explicitlyDisabled?: boolean;
   syncTime: string; // Default "07:45" (HH:MM Asia/Ho_Chi_Minh)
   backstageUrl: string; // Default "https://live-backstage.tiktok.com/portal/revenue/task"
   alertZaloOnAuthRequired: boolean;
@@ -375,6 +377,7 @@ export interface BackstageViolationItem {
 
 export interface BackstageWatchdogConfig {
   enabled: boolean;
+  explicitlyDisabled?: boolean;
   intervalMinutes: number; // default 60
   quietHoursStart: string; // default "00:00"
   quietHoursEnd: string; // default "07:00"

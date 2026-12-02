@@ -495,6 +495,7 @@ export const ZaloReportPanel: React.FC<Props> = ({
                         onClick={() =>
                           setConfig({
                             ...config,
+                            enabled: true,
                             targetGroupId: String(g.id),
                             targetGroupName: g.name,
                           })

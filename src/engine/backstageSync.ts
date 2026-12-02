@@ -195,7 +195,7 @@ export function ensureCurrentMonthDataset(
 
 export function getDefaultBackstageConfig(): BackstageSyncConfig {
   return {
-    autoSyncEnabled: false,
+    autoSyncEnabled: true,
     syncTime: '07:45',
     backstageUrl: 'https://live-backstage.tiktok.com/portal/revenue/task',
     alertZaloOnAuthRequired: true,

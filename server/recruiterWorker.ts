@@ -15,6 +15,7 @@ import {
   hasSavedChromeProfile,
   launchInstalledChromeContext,
   resolveProfilePath,
+  verifySessionWithSoftReload,
 } from './backstageSyncWorker';
 
 export interface RecruiterWorkerOutcome {
@@ -961,7 +962,10 @@ export async function runAutoRecruiterWorker(params: {
     });
     await politePause(page, 5000, 6800);
 
-    const auth1 = await detectAuthOrCaptcha(page);
+    const auth1 = await verifySessionWithSoftReload(
+      page,
+      'https://live-backstage.tiktok.com/portal/anchor/scout-creators'
+    );
     if (auth1) return emptyOutcome('auth_required', auth1);
 
     await ensureListViewOnScoutPage(page);

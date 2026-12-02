@@ -129,7 +129,13 @@ function loadZaloConfig(): ZaloReportConfig {
     if (fs.existsSync(ZALO_CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(ZALO_CONFIG_FILE, 'utf8'));
       if (parsed && typeof parsed === 'object') {
-        return { ...defaults, ...parsed };
+        const merged: ZaloReportConfig = { ...defaults, ...parsed };
+        // Auto-migrate legacy default (enabled: false) -> enabled: true unless explicitly turned off by user
+        if (!merged.enabled && parsed.explicitlyDisabled !== true) {
+          merged.enabled = true;
+          atomicWriteJson(ZALO_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch (err) {
@@ -180,7 +186,12 @@ function loadBackstageConfig(): BackstageSyncConfig {
     if (fs.existsSync(BS_CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(BS_CONFIG_FILE, 'utf8'));
       if (parsed && typeof parsed === 'object') {
-        return { ...defaults, ...parsed };
+        const merged: BackstageSyncConfig = { ...defaults, ...parsed };
+        if (!merged.autoSyncEnabled && parsed.explicitlyDisabled !== true) {
+          merged.autoSyncEnabled = true;
+          atomicWriteJson(BS_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
@@ -237,7 +248,12 @@ function loadWatchdogConfig(): BackstageWatchdogConfig {
     if (fs.existsSync(WD_CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(WD_CONFIG_FILE, 'utf8'));
       if (parsed && typeof parsed === 'object') {
-        return { ...defaults, ...parsed };
+        const merged: BackstageWatchdogConfig = { ...defaults, ...parsed };
+        if (!merged.enabled && parsed.explicitlyDisabled !== true) {
+          merged.enabled = true;
+          atomicWriteJson(WD_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
@@ -1398,6 +1414,8 @@ app.put('/api/backstage/config', (req, res) => {
     ...cur,
     autoSyncEnabled:
       p.autoSyncEnabled !== undefined ? Boolean(p.autoSyncEnabled) : cur.autoSyncEnabled,
+    explicitlyDisabled:
+      p.autoSyncEnabled !== undefined ? !Boolean(p.autoSyncEnabled) : cur.explicitlyDisabled,
     syncTime:
       typeof p.syncTime === 'string' && /^\d{2}:\d{2}$/.test(p.syncTime)
         ? p.syncTime
@@ -1487,6 +1505,7 @@ app.put('/api/watchdog/config', (req, res) => {
   const next: BackstageWatchdogConfig = {
     ...cur,
     enabled: p.enabled !== undefined ? Boolean(p.enabled) : cur.enabled,
+    explicitlyDisabled: p.enabled !== undefined ? !Boolean(p.enabled) : cur.explicitlyDisabled,
     intervalMinutes:
       typeof p.intervalMinutes === 'number' && p.intervalMinutes >= 15
         ? Math.min(360, Math.round(p.intervalMinutes))
@@ -1647,6 +1666,8 @@ app.put('/api/zalo/config', (req, res) => {
   const next: ZaloReportConfig = {
     ...cur,
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
+    explicitlyDisabled:
+      patch.enabled !== undefined ? !Boolean(patch.enabled) : cur.explicitlyDisabled,
     scheduleTime:
       typeof patch.scheduleTime === 'string' && /^\d{2}:\d{2}$/.test(patch.scheduleTime)
         ? patch.scheduleTime

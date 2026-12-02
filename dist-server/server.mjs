@@ -1413,7 +1413,7 @@ function getVnTimeParts(now = /* @__PURE__ */ new Date()) {
 }
 function getDefaultZaloConfig() {
   return {
-    enabled: false,
+    enabled: true,
     scheduleTime: "08:00",
     timezone: "Asia/Ho_Chi_Minh",
     zaloGatewayUrl: "http://127.0.0.1:5055",
@@ -2156,7 +2156,7 @@ function ensureCurrentMonthDataset(datasets, now = /* @__PURE__ */ new Date()) {
 }
 function getDefaultBackstageConfig() {
   return {
-    autoSyncEnabled: false,
+    autoSyncEnabled: true,
     syncTime: "07:45",
     backstageUrl: "https://live-backstage.tiktok.com/portal/revenue/task",
     alertZaloOnAuthRequired: true,
@@ -2780,7 +2780,7 @@ function buildDailyRecruiterWrapMessage(config, state, vnNow) {
 // src/engine/watchdogEngine.ts
 function getDefaultWatchdogConfig() {
   return {
-    enabled: false,
+    enabled: true,
     intervalMinutes: 60,
     quietHoursStart: "00:00",
     quietHoursEnd: "07:00",
@@ -3090,6 +3090,18 @@ async function detectAuthOrCaptcha(page) {
   }
   return null;
 }
+async function verifySessionWithSoftReload(page, targetUrl) {
+  const firstCheck = await detectAuthOrCaptcha(page);
+  if (!firstCheck) return null;
+  if (/captcha|xác minh/i.test(firstCheck)) {
+    return firstCheck;
+  }
+  await page.waitForTimeout(3e3);
+  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45e3 }).catch(() => {
+  });
+  await page.waitForTimeout(4500);
+  return detectAuthOrCaptcha(page);
+}
 async function dismissBackstageOverlays(page) {
   await page.evaluate(() => {
     document.querySelectorAll('[role="dialog"]').forEach((el) => {
@@ -3280,7 +3292,7 @@ async function runBackstageAutoSync(rootDir, config, source) {
     }
     await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45e3 });
     await page.waitForTimeout(5e3);
-    const authIssue = await detectAuthOrCaptcha(page);
+    const authIssue = await verifySessionWithSoftReload(page, targetUrl);
     if (authIssue) {
       return { status: "auth_required", message: authIssue };
     }
@@ -3693,7 +3705,7 @@ async function runBackstageWatchdogScan(rootDir, config, monthKey) {
     const violationUrl = `https://live-backstage.tiktok.com/portal/punishment/violation-center?activeCard=201&month=${ym}`;
     await page.goto(violationUrl, { waitUntil: "domcontentloaded", timeout: 45e3 });
     await page.waitForTimeout(4500);
-    const authIssue = await detectAuthOrCaptcha(page);
+    const authIssue = await verifySessionWithSoftReload(page, violationUrl);
     if (authIssue) {
       return { status: "auth_required", message: authIssue };
     }
@@ -4472,7 +4484,10 @@ async function runAutoRecruiterWorker(params) {
       timeout: 45e3
     });
     await politePause(page, 5e3, 6800);
-    const auth1 = await detectAuthOrCaptcha(page);
+    const auth1 = await verifySessionWithSoftReload(
+      page,
+      "https://live-backstage.tiktok.com/portal/anchor/scout-creators"
+    );
     if (auth1) return emptyOutcome("auth_required", auth1);
     await ensureListViewOnScoutPage(page);
     currentCaptureTab = "owned";
@@ -4766,7 +4781,12 @@ function loadZaloConfig() {
     if (fs2.existsSync(ZALO_CONFIG_FILE)) {
       const parsed = JSON.parse(fs2.readFileSync(ZALO_CONFIG_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
-        return { ...defaults, ...parsed };
+        const merged = { ...defaults, ...parsed };
+        if (!merged.enabled && parsed.explicitlyDisabled !== true) {
+          merged.enabled = true;
+          atomicWriteJson(ZALO_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch (err) {
@@ -4812,7 +4832,12 @@ function loadBackstageConfig() {
     if (fs2.existsSync(BS_CONFIG_FILE)) {
       const parsed = JSON.parse(fs2.readFileSync(BS_CONFIG_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
-        return { ...defaults, ...parsed };
+        const merged = { ...defaults, ...parsed };
+        if (!merged.autoSyncEnabled && parsed.explicitlyDisabled !== true) {
+          merged.autoSyncEnabled = true;
+          atomicWriteJson(BS_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
@@ -4862,7 +4887,12 @@ function loadWatchdogConfig() {
     if (fs2.existsSync(WD_CONFIG_FILE)) {
       const parsed = JSON.parse(fs2.readFileSync(WD_CONFIG_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
-        return { ...defaults, ...parsed };
+        const merged = { ...defaults, ...parsed };
+        if (!merged.enabled && parsed.explicitlyDisabled !== true) {
+          merged.enabled = true;
+          atomicWriteJson(WD_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
@@ -5793,6 +5823,7 @@ app.put("/api/backstage/config", (req, res) => {
   const next = {
     ...cur,
     autoSyncEnabled: p.autoSyncEnabled !== void 0 ? Boolean(p.autoSyncEnabled) : cur.autoSyncEnabled,
+    explicitlyDisabled: p.autoSyncEnabled !== void 0 ? !Boolean(p.autoSyncEnabled) : cur.explicitlyDisabled,
     syncTime: typeof p.syncTime === "string" && /^\d{2}:\d{2}$/.test(p.syncTime) ? p.syncTime : cur.syncTime,
     backstageUrl: typeof p.backstageUrl === "string" && p.backstageUrl.trim() ? p.backstageUrl.trim() : cur.backstageUrl,
     alertZaloOnAuthRequired: p.alertZaloOnAuthRequired !== void 0 ? Boolean(p.alertZaloOnAuthRequired) : cur.alertZaloOnAuthRequired,
@@ -5863,6 +5894,7 @@ app.put("/api/watchdog/config", (req, res) => {
   const next = {
     ...cur,
     enabled: p.enabled !== void 0 ? Boolean(p.enabled) : cur.enabled,
+    explicitlyDisabled: p.enabled !== void 0 ? !Boolean(p.enabled) : cur.explicitlyDisabled,
     intervalMinutes: typeof p.intervalMinutes === "number" && p.intervalMinutes >= 15 ? Math.min(360, Math.round(p.intervalMinutes)) : cur.intervalMinutes,
     quietHoursStart: typeof p.quietHoursStart === "string" && /^\d{2}:\d{2}$/.test(p.quietHoursStart) ? p.quietHoursStart : cur.quietHoursStart,
     quietHoursEnd: typeof p.quietHoursEnd === "string" && /^\d{2}:\d{2}$/.test(p.quietHoursEnd) ? p.quietHoursEnd : cur.quietHoursEnd,
@@ -5947,6 +5979,7 @@ app.put("/api/zalo/config", (req, res) => {
   const next = {
     ...cur,
     enabled: patch.enabled !== void 0 ? Boolean(patch.enabled) : cur.enabled,
+    explicitlyDisabled: patch.enabled !== void 0 ? !Boolean(patch.enabled) : cur.explicitlyDisabled,
     scheduleTime: typeof patch.scheduleTime === "string" && /^\d{2}:\d{2}$/.test(patch.scheduleTime) ? patch.scheduleTime : cur.scheduleTime,
     timezone: "Asia/Ho_Chi_Minh",
     zaloGatewayUrl: typeof patch.zaloGatewayUrl === "string" && patch.zaloGatewayUrl.trim() ? cleanGatewayUrl(patch.zaloGatewayUrl) : cur.zaloGatewayUrl,

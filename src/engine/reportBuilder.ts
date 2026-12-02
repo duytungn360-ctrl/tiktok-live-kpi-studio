@@ -98,7 +98,7 @@ export function getVnTimeParts(now: Date = new Date()): VnNowParts {
 
 export function getDefaultZaloConfig(): ZaloReportConfig {
   return {
-    enabled: false,
+    enabled: true,
     scheduleTime: '08:00',
     timezone: 'Asia/Ho_Chi_Minh',
     zaloGatewayUrl: 'http://127.0.0.1:5055',

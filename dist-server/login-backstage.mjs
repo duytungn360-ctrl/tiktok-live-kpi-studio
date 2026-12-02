@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 // src/engine/backstageSync.ts
 function getDefaultBackstageConfig() {
   return {
-    autoSyncEnabled: false,
+    autoSyncEnabled: true,
     syncTime: "07:45",
     backstageUrl: "https://live-backstage.tiktok.com/portal/revenue/task",
     alertZaloOnAuthRequired: true,
