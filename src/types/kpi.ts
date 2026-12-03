@@ -442,6 +442,7 @@ export interface AutoRecruiterConfig {
   autoAssignBeforeOutreach: boolean; // default true (assign unassigned leads to assignToAgent first)
   assignToAgent: string; // default "samedia2312@gmail.com"
   alertZaloSummary: boolean; // default true
+  throughputUpgradedV2?: boolean; // one-time migration marker for 5-slot / 30-per-day upgrade
 }
 
 export interface RecruiterLeadCandidate {

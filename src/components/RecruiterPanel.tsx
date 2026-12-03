@@ -317,14 +317,14 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
         </label>
 
         <label className="space-y-1">
-          <span className="text-slate-400">Tối đa mỗi đợt (gợi ý 3–4)</span>
+          <span className="text-slate-400">Tối đa mỗi đợt (gợi ý 4–5)</span>
           <input
             type="number"
             min={1}
             max={10}
             value={config.maxOutreachPerRun}
             onChange={(e) => {
-              const v = Math.max(1, Math.min(10, Number(e.target.value) || 4));
+              const v = Math.max(1, Math.min(10, Number(e.target.value) || 5));
               setConfig({ ...config, maxInvitesPerRun: v, maxOutreachPerRun: v });
             }}
             className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
@@ -337,7 +337,7 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
             type="text"
             value={scheduleInput}
             onChange={(e) => setScheduleInput(e.target.value)}
-            placeholder="09:30, 13:30, 16:30, 20:30"
+            placeholder="09:00, 11:30, 14:30, 17:30, 20:30"
             className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
           />
         </label>

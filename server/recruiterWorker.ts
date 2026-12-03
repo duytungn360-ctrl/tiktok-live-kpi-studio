@@ -1,6 +1,7 @@
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import {
   evaluateCandidateForAutoInvite,
+  parseGetLeadsV2Item,
   rankRecruiterCandidates,
 } from '../src/engine/recruiterEngine';
 import type {
@@ -76,15 +77,6 @@ async function politeType(
   await politePause(page, 800, 1400);
 }
 
-function parseNumericIndicator(obj: unknown): number {
-  if (!obj || typeof obj !== 'object') return 0;
-  const o = obj as Record<string, unknown>;
-  const dv = (o.DataValue as Record<string, unknown>) || o;
-  const raw = dv.Value ?? dv.value ?? 0;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : 0;
-}
-
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -99,62 +91,28 @@ function ingestLeadsResponse(
   const list = Array.isArray(data.LeadList) ? (data.LeadList as Array<Record<string, unknown>>) : [];
 
   for (const item of list) {
-    const baseInfo = (item.LeadBaseInfo as Record<string, unknown>) || {};
-    const hostId = String(baseInfo.LeadHostID || '');
-    const userObj = (hostId && baseMap[hostId]) || {};
-    const username = String(userObj.display_id || '')
-      .trim()
-      .replace(/^@/, '');
-    if (!username) continue;
-
-    const key = username.toLowerCase();
-    const coll = (baseInfo.LeadCollectionData as Record<string, unknown>) || {};
-    const authData = (item.LeadAuthData as Record<string, unknown>) || {};
-    const dailyData = (authData.LeadDailyData as Record<string, unknown>) || {};
-
-    const followers = Math.round(parseNumericIndicator(coll.Followers));
-    const likes = Math.round(parseNumericIndicator(coll.Likes));
-    const videos = Math.round(parseNumericIndicator(coll.Videos));
-    const diamonds30d = Math.round(parseNumericIndicator(dailyData.Diamonds30d));
-    const liveSessions30d = Math.round(parseNumericIndicator(dailyData.LiveTimes30d));
-    const liveDurationSec = parseNumericIndicator(dailyData.LiveDuration30d);
-    const liveHours30d =
-      liveDurationSec > 300 ? Math.round((liveDurationSec / 3600) * 100) / 100 : liveDurationSec;
-    const isApplied = Boolean(item.IsApplied);
-    const invType = Number(authData.InvitationType ?? 0);
-    const leadStage = Number(item.LeadStage ?? 0);
-    const inviteCheckStatus =
-      item.InviteCheckStatus !== undefined ? Number(item.InviteCheckStatus) : undefined;
-    const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
-    const ownerObj = (item.Owner as Record<string, unknown>) || {};
-    const ownerAgentName = String(ownerObj.AgentName || '').trim();
-
-    let sourceTab: 'owned' | 'contacted' | 'unassigned' = fallbackTab;
-    if (leadStage === 2) {
-      sourceTab = 'contacted';
-    } else if (leadStage === 1) {
-      sourceTab = ownerAgentName ? 'owned' : 'unassigned';
-    }
-
+    const parsed = parseGetLeadsV2Item(item, baseMap, fallbackTab);
+    if (!parsed) continue;
+    const key = parsed.username.toLowerCase();
     const prev = map.get(key);
     map.set(key, {
-      username: prev?.username || username,
-      userId: hostId || prev?.userId,
-      nickname: String(userObj.nickname || prev?.nickname || username),
-      ownerAgentName: ownerAgentName || prev?.ownerAgentName,
-      sourceTab: prev?.sourceTab === 'contacted' ? 'contacted' : sourceTab,
+      username: prev?.username || parsed.username,
+      userId: parsed.userId || prev?.userId,
+      nickname: parsed.nickname || prev?.nickname || parsed.username,
+      ownerAgentName: parsed.ownerAgentName || prev?.ownerAgentName,
+      sourceTab: prev?.sourceTab === 'contacted' ? 'contacted' : parsed.sourceTab,
       inviteCheckStatus:
-        inviteCheckStatus !== undefined ? inviteCheckStatus : prev?.inviteCheckStatus,
-      hasJoinedAgency: hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
-      isApplied: isApplied || Boolean(prev?.isApplied),
-      followers: Math.max(followers, prev?.followers ?? 0),
-      likes: Math.max(likes, prev?.likes ?? 0),
-      videos: Math.max(videos, prev?.videos ?? 0),
-      diamonds30d: Math.max(diamonds30d, prev?.diamonds30d ?? 0),
-      liveSessions30d: Math.max(liveSessions30d, prev?.liveSessions30d ?? 0),
-      liveHours30d: Math.max(liveHours30d, prev?.liveHours30d ?? 0),
-      canUseStandard: invType === 3 ? true : prev?.canUseStandard,
-      canUsePremiumOnly: invType === 6 ? true : prev?.canUsePremiumOnly,
+        parsed.inviteCheckStatus !== undefined ? parsed.inviteCheckStatus : prev?.inviteCheckStatus,
+      hasJoinedAgency: parsed.hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
+      isApplied: parsed.isApplied || Boolean(prev?.isApplied),
+      followers: Math.max(parsed.followers, prev?.followers ?? 0),
+      likes: Math.max(parsed.likes, prev?.likes ?? 0),
+      videos: Math.max(parsed.videos, prev?.videos ?? 0),
+      diamonds30d: Math.max(parsed.diamonds30d, prev?.diamonds30d ?? 0),
+      liveSessions30d: Math.max(parsed.liveSessions30d, prev?.liveSessions30d ?? 0),
+      liveHours30d: Math.max(parsed.liveHours30d, prev?.liveHours30d ?? 0),
+      canUseStandard: parsed.canUseStandard ?? prev?.canUseStandard,
+      canUsePremiumOnly: parsed.canUsePremiumOnly ?? prev?.canUsePremiumOnly,
     });
   }
 }
@@ -647,11 +605,19 @@ async function processDiscoveryLeadOutreach(params: {
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: 'auth_required', reason: authBefore };
 
-  // Navigate to the exact tab where this Discovery lead lives ("Đã sở hữu" or "Chưa chỉ định")
-  await navigateToScoutTab(page, candidate.sourceTab || 'unassigned');
+  // Navigate to the exact tab where this Discovery lead lives ("Chưa chỉ định" or "Đã sở hữu")
+  const primaryTab = candidate.sourceTab === 'owned' ? 'owned' : 'unassigned';
+  await navigateToScoutTab(page, primaryTab);
 
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: 'failed', reason: 'Không tìm thấy ô tìm kiếm trên trang Chiêu mộ' };
+
+  // Fallback to alternate tab if row wasn't found on primaryTab (handles race/reassignment safely!)
+  if ((await findCreatorRow(page, candidate.username).count()) === 0) {
+    const altTab = primaryTab === 'unassigned' ? 'owned' : 'unassigned';
+    await navigateToScoutTab(page, altTab);
+    await searchCreatorOnScoutPage(page, candidate.username);
+  }
 
   // Step 0: Auto-assign unassigned Discovery lead to samedia2312@gmail.com before sending IM card!
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
@@ -982,20 +948,33 @@ export async function runAutoRecruiterWorker(params: {
     const authContacted = await detectAuthOrCaptcha(page);
     if (authContacted) return emptyOutcome('auth_required', authContacted);
 
+    // Count how many TRULY ELIGIBLE unprocessed Stage 1 leads we already captured (excluding contacted/processed!)
+    const countEligibleStage1 = () => {
+      let n = 0;
+      for (const l of leadMap.values()) {
+        if (evaluateCandidateForAutoInvite(l, recruiterConfig, recruiterState).action === 'outreach') {
+          n += 1;
+        }
+      }
+      return n;
+    };
+
+    const targetPoolSize = Math.max(recruiterConfig.maxOutreachPerRun + 4, 8);
     // Page 1 of "Chưa chỉ định" was ALREADY captured on initial page.goto!
-    // Only navigate back & fetch Page 2 if we don't already have enough leads (cuts API calls in half to avoid TikTok CAPTCHA!)
-    if (leadMap.size < recruiterConfig.maxOutreachPerRun + 8) {
+    // If Page 1 didn't have enough fresh eligible leads (e.g. already contacted/processed), gently paginate Pages 2–4!
+    if (countEligibleStage1() < targetPoolSize) {
       currentCaptureTab = 'unassigned';
       await navigateToScoutTab(page, 'unassigned');
       const authUnassigned = await detectAuthOrCaptcha(page);
       if (authUnassigned) return emptyOutcome('auth_required', authUnassigned);
 
-      const nextPg = page.locator('li[aria-label="Page 2"]').first();
-      if ((await nextPg.count()) > 0) {
-        await nextPg.click({ force: true }).catch(() => {});
-        await page.waitForTimeout(randomDelayMs(2600, 3800));
-        const authP2 = await detectAuthOrCaptcha(page);
-        if (authP2) return emptyOutcome('auth_required', authP2);
+      for (let pg = 2; pg <= 4; pg++) {
+        if (countEligibleStage1() >= targetPoolSize) break;
+        const nextPg = page.locator(`li[aria-label="Page ${pg}"]`).first();
+        if ((await nextPg.count()) === 0) break;
+        await politeClick(nextPg, page, 3200, 4600);
+        const authPg = await detectAuthOrCaptcha(page);
+        if (authPg) return emptyOutcome('auth_required', authPg);
       }
     }
 
@@ -1053,8 +1032,12 @@ export async function runAutoRecruiterWorker(params: {
     const failedUsernames: Array<{ username: string; reason: string }> = [];
 
     // 2. Execute Stage 2 FIRST (Applied "Đã đăng ký" leads -> Formal 2-Year Standard Invite!)
-    for (const candidate of toInviteStage2.slice(0, inviteBudget)) {
-      // Ensure we search across Đã sở hữu / Đã liên hệ / Cần đánh giá
+    //    Keep trying next candidate if one skips/fails until inviteBudget is actually filled!
+    let stage2Attempts = 0;
+    const maxStage2Attempts = Math.max(inviteBudget * 2, inviteBudget + 3);
+    for (const candidate of toInviteStage2) {
+      if (invitedUsernames.length >= inviteBudget || stage2Attempts >= maxStage2Attempts) break;
+      stage2Attempts += 1;
       const res = await processAppliedLeadFormalInvite({
         page,
         candidate,
@@ -1097,28 +1080,31 @@ export async function runAutoRecruiterWorker(params: {
         failedUsernames.push({ username: candidate.username, reason: res.reason });
       }
 
-      if (!dryRun && invitedUsernames.length < inviteBudget) {
-        await politePause(page, 40_000, 65_000);
+      if (!dryRun && invitedUsernames.length < inviteBudget && stage2Attempts < maxStage2Attempts) {
+        await politePause(page, 30_000, 50_000);
       }
     }
 
     // 3. Execute Stage 1 (Discovery leads -> Polite IM + Official "Đăng ký gia nhập Đại lý" card!)
+    //    Keep iterating through eligible leads until outreachBudget is ACTUALLY filled (never quit early on 1-2 skips!)
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
-      // Gentle pause between Stage 2 and Stage 1 so actions never bunch up
       if (!dryRun && invitedUsernames.length > 0) {
-        await politePause(page, 25_000, 40_000);
+        await politePause(page, 20_000, 35_000);
       }
-      // In dryRun, cap live IM tab opens to 1 verification probe so dry-run stays super fast (<25s),
-      // while reporting ALL filtered candidates in outreachedUsernames preview!
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
       let verifiedDryRunIm = false;
+      let stage1Attempts = 0;
+      const maxStage1Attempts = Math.max(outreachBudget * 2, outreachBudget + 4);
 
-      for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
-        const candidate = toOutreachStage1[i];
-        if (dryRun && i >= liveCap && verifiedDryRunIm) {
+      for (const candidate of toOutreachStage1) {
+        if (outreachedUsernames.length >= outreachBudget || stage1Attempts >= maxStage1Attempts) {
+          break;
+        }
+        if (dryRun && stage1Attempts >= liveCap && verifiedDryRunIm) {
           outreachedUsernames.push(candidate.username);
           continue;
         }
+        stage1Attempts += 1;
         const res = await processDiscoveryLeadOutreach({
           context,
           page,
@@ -1148,14 +1134,12 @@ export async function runAutoRecruiterWorker(params: {
         if (res.outcome === 'outreached') {
           verifiedDryRunIm = true;
           outreachedUsernames.push(candidate.username);
-        } else if (res.outcome === 'skipped_existing_chat') {
-          failedUsernames.push({ username: candidate.username, reason: res.reason });
         } else {
           failedUsernames.push({ username: candidate.username, reason: res.reason });
         }
 
-        if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
-          await politePause(page, 45_000, 75_000);
+        if (!dryRun && outreachedUsernames.length < outreachBudget && stage1Attempts < maxStage1Attempts) {
+          await politePause(page, 35_000, 55_000);
         }
       }
     }

@@ -306,20 +306,35 @@ function loadRecruiterConfig(): AutoRecruiterConfig {
     if (fs.existsSync(REC_CONFIG_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(REC_CONFIG_FILE, 'utf8'));
       if (parsed && typeof parsed === 'object') {
-        return {
+        const merged: AutoRecruiterConfig = {
           ...defaults,
           ...parsed,
-          scheduleTimes: Array.isArray(parsed.scheduleTimes) && parsed.scheduleTimes.length > 0
-            ? parsed.scheduleTimes
-            : defaults.scheduleTimes,
+          scheduleTimes:
+            Array.isArray(parsed.scheduleTimes) && parsed.scheduleTimes.length > 0
+              ? parsed.scheduleTimes
+              : defaults.scheduleTimes,
         };
+        // One-time safe upgrade from old 3-slot / 20-cap config -> 5 calm slots / 5 per run / 30 per day
+        if (!parsed.throughputUpgradedV2) {
+          merged.maxInvitesPerDay = Math.max(30, merged.maxInvitesPerDay || 30);
+          merged.maxOutreachPerDay = Math.max(30, merged.maxOutreachPerDay || 30);
+          merged.maxInvitesPerRun = Math.max(5, Math.min(10, merged.maxInvitesPerRun || 5));
+          merged.maxOutreachPerRun = Math.max(5, Math.min(10, merged.maxOutreachPerRun || 5));
+          if (merged.scheduleTimes.length <= 3) {
+            merged.scheduleTimes = defaults.scheduleTimes;
+          }
+          merged.throughputUpgradedV2 = true;
+          atomicWriteJson(REC_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
     // ignore
   }
-  atomicWriteJson(REC_CONFIG_FILE, defaults);
-  return defaults;
+  const initCfg = { ...defaults, throughputUpgradedV2: true };
+  atomicWriteJson(REC_CONFIG_FILE, initCfg);
+  return initCfg;
 }
 
 function saveRecruiterConfig(cfg: AutoRecruiterConfig) {
@@ -915,7 +930,13 @@ async function executeAutoRecruiterRun(
       state.totalOutreachedAllTime += res.outreachedUsernames.length;
     }
 
-    if (options?.slotLabel && res.status === 'ok') {
+    if (
+      options?.slotLabel &&
+      res.status === 'ok' &&
+      (res.invitedUsernames.length > 0 ||
+        res.outreachedUsernames.length > 0 ||
+        res.failedUsernames.length === 0)
+    ) {
       if (!state.completedSlotsToday.includes(options.slotLabel)) {
         state.completedSlotsToday.push(options.slotLabel);
       }
@@ -1011,6 +1032,8 @@ let lastEveningSyncDate = '';
 let eveningReminderAttemptDate = '';
 let eveningReminderFailCountToday = 0;
 let lastEveningReminderAttemptTs = 0;
+let recruiterSlotAttemptDate = '';
+const recruiterSlotAttempts = new Map<string, { count: number; lastTs: number }>();
 
 function parseTimeToMinutes(hhmm: string): number {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '08:00').trim());
@@ -1280,15 +1303,23 @@ async function runChromeSchedulerTick() {
         (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10);
 
       if (!nearKpiOrZalo && !backstageSyncInProgress) {
+        if (recruiterSlotAttemptDate !== vnNow.dateStr) {
+          recruiterSlotAttemptDate = vnNow.dateStr;
+          recruiterSlotAttempts.clear();
+        }
         const recState = loadRecruiterState();
         const dueSlot = recCfg.scheduleTimes.find((slot) => {
           if (recState.completedSlotsToday.includes(slot)) return false;
+          const att = recruiterSlotAttempts.get(slot);
+          if (att && (att.count >= 2 || Date.now() - att.lastTs < 5 * 60_000)) return false;
           const slotMin = parseTimeToMinutes(slot);
           return (
             vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45
           );
         });
         if (dueSlot) {
+          const prevAtt = recruiterSlotAttempts.get(dueSlot) || { count: 0, lastTs: 0 };
+          recruiterSlotAttempts.set(dueSlot, { count: prevAtt.count + 1, lastTs: Date.now() });
           console.log(
             `[RECRUITER SCHEDULER] 🤝 Đúng khung giờ rảnh ${dueSlot} VN (${vnNow.displayDate}) — Bắt đầu đợt tuyển dụng & kiểm tra gia nhập (${recCfg.dryRun ? 'DRY-RUN' : 'LIVE'})...`
           );
@@ -1630,6 +1661,7 @@ app.put('/api/recruiter/config', (req, res) => {
         : cur.assignToAgent,
     alertZaloSummary:
       p.alertZaloSummary !== undefined ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary,
+    throughputUpgradedV2: true,
   };
   saveRecruiterConfig(next);
   res.json({ ok: true, config: next, state: loadRecruiterState() });

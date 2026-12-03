@@ -18,13 +18,13 @@ export function getDefaultRecruiterConfig(): AutoRecruiterConfig {
     language: 'Tiếng Việt',
     includeExtraServices: false,
     includeMonthlyPayment: false,
-    maxInvitesPerDay: 20,
-    maxInvitesPerRun: 4,
+    maxInvitesPerDay: 30,
+    maxInvitesPerRun: 5,
     outreachDiscoveryEnabled: true,
-    maxOutreachPerDay: 20,
-    maxOutreachPerRun: 4,
+    maxOutreachPerDay: 30,
+    maxOutreachPerRun: 5,
     outreachMessageTemplate: DEFAULT_OUTREACH_MESSAGE,
-    scheduleTimes: ['09:30', '13:30', '16:30', '20:30'],
+    scheduleTimes: ['09:00', '11:30', '14:30', '17:30', '20:30'],
     requireVideos: true,
     minFollowers: 0,
     maxFollowers: 200_000,
@@ -61,6 +61,92 @@ export function getInitialRecruiterState(): AutoRecruiterState {
     seenTrialStuckUsernames: [],
     latestPreviewCandidates: [],
     history: [],
+  };
+}
+
+function parseNumericIndicatorValue(obj: unknown): number {
+  if (!obj || typeof obj !== 'object') return 0;
+  const o = obj as Record<string, unknown>;
+  const dv = (o.DataValue as Record<string, unknown>) || o;
+  const raw = dv.Value ?? dv.value ?? 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Parses a single LeadList item from TikTok Backstage's live `get_leads_v2` response.
+ * CRITICAL: For unassigned leads ("Chưa chỉ định"), TikTok returns `Owner: { AgentID: "0", AgentName: "-" }`
+ * with `IsPublicLead: true`! We MUST NOT treat `"-"` as a real assigned owner, otherwise every unassigned
+ * lead gets misclassified as `sourceTab: 'owned'` ("Đã sở hữu") and can never be found!
+ */
+export function parseGetLeadsV2Item(
+  item: Record<string, unknown>,
+  hostBaseInfoMap: Record<string, Record<string, unknown>>,
+  fallbackTab: 'owned' | 'contacted' | 'unassigned'
+): RecruiterLeadCandidate | null {
+  const baseInfo = (item.LeadBaseInfo as Record<string, unknown>) || {};
+  const hostId = String(baseInfo.LeadHostID || '');
+  const userObj = (hostId && hostBaseInfoMap[hostId]) || {};
+  const username = String(userObj.display_id || '')
+    .trim()
+    .replace(/^@/, '');
+  if (!username) return null;
+
+  const coll = (baseInfo.LeadCollectionData as Record<string, unknown>) || {};
+  const authData = (item.LeadAuthData as Record<string, unknown>) || {};
+  const dailyData = (authData.LeadDailyData as Record<string, unknown>) || {};
+
+  const followers = Math.round(parseNumericIndicatorValue(coll.Followers));
+  const likes = Math.round(parseNumericIndicatorValue(coll.Likes));
+  const videos = Math.round(parseNumericIndicatorValue(coll.Videos));
+  const diamonds30d = Math.round(parseNumericIndicatorValue(dailyData.Diamonds30d));
+  const liveSessions30d = Math.round(parseNumericIndicatorValue(dailyData.LiveTimes30d));
+  const liveDurationSec = parseNumericIndicatorValue(dailyData.LiveDuration30d);
+  const liveHours30d =
+    liveDurationSec > 300 ? Math.round((liveDurationSec / 3600) * 100) / 100 : liveDurationSec;
+  const isApplied = Boolean(item.IsApplied);
+  const invType = Number(authData.InvitationType ?? 0);
+  const leadStage = Number(item.LeadStage ?? 0);
+  const inviteCheckStatus =
+    item.InviteCheckStatus !== undefined ? Number(item.InviteCheckStatus) : undefined;
+  const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
+
+  const ownerObj = (item.Owner as Record<string, unknown>) || {};
+  const rawAgentName = String(ownerObj.AgentName || '').trim();
+  const ownerAgentId = String(ownerObj.AgentID || '').trim();
+  const isPublicLead = Boolean(item.IsPublicLead);
+  const hasRealOwner =
+    !isPublicLead &&
+    rawAgentName !== '' &&
+    rawAgentName !== '-' &&
+    ownerAgentId !== '' &&
+    ownerAgentId !== '0';
+  const ownerAgentName = hasRealOwner ? rawAgentName : '';
+
+  let sourceTab: 'owned' | 'contacted' | 'unassigned' = fallbackTab;
+  if (leadStage === 2) {
+    sourceTab = 'contacted';
+  } else if (leadStage === 1) {
+    sourceTab = hasRealOwner ? 'owned' : 'unassigned';
+  }
+
+  return {
+    username,
+    userId: hostId || undefined,
+    nickname: String(userObj.nickname || username),
+    ownerAgentName: ownerAgentName || undefined,
+    sourceTab,
+    inviteCheckStatus,
+    hasJoinedAgency,
+    isApplied,
+    followers,
+    likes,
+    videos,
+    diamonds30d,
+    liveSessions30d,
+    liveHours30d,
+    canUseStandard: invType === 3 ? true : undefined,
+    canUsePremiumOnly: invType === 6 ? true : undefined,
   };
 }
 

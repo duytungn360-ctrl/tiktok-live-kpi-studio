@@ -6,6 +6,7 @@ import {
   evaluateCandidateForAutoInvite,
   getDefaultRecruiterConfig,
   getInitialRecruiterState,
+  parseGetLeadsV2Item,
   rankRecruiterCandidates,
 } from './recruiterEngine';
 import { getVnTimeParts } from './reportBuilder';
@@ -308,5 +309,60 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     expect(wrap!).toContain('@new_star');
     expect(wrap!).toContain('@stuck_girl');
     expect(wrap!).toContain('@vip_creator');
+  });
+
+  it('correctly classifies unassigned get_leads_v2 leads where Owner.AgentName is "-" as sourceTab="unassigned"', () => {
+    const rawLead = {
+      HasJoinedAgency: 0,
+      InviteCheckStatus: 0,
+      IsApplied: false,
+      IsPublicLead: true,
+      LeadStage: 1,
+      LeadAuthData: {
+        InvitationType: 3,
+        LeadDailyData: {
+          Diamonds30d: { Value: '-' },
+          LiveTimes30d: { Value: '-' },
+          LiveDuration30d: { Value: '-' },
+        },
+      },
+      LeadBaseInfo: {
+        LeadHostID: '7672668002257503252',
+        LeadCollectionData: {
+          Followers: { DataValue: { Value: '2248' } },
+          Likes: { DataValue: { Value: '5551' } },
+          Videos: { DataValue: { Value: '95' } },
+        },
+      },
+      Owner: {
+        AgentID: '0',
+        AgentName: '-',
+        GroupID: '',
+        GroupName: '',
+      },
+    };
+    const hostMap = {
+      '7672668002257503252': {
+        display_id: 'hongloan_1231',
+        nickname: 'út hồng Loan',
+      },
+    };
+
+    const parsed = parseGetLeadsV2Item(rawLead, hostMap, 'unassigned');
+    expect(parsed).not.toBeNull();
+    expect(parsed!.username).toBe('hongloan_1231');
+    expect(parsed!.sourceTab).toBe('unassigned');
+    expect(parsed!.ownerAgentName).toBeUndefined();
+    expect(parsed!.followers).toBe(2248);
+    expect(parsed!.likes).toBe(5551);
+    expect(parsed!.videos).toBe(95);
+    expect(parsed!.canUseStandard).toBe(true);
+
+    const decision = evaluateCandidateForAutoInvite(
+      parsed!,
+      getDefaultRecruiterConfig(),
+      getInitialRecruiterState()
+    );
+    expect(decision.action).toBe('outreach');
   });
 });

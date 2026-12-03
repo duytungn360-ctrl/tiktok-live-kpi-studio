@@ -2444,13 +2444,13 @@ function getDefaultRecruiterConfig() {
     language: "Ti\u1EBFng Vi\u1EC7t",
     includeExtraServices: false,
     includeMonthlyPayment: false,
-    maxInvitesPerDay: 20,
-    maxInvitesPerRun: 4,
+    maxInvitesPerDay: 30,
+    maxInvitesPerRun: 5,
     outreachDiscoveryEnabled: true,
-    maxOutreachPerDay: 20,
-    maxOutreachPerRun: 4,
+    maxOutreachPerDay: 30,
+    maxOutreachPerRun: 5,
     outreachMessageTemplate: DEFAULT_OUTREACH_MESSAGE,
-    scheduleTimes: ["09:30", "13:30", "16:30", "20:30"],
+    scheduleTimes: ["09:00", "11:30", "14:30", "17:30", "20:30"],
     requireVideos: true,
     minFollowers: 0,
     maxFollowers: 2e5,
@@ -2486,6 +2486,66 @@ function getInitialRecruiterState() {
     seenTrialStuckUsernames: [],
     latestPreviewCandidates: [],
     history: []
+  };
+}
+function parseNumericIndicatorValue(obj) {
+  if (!obj || typeof obj !== "object") return 0;
+  const o = obj;
+  const dv = o.DataValue || o;
+  const raw = dv.Value ?? dv.value ?? 0;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+function parseGetLeadsV2Item(item, hostBaseInfoMap, fallbackTab) {
+  const baseInfo = item.LeadBaseInfo || {};
+  const hostId = String(baseInfo.LeadHostID || "");
+  const userObj = hostId && hostBaseInfoMap[hostId] || {};
+  const username = String(userObj.display_id || "").trim().replace(/^@/, "");
+  if (!username) return null;
+  const coll = baseInfo.LeadCollectionData || {};
+  const authData = item.LeadAuthData || {};
+  const dailyData = authData.LeadDailyData || {};
+  const followers = Math.round(parseNumericIndicatorValue(coll.Followers));
+  const likes = Math.round(parseNumericIndicatorValue(coll.Likes));
+  const videos = Math.round(parseNumericIndicatorValue(coll.Videos));
+  const diamonds30d = Math.round(parseNumericIndicatorValue(dailyData.Diamonds30d));
+  const liveSessions30d = Math.round(parseNumericIndicatorValue(dailyData.LiveTimes30d));
+  const liveDurationSec = parseNumericIndicatorValue(dailyData.LiveDuration30d);
+  const liveHours30d = liveDurationSec > 300 ? Math.round(liveDurationSec / 3600 * 100) / 100 : liveDurationSec;
+  const isApplied = Boolean(item.IsApplied);
+  const invType = Number(authData.InvitationType ?? 0);
+  const leadStage = Number(item.LeadStage ?? 0);
+  const inviteCheckStatus = item.InviteCheckStatus !== void 0 ? Number(item.InviteCheckStatus) : void 0;
+  const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
+  const ownerObj = item.Owner || {};
+  const rawAgentName = String(ownerObj.AgentName || "").trim();
+  const ownerAgentId = String(ownerObj.AgentID || "").trim();
+  const isPublicLead = Boolean(item.IsPublicLead);
+  const hasRealOwner = !isPublicLead && rawAgentName !== "" && rawAgentName !== "-" && ownerAgentId !== "" && ownerAgentId !== "0";
+  const ownerAgentName = hasRealOwner ? rawAgentName : "";
+  let sourceTab = fallbackTab;
+  if (leadStage === 2) {
+    sourceTab = "contacted";
+  } else if (leadStage === 1) {
+    sourceTab = hasRealOwner ? "owned" : "unassigned";
+  }
+  return {
+    username,
+    userId: hostId || void 0,
+    nickname: String(userObj.nickname || username),
+    ownerAgentName: ownerAgentName || void 0,
+    sourceTab,
+    inviteCheckStatus,
+    hasJoinedAgency,
+    isApplied,
+    followers,
+    likes,
+    videos,
+    diamonds30d,
+    liveSessions30d,
+    liveHours30d,
+    canUseStandard: invType === 3 ? true : void 0,
+    canUsePremiumOnly: invType === 6 ? true : void 0
   };
 }
 function evaluateCandidateForAutoInvite(candidate, config, state) {
@@ -3850,14 +3910,6 @@ async function politeType(locator, page, text, perCharDelayMs = 65) {
   await locator.pressSequentially(text, { delay: perCharDelayMs });
   await politePause(page, 800, 1400);
 }
-function parseNumericIndicator(obj) {
-  if (!obj || typeof obj !== "object") return 0;
-  const o = obj;
-  const dv = o.DataValue || o;
-  const raw = dv.Value ?? dv.value ?? 0;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : 0;
-}
 function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -3866,53 +3918,27 @@ function ingestLeadsResponse(json, map, fallbackTab) {
   const baseMap = data.HostBaseInfoMap || {};
   const list = Array.isArray(data.LeadList) ? data.LeadList : [];
   for (const item of list) {
-    const baseInfo = item.LeadBaseInfo || {};
-    const hostId = String(baseInfo.LeadHostID || "");
-    const userObj = hostId && baseMap[hostId] || {};
-    const username = String(userObj.display_id || "").trim().replace(/^@/, "");
-    if (!username) continue;
-    const key = username.toLowerCase();
-    const coll = baseInfo.LeadCollectionData || {};
-    const authData = item.LeadAuthData || {};
-    const dailyData = authData.LeadDailyData || {};
-    const followers = Math.round(parseNumericIndicator(coll.Followers));
-    const likes = Math.round(parseNumericIndicator(coll.Likes));
-    const videos = Math.round(parseNumericIndicator(coll.Videos));
-    const diamonds30d = Math.round(parseNumericIndicator(dailyData.Diamonds30d));
-    const liveSessions30d = Math.round(parseNumericIndicator(dailyData.LiveTimes30d));
-    const liveDurationSec = parseNumericIndicator(dailyData.LiveDuration30d);
-    const liveHours30d = liveDurationSec > 300 ? Math.round(liveDurationSec / 3600 * 100) / 100 : liveDurationSec;
-    const isApplied = Boolean(item.IsApplied);
-    const invType = Number(authData.InvitationType ?? 0);
-    const leadStage = Number(item.LeadStage ?? 0);
-    const inviteCheckStatus = item.InviteCheckStatus !== void 0 ? Number(item.InviteCheckStatus) : void 0;
-    const hasJoinedAgency = Number(item.HasJoinedAgency ?? 0) !== 0;
-    const ownerObj = item.Owner || {};
-    const ownerAgentName = String(ownerObj.AgentName || "").trim();
-    let sourceTab = fallbackTab;
-    if (leadStage === 2) {
-      sourceTab = "contacted";
-    } else if (leadStage === 1) {
-      sourceTab = ownerAgentName ? "owned" : "unassigned";
-    }
+    const parsed = parseGetLeadsV2Item(item, baseMap, fallbackTab);
+    if (!parsed) continue;
+    const key = parsed.username.toLowerCase();
     const prev = map.get(key);
     map.set(key, {
-      username: prev?.username || username,
-      userId: hostId || prev?.userId,
-      nickname: String(userObj.nickname || prev?.nickname || username),
-      ownerAgentName: ownerAgentName || prev?.ownerAgentName,
-      sourceTab: prev?.sourceTab === "contacted" ? "contacted" : sourceTab,
-      inviteCheckStatus: inviteCheckStatus !== void 0 ? inviteCheckStatus : prev?.inviteCheckStatus,
-      hasJoinedAgency: hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
-      isApplied: isApplied || Boolean(prev?.isApplied),
-      followers: Math.max(followers, prev?.followers ?? 0),
-      likes: Math.max(likes, prev?.likes ?? 0),
-      videos: Math.max(videos, prev?.videos ?? 0),
-      diamonds30d: Math.max(diamonds30d, prev?.diamonds30d ?? 0),
-      liveSessions30d: Math.max(liveSessions30d, prev?.liveSessions30d ?? 0),
-      liveHours30d: Math.max(liveHours30d, prev?.liveHours30d ?? 0),
-      canUseStandard: invType === 3 ? true : prev?.canUseStandard,
-      canUsePremiumOnly: invType === 6 ? true : prev?.canUsePremiumOnly
+      username: prev?.username || parsed.username,
+      userId: parsed.userId || prev?.userId,
+      nickname: parsed.nickname || prev?.nickname || parsed.username,
+      ownerAgentName: parsed.ownerAgentName || prev?.ownerAgentName,
+      sourceTab: prev?.sourceTab === "contacted" ? "contacted" : parsed.sourceTab,
+      inviteCheckStatus: parsed.inviteCheckStatus !== void 0 ? parsed.inviteCheckStatus : prev?.inviteCheckStatus,
+      hasJoinedAgency: parsed.hasJoinedAgency || Boolean(prev?.hasJoinedAgency),
+      isApplied: parsed.isApplied || Boolean(prev?.isApplied),
+      followers: Math.max(parsed.followers, prev?.followers ?? 0),
+      likes: Math.max(parsed.likes, prev?.likes ?? 0),
+      videos: Math.max(parsed.videos, prev?.videos ?? 0),
+      diamonds30d: Math.max(parsed.diamonds30d, prev?.diamonds30d ?? 0),
+      liveSessions30d: Math.max(parsed.liveSessions30d, prev?.liveSessions30d ?? 0),
+      liveHours30d: Math.max(parsed.liveHours30d, prev?.liveHours30d ?? 0),
+      canUseStandard: parsed.canUseStandard ?? prev?.canUseStandard,
+      canUsePremiumOnly: parsed.canUsePremiumOnly ?? prev?.canUsePremiumOnly
     });
   }
 }
@@ -4255,9 +4281,15 @@ async function processDiscoveryLeadOutreach(params) {
   const { context, page, candidate, config, dryRun } = params;
   const authBefore = await detectAuthOrCaptcha(page);
   if (authBefore) return { outcome: "auth_required", reason: authBefore };
-  await navigateToScoutTab(page, candidate.sourceTab || "unassigned");
+  const primaryTab = candidate.sourceTab === "owned" ? "owned" : "unassigned";
+  await navigateToScoutTab(page, primaryTab);
   const searched = await searchCreatorOnScoutPage(page, candidate.username);
   if (!searched) return { outcome: "failed", reason: "Kh\xF4ng t\xECm th\u1EA5y \xF4 t\xECm ki\u1EBFm tr\xEAn trang Chi\xEAu m\u1ED9" };
+  if (await findCreatorRow(page, candidate.username).count() === 0) {
+    const altTab = primaryTab === "unassigned" ? "owned" : "unassigned";
+    await navigateToScoutTab(page, altTab);
+    await searchCreatorOnScoutPage(page, candidate.username);
+  }
   const assignRes = await assignLeadToAgent({ page, candidate, config, dryRun });
   if (assignRes.assigned && !dryRun) {
     if (await findCreatorRow(page, candidate.username).count() === 0) {
@@ -4498,18 +4530,28 @@ async function runAutoRecruiterWorker(params) {
     await navigateToScoutTab(page, "contacted");
     const authContacted = await detectAuthOrCaptcha(page);
     if (authContacted) return emptyOutcome("auth_required", authContacted);
-    if (leadMap.size < recruiterConfig.maxOutreachPerRun + 8) {
+    const countEligibleStage1 = () => {
+      let n = 0;
+      for (const l of leadMap.values()) {
+        if (evaluateCandidateForAutoInvite(l, recruiterConfig, recruiterState).action === "outreach") {
+          n += 1;
+        }
+      }
+      return n;
+    };
+    const targetPoolSize = Math.max(recruiterConfig.maxOutreachPerRun + 4, 8);
+    if (countEligibleStage1() < targetPoolSize) {
       currentCaptureTab = "unassigned";
       await navigateToScoutTab(page, "unassigned");
       const authUnassigned = await detectAuthOrCaptcha(page);
       if (authUnassigned) return emptyOutcome("auth_required", authUnassigned);
-      const nextPg = page.locator('li[aria-label="Page 2"]').first();
-      if (await nextPg.count() > 0) {
-        await nextPg.click({ force: true }).catch(() => {
-        });
-        await page.waitForTimeout(randomDelayMs(2600, 3800));
-        const authP2 = await detectAuthOrCaptcha(page);
-        if (authP2) return emptyOutcome("auth_required", authP2);
+      for (let pg = 2; pg <= 4; pg++) {
+        if (countEligibleStage1() >= targetPoolSize) break;
+        const nextPg = page.locator(`li[aria-label="Page ${pg}"]`).first();
+        if (await nextPg.count() === 0) break;
+        await politeClick(nextPg, page, 3200, 4600);
+        const authPg = await detectAuthOrCaptcha(page);
+        if (authPg) return emptyOutcome("auth_required", authPg);
       }
     }
     const allLeads = rankRecruiterCandidates(
@@ -4557,7 +4599,11 @@ async function runAutoRecruiterWorker(params) {
     const invitedUsernames = [];
     const outreachedUsernames = [];
     const failedUsernames = [];
-    for (const candidate of toInviteStage2.slice(0, inviteBudget)) {
+    let stage2Attempts = 0;
+    const maxStage2Attempts = Math.max(inviteBudget * 2, inviteBudget + 3);
+    for (const candidate of toInviteStage2) {
+      if (invitedUsernames.length >= inviteBudget || stage2Attempts >= maxStage2Attempts) break;
+      stage2Attempts += 1;
       const res = await processAppliedLeadFormalInvite({
         page,
         candidate,
@@ -4598,22 +4644,27 @@ async function runAutoRecruiterWorker(params) {
       } else {
         failedUsernames.push({ username: candidate.username, reason: res.reason });
       }
-      if (!dryRun && invitedUsernames.length < inviteBudget) {
-        await politePause(page, 4e4, 65e3);
+      if (!dryRun && invitedUsernames.length < inviteBudget && stage2Attempts < maxStage2Attempts) {
+        await politePause(page, 3e4, 5e4);
       }
     }
     if (outreachBudget > 0 && toOutreachStage1.length > 0) {
       if (!dryRun && invitedUsernames.length > 0) {
-        await politePause(page, 25e3, 4e4);
+        await politePause(page, 2e4, 35e3);
       }
       const liveCap = dryRun ? Math.min(1, outreachBudget) : outreachBudget;
       let verifiedDryRunIm = false;
-      for (let i = 0; i < Math.min(toOutreachStage1.length, outreachBudget); i++) {
-        const candidate = toOutreachStage1[i];
-        if (dryRun && i >= liveCap && verifiedDryRunIm) {
+      let stage1Attempts = 0;
+      const maxStage1Attempts = Math.max(outreachBudget * 2, outreachBudget + 4);
+      for (const candidate of toOutreachStage1) {
+        if (outreachedUsernames.length >= outreachBudget || stage1Attempts >= maxStage1Attempts) {
+          break;
+        }
+        if (dryRun && stage1Attempts >= liveCap && verifiedDryRunIm) {
           outreachedUsernames.push(candidate.username);
           continue;
         }
+        stage1Attempts += 1;
         const res = await processDiscoveryLeadOutreach({
           context,
           page,
@@ -4643,13 +4694,11 @@ async function runAutoRecruiterWorker(params) {
         if (res.outcome === "outreached") {
           verifiedDryRunIm = true;
           outreachedUsernames.push(candidate.username);
-        } else if (res.outcome === "skipped_existing_chat") {
-          failedUsernames.push({ username: candidate.username, reason: res.reason });
         } else {
           failedUsernames.push({ username: candidate.username, reason: res.reason });
         }
-        if (!dryRun && i + 1 < Math.min(toOutreachStage1.length, outreachBudget)) {
-          await politePause(page, 45e3, 75e3);
+        if (!dryRun && outreachedUsernames.length < outreachBudget && stage1Attempts < maxStage1Attempts) {
+          await politePause(page, 35e3, 55e3);
         }
       }
     }
@@ -4936,17 +4985,30 @@ function loadRecruiterConfig() {
     if (fs2.existsSync(REC_CONFIG_FILE)) {
       const parsed = JSON.parse(fs2.readFileSync(REC_CONFIG_FILE, "utf8"));
       if (parsed && typeof parsed === "object") {
-        return {
+        const merged = {
           ...defaults,
           ...parsed,
           scheduleTimes: Array.isArray(parsed.scheduleTimes) && parsed.scheduleTimes.length > 0 ? parsed.scheduleTimes : defaults.scheduleTimes
         };
+        if (!parsed.throughputUpgradedV2) {
+          merged.maxInvitesPerDay = Math.max(30, merged.maxInvitesPerDay || 30);
+          merged.maxOutreachPerDay = Math.max(30, merged.maxOutreachPerDay || 30);
+          merged.maxInvitesPerRun = Math.max(5, Math.min(10, merged.maxInvitesPerRun || 5));
+          merged.maxOutreachPerRun = Math.max(5, Math.min(10, merged.maxOutreachPerRun || 5));
+          if (merged.scheduleTimes.length <= 3) {
+            merged.scheduleTimes = defaults.scheduleTimes;
+          }
+          merged.throughputUpgradedV2 = true;
+          atomicWriteJson(REC_CONFIG_FILE, merged);
+        }
+        return merged;
       }
     }
   } catch {
   }
-  atomicWriteJson(REC_CONFIG_FILE, defaults);
-  return defaults;
+  const initCfg = { ...defaults, throughputUpgradedV2: true };
+  atomicWriteJson(REC_CONFIG_FILE, initCfg);
+  return initCfg;
 }
 function saveRecruiterConfig(cfg) {
   atomicWriteJson(REC_CONFIG_FILE, cfg);
@@ -5428,7 +5490,7 @@ async function executeAutoRecruiterRun(trigger, options) {
       state.outreachedTodayCount += res.outreachedUsernames.length;
       state.totalOutreachedAllTime += res.outreachedUsernames.length;
     }
-    if (options?.slotLabel && res.status === "ok") {
+    if (options?.slotLabel && res.status === "ok" && (res.invitedUsernames.length > 0 || res.outreachedUsernames.length > 0 || res.failedUsernames.length === 0)) {
       if (!state.completedSlotsToday.includes(options.slotLabel)) {
         state.completedSlotsToday.push(options.slotLabel);
       }
@@ -5509,6 +5571,8 @@ var lastEveningSyncDate = "";
 var eveningReminderAttemptDate = "";
 var eveningReminderFailCountToday = 0;
 var lastEveningReminderAttemptTs = 0;
+var recruiterSlotAttemptDate = "";
+var recruiterSlotAttempts = /* @__PURE__ */ new Map();
 function parseTimeToMinutes(hhmm) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "08:00").trim());
   if (!m) return 8 * 60;
@@ -5710,13 +5774,21 @@ async function runChromeSchedulerTick() {
       const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
       const nearKpiOrZalo = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 15 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10;
       if (!nearKpiOrZalo && !backstageSyncInProgress) {
+        if (recruiterSlotAttemptDate !== vnNow.dateStr) {
+          recruiterSlotAttemptDate = vnNow.dateStr;
+          recruiterSlotAttempts.clear();
+        }
         const recState = loadRecruiterState();
         const dueSlot = recCfg.scheduleTimes.find((slot) => {
           if (recState.completedSlotsToday.includes(slot)) return false;
+          const att = recruiterSlotAttempts.get(slot);
+          if (att && (att.count >= 2 || Date.now() - att.lastTs < 5 * 6e4)) return false;
           const slotMin = parseTimeToMinutes(slot);
           return vnNow.minutesSinceMidnight >= slotMin && vnNow.minutesSinceMidnight < slotMin + 45;
         });
         if (dueSlot) {
+          const prevAtt = recruiterSlotAttempts.get(dueSlot) || { count: 0, lastTs: 0 };
+          recruiterSlotAttempts.set(dueSlot, { count: prevAtt.count + 1, lastTs: Date.now() });
           console.log(
             `[RECRUITER SCHEDULER] \u{1F91D} \u0110\xFAng khung gi\u1EDD r\u1EA3nh ${dueSlot} VN (${vnNow.displayDate}) \u2014 B\u1EAFt \u0111\u1EA7u \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng & ki\u1EC3m tra gia nh\u1EADp (${recCfg.dryRun ? "DRY-RUN" : "LIVE"})...`
           );
@@ -5948,7 +6020,8 @@ app.put("/api/recruiter/config", (req, res) => {
     prioritizeAppliedLeads: p.prioritizeAppliedLeads !== void 0 ? Boolean(p.prioritizeAppliedLeads) : cur.prioritizeAppliedLeads,
     autoAssignBeforeOutreach: p.autoAssignBeforeOutreach !== void 0 ? Boolean(p.autoAssignBeforeOutreach) : cur.autoAssignBeforeOutreach,
     assignToAgent: typeof p.assignToAgent === "string" && p.assignToAgent.trim() ? p.assignToAgent.trim() : cur.assignToAgent,
-    alertZaloSummary: p.alertZaloSummary !== void 0 ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary
+    alertZaloSummary: p.alertZaloSummary !== void 0 ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary,
+    throughputUpgradedV2: true
   };
   saveRecruiterConfig(next);
   res.json({ ok: true, config: next, state: loadRecruiterState() });
