@@ -43,23 +43,26 @@ export async function launchInstalledChromeContext(
   userDataDir: string,
   headless: boolean
 ): Promise<BrowserContext> {
-  const commonOpts = {
-    headless,
-    viewport: { width: 1440, height: 900 },
-    args: ['--disable-blink-features=AutomationControlled', '--no-first-run'],
-  };
-
-  // Try installed Google Chrome first, then Microsoft Edge (pre-installed on all Windows VPS!)
+  // Try requested headless mode first; if running in non-interactive background Session 0
+  // where GUI launch fails, gracefully fall back to modern headless mode (--headless=new).
+  const modes = headless ? [true] : [false, true];
   const channels: Array<'chrome' | 'msedge'> = ['chrome', 'msedge'];
   let lastErr: unknown = null;
-  for (const channel of channels) {
-    try {
-      return await chromium.launchPersistentContext(userDataDir, {
-        ...commonOpts,
-        channel,
-      });
-    } catch (err) {
-      lastErr = err;
+  for (const useHeadless of modes) {
+    const commonOpts = {
+      headless: useHeadless,
+      viewport: { width: 1440, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled', '--no-first-run'],
+    };
+    for (const channel of channels) {
+      try {
+        return await chromium.launchPersistentContext(userDataDir, {
+          ...commonOpts,
+          channel,
+        });
+      } catch (err) {
+        lastErr = err;
+      }
     }
   }
   throw new Error(

@@ -154,9 +154,10 @@ try {
             $cl = [string]$p.CommandLine
             $pId = [int]$p.ProcessId
             if ($pId -eq $PID) { continue }
+            $isSup = ($cl -match "kpi-studio-supervisor\.ps1") -or ($cl -match "kpi-studio-daemon\.vbs")
             $isOldLoop = ($p.Name -ieq "cmd.exe") -and ($cl -match "START_KPI_STUDIO_VPS\.bat")
             $isOldNode = ($p.Name -ieq "node.exe") -and ($cl -match "dist-server[/\\]server\.mjs")
-            if ($isOldLoop -or $isOldNode) {
+            if ($isSup -or $isOldLoop -or $isOldNode) {
                 Write-Host "    - Tat tien trinh cu KPI Studio: $($p.Name) (PID $pId)"
                 Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
             }
@@ -202,6 +203,11 @@ try {
         "DANG_NHAP_BACKSTAGE_1_LAN.bat",
         "MO_TRINH_DUYET.bat",
         "CAI_TU_DONG_KHOI_DONG_WINDOWS.bat",
+        "CAI_CHAY_NGAM_24_7.bat",
+        "XEM_LOG_SERVER.bat",
+        "kpi-studio-daemon.vbs",
+        "kpi-studio-supervisor.ps1",
+        "vps-setup-247.ps1",
         "CAP_NHAT_TU_GITHUB.bat",
         "vps-update.ps1",
         "HUONG_DAN_WINDOWS_VPS.txt"
@@ -226,8 +232,28 @@ try {
         }
     }
 
-    Write-Host "[6/6] Dang mo cua so moi KPI Studio (Port 5178) va kiem tra ket noi..." -ForegroundColor Cyan
-    Start-Process -FilePath (Join-Path $TargetDir "START_KPI_STUDIO_VPS.bat") -WorkingDirectory $TargetDir
+    $BgFlag = Join-Path $DataDir "background_mode.flag"
+    $DaemonVbs = Join-Path $TargetDir "kpi-studio-daemon.vbs"
+    $restartedHidden = $false
+    if ((Test-Path $BgFlag) -and (Test-Path $DaemonVbs)) {
+        Write-Host "[6/6] Dang khoi dong lai o che do CHAY NGAM 24/7 (0 cua so) & kiem tra ket noi..." -ForegroundColor Cyan
+        $bgMode = "administrator"
+        $bgTask = "TikTok_LIVE_KPI_Studio_247"
+        try {
+            $bgJson = Get-Content -Raw $BgFlag | ConvertFrom-Json
+            if ($bgJson.mode) { $bgMode = [string]$bgJson.mode }
+            if ($bgJson.taskName) { $bgTask = [string]$bgJson.taskName }
+        } catch {}
+        if ($bgMode -eq "system") {
+            cmd /c "schtasks /Run /TN `"$bgTask`" >nul 2>&1" | Out-Null
+        } else {
+            Start-Process -FilePath "wscript.exe" -ArgumentList "`"$DaemonVbs`"" -WorkingDirectory $TargetDir
+        }
+        $restartedHidden = $true
+    } else {
+        Write-Host "[6/6] Dang mo cua so moi KPI Studio (Port 5178) va kiem tra ket noi..." -ForegroundColor Cyan
+        Start-Process -FilePath (Join-Path $TargetDir "START_KPI_STUDIO_VPS.bat") -WorkingDirectory $TargetDir
+    }
 
     $healthOk = $false
     for ($i = 1; $i -le 8; $i++) {

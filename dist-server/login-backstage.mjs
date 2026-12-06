@@ -25,21 +25,24 @@ function resolveProfilePath(rootDir, config2) {
   return dir;
 }
 async function launchInstalledChromeContext(userDataDir, headless) {
-  const commonOpts = {
-    headless,
-    viewport: { width: 1440, height: 900 },
-    args: ["--disable-blink-features=AutomationControlled", "--no-first-run"]
-  };
+  const modes = headless ? [true] : [false, true];
   const channels = ["chrome", "msedge"];
   let lastErr = null;
-  for (const channel of channels) {
-    try {
-      return await chromium.launchPersistentContext(userDataDir, {
-        ...commonOpts,
-        channel
-      });
-    } catch (err) {
-      lastErr = err;
+  for (const useHeadless of modes) {
+    const commonOpts = {
+      headless: useHeadless,
+      viewport: { width: 1440, height: 900 },
+      args: ["--disable-blink-features=AutomationControlled", "--no-first-run"]
+    };
+    for (const channel of channels) {
+      try {
+        return await chromium.launchPersistentContext(userDataDir, {
+          ...commonOpts,
+          channel
+        });
+      } catch (err) {
+        lastErr = err;
+      }
     }
   }
   throw new Error(
