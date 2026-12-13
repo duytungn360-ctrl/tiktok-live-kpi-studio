@@ -5,11 +5,15 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
   RefreshCw,
   Save,
   Search,
   Send,
   ShieldCheck,
+  Trash2,
   Wifi,
   WifiOff,
   XCircle,
@@ -20,11 +24,22 @@ import { RecruiterPanel } from './RecruiterPanel';
 import { WatchdogPanel } from './WatchdogPanel';
 import type {
   MonthDataset,
+  ZaloGatewayAuthMeta,
   ZaloGatewayHealth,
   ZaloGroupInfo,
   ZaloReportConfig,
   ZaloReportState,
 } from '../types/kpi';
+
+const GATEWAY_AUTH_HEADER_PRESETS = [
+  { value: 'X-Internal-Token', label: 'X-Internal-Token (Phổ biến nhất)' },
+  { value: 'authorization-bearer', label: 'Authorization: Bearer <token>' },
+  { value: 'X-API-Key', label: 'X-API-Key' },
+  { value: 'X-Gateway-Token', label: 'X-Gateway-Token' },
+  { value: 'X-Bot-Token', label: 'X-Bot-Token' },
+] as const;
+
+const PRESET_HEADER_VALUES = new Set<string>(GATEWAY_AUTH_HEADER_PRESETS.map((p) => p.value));
 
 interface Props {
   datasets: MonthDataset[];
@@ -58,6 +73,15 @@ export const ZaloReportPanel: React.FC<Props> = ({
     history: [],
   });
   const [gatewayHealth, setGatewayHealth] = useState<ZaloGatewayHealth | null>(null);
+  const [authMeta, setAuthMeta] = useState<ZaloGatewayAuthMeta>({
+    hasToken: false,
+    tokenHint: '',
+    source: 'none',
+    authHeader: 'X-Internal-Token',
+  });
+  const [tokenInput, setTokenInput] = useState('');
+  const [showToken, setShowToken] = useState(false);
+  const [customHeaderSelected, setCustomHeaderSelected] = useState(false);
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [groups, setGroups] = useState<ZaloGroupInfo[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(false);
@@ -80,7 +104,12 @@ export const ZaloReportPanel: React.FC<Props> = ({
       const r = await fetch('/api/zalo/config');
       if (r.ok) {
         const data = await r.json();
-        if (data.config) setConfig(data.config);
+        if (data.config) {
+          setConfig(data.config);
+          const hdr = String(data.config.zaloGatewayAuthHeader || 'X-Internal-Token');
+          setCustomHeaderSelected(!PRESET_HEADER_VALUES.has(hdr));
+        }
+        if (data.authMeta) setAuthMeta(data.authMeta);
         if (data.state) setState(data.state);
         if (data.vnTime) {
           setVnClock(`${data.vnTime.displayDate} ${data.vnTime.fullTimeStr}`);
@@ -91,11 +120,21 @@ export const ZaloReportPanel: React.FC<Props> = ({
     }
   };
 
-  const checkGateway = async (overrideUrl?: string) => {
+  const checkGateway = async (override?: { url?: string; authHeader?: string; token?: string }) => {
     setCheckingHealth(true);
     try {
-      const targetUrl = overrideUrl ?? config.zaloGatewayUrl;
-      const r = await fetch(`/api/zalo/gateway-health?url=${encodeURIComponent(targetUrl)}`);
+      const targetUrl = override?.url ?? config.zaloGatewayUrl;
+      const targetHeader = override?.authHeader ?? config.zaloGatewayAuthHeader ?? 'X-Internal-Token';
+      const targetToken = override?.token !== undefined ? override.token : tokenInput.trim();
+      const r = await fetch('/api/zalo/gateway-health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          authHeader: targetHeader,
+          token: targetToken || undefined,
+        }),
+      });
       if (r.ok) {
         setGatewayHealth(await r.json());
       } else {
@@ -166,23 +205,46 @@ export const ZaloReportPanel: React.FC<Props> = ({
     return () => clearInterval(timer);
   }, [serverConnected]);
 
-  const saveZaloConfigPayload = async (nextCfg: ZaloReportConfig, customToast?: string) => {
+  const saveZaloConfigPayload = async (
+    nextCfg: ZaloReportConfig,
+    customToast?: string,
+    options?: { newToken?: string; clearGatewayToken?: boolean; recheckGateway?: boolean }
+  ) => {
     setSaving(true);
     try {
-      localStorage.setItem(LOCAL_ZALO_CFG_KEY, JSON.stringify(nextCfg));
+      const localSafeCfg: ZaloReportConfig = { ...nextCfg, zaloGatewayToken: '' };
+      localStorage.setItem(LOCAL_ZALO_CFG_KEY, JSON.stringify(localSafeCfg));
+      const payloadCfg: ZaloReportConfig = {
+        ...localSafeCfg,
+        ...(options?.newToken?.trim() ? { zaloGatewayToken: options.newToken.trim() } : {}),
+      };
       const r = await fetch('/api/zalo/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config: nextCfg }),
+        body: JSON.stringify({
+          config: payloadCfg,
+          clearGatewayToken: Boolean(options?.clearGatewayToken),
+        }),
       });
       if (r.ok) {
         const data = await r.json();
         if (data.config) setConfig(data.config);
+        if (data.authMeta) setAuthMeta(data.authMeta);
+        if (options?.newToken?.trim() || options?.clearGatewayToken) {
+          setTokenInput('');
+        }
         showFeedback(
           true,
           customToast ||
             `Đã lưu cấu hình lịch gửi ${nextCfg.scheduleTime} (UTC+7) lên Server VPS thành công!`
         );
+        if (options?.recheckGateway) {
+          await checkGateway({
+            url: nextCfg.zaloGatewayUrl,
+            authHeader: nextCfg.zaloGatewayAuthHeader,
+            token: '',
+          });
+        }
       } else {
         showFeedback(true, 'Đã lưu cấu hình cục bộ (trình duyệt).');
       }
@@ -194,7 +256,34 @@ export const ZaloReportPanel: React.FC<Props> = ({
   };
 
   const handleSaveConfig = async () => {
-    await saveZaloConfigPayload(config);
+    await saveZaloConfigPayload(config, undefined, {
+      newToken: tokenInput.trim(),
+      recheckGateway: Boolean(tokenInput.trim()),
+    });
+  };
+
+  const handleSaveGatewayAuthAndCheck = async () => {
+    await saveZaloConfigPayload(
+      config,
+      tokenInput.trim()
+        ? '✅ Đã lưu Mã xác thực Zalo Gateway lên VPS và đang kiểm tra kết nối...'
+        : '✅ Đã lưu cài đặt kết nối Zalo Gateway lên VPS và đang kiểm tra lại...',
+      {
+        newToken: tokenInput.trim(),
+        recheckGateway: true,
+      }
+    );
+  };
+
+  const handleClearGatewayToken = async () => {
+    await saveZaloConfigPayload(
+      config,
+      'Đã xóa Mã xác thực Zalo Gateway lưu trong cấu hình VPS.',
+      {
+        clearGatewayToken: true,
+        recheckGateway: true,
+      }
+    );
   };
 
   const handleSendTestNow = async () => {
@@ -204,18 +293,27 @@ export const ZaloReportPanel: React.FC<Props> = ({
     }
     setSending(true);
     try {
-      // Save config first so VPS state is up-to-date
-      await fetch('/api/zalo/config', {
+      // Save config first so VPS state (including any newly entered gateway token) is up-to-date
+      const payloadCfg: ZaloReportConfig = {
+        ...config,
+        ...(tokenInput.trim() ? { zaloGatewayToken: tokenInput.trim() } : {}),
+      };
+      const saveResp = await fetch('/api/zalo/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config }),
-      }).catch(() => {});
+        body: JSON.stringify({ config: payloadCfg }),
+      }).catch(() => null);
+      if (saveResp && saveResp.ok) {
+        const savedData = await saveResp.json().catch(() => null);
+        if (savedData?.authMeta) setAuthMeta(savedData.authMeta);
+        if (tokenInput.trim()) setTokenInput('');
+      }
 
       const r = await fetch('/api/zalo/send-now', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          config,
+          config: payloadCfg,
           reportType: previewMode,
         }),
       });
@@ -376,6 +474,135 @@ export const ZaloReportPanel: React.FC<Props> = ({
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-white"
                 />
               </label>
+            </div>
+
+            {/* Internal Auth Header + Token (Sanctioned config for Port 5055 HTTP 401) */}
+            <div
+              className={`rounded-xl border p-3.5 space-y-3 text-xs ${
+                gatewayHealth?.error?.includes('401')
+                  ? 'border-amber-500/50 bg-amber-950/25'
+                  : 'border-slate-800 bg-slate-950/60'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 text-amber-400" />
+                  Xác thực nội bộ Zalo Gateway (Internal Token)
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    authMeta.hasToken
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400 border border-slate-700'
+                  }`}
+                >
+                  {authMeta.hasToken
+                    ? `Đã cấu hình (${authMeta.source === 'env' ? 'ENV' : 'VPS'}: ${authMeta.tokenHint})`
+                    : 'Chưa cấu hình token'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="text-slate-400">Kiểu Header xác thực</span>
+                  <select
+                    value={
+                      customHeaderSelected
+                        ? '__custom__'
+                        : PRESET_HEADER_VALUES.has(config.zaloGatewayAuthHeader || 'X-Internal-Token')
+                        ? config.zaloGatewayAuthHeader || 'X-Internal-Token'
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '__custom__') {
+                        setCustomHeaderSelected(true);
+                      } else {
+                        setCustomHeaderSelected(false);
+                        setConfig({ ...config, zaloGatewayAuthHeader: val });
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white"
+                  >
+                    {GATEWAY_AUTH_HEADER_PRESETS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">Tên Header tùy chỉnh...</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-slate-400">
+                    Mã xác thực (Token){authMeta.hasToken ? ' — để trống để giữ mã cũ' : ''}
+                  </span>
+                  <div className="relative flex items-center">
+                    <input
+                      type={showToken ? 'text' : 'password'}
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                      autoComplete="new-password"
+                      placeholder={
+                        authMeta.hasToken
+                          ? `Đang dùng ${authMeta.tokenHint} (nhập mã mới nếu muốn đổi)`
+                          : 'Dán Internal Token từ file .env cổng 5055...'
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-3 pr-9 py-2 font-mono text-white placeholder:text-slate-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((v) => !v)}
+                      title={showToken ? 'Ẩn mã' : 'Hiện mã'}
+                      className="absolute right-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              {(customHeaderSelected ||
+                !PRESET_HEADER_VALUES.has(config.zaloGatewayAuthHeader || 'X-Internal-Token')) && (
+                <label className="block space-y-1">
+                  <span className="text-slate-400">Tên HTTP Header tùy chỉnh (chỉ gồm chữ, số, dấu -)</span>
+                  <input
+                    type="text"
+                    value={config.zaloGatewayAuthHeader || ''}
+                    onChange={(e) => setConfig({ ...config, zaloGatewayAuthHeader: e.target.value })}
+                    placeholder="Ví dụ: X-Zalo-Secret hoặc X-Internal-Auth"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
+                  />
+                </label>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-slate-400">
+                  Mã chỉ lưu cục bộ trong <code>data/zalo_report_config.json</code> trên VPS (không lưu trình duyệt, không đẩy lên GitHub).
+                </span>
+                <div className="flex items-center gap-2">
+                  {authMeta.hasToken && authMeta.source === 'config' && (
+                    <button
+                      type="button"
+                      onClick={handleClearGatewayToken}
+                      disabled={saving}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Xóa mã
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveGatewayAuthAndCheck}
+                    disabled={saving || checkingHealth}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 px-3 py-1.5 text-[11px] font-bold text-amber-200 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    Lưu xác thực & Kiểm tra
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 

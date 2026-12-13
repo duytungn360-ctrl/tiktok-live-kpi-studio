@@ -1417,6 +1417,7 @@ function getDefaultZaloConfig() {
     scheduleTime: "08:00",
     timezone: "Asia/Ho_Chi_Minh",
     zaloGatewayUrl: "http://127.0.0.1:5055",
+    zaloGatewayAuthHeader: "X-Internal-Token",
     companyId: "comp_default",
     targetGroupId: "",
     targetGroupName: "",
@@ -1431,6 +1432,24 @@ function getDefaultZaloConfig() {
     eveningLiveReminderTime: "19:00",
     dashboardUrl: ""
   };
+}
+function buildZaloGatewayAuthHeaders(authHeader, token) {
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) return {};
+  const rawHeader = String(authHeader || "X-Internal-Token").trim();
+  const lower = rawHeader.toLowerCase();
+  if (lower === "authorization-bearer" || lower === "authorization" || lower === "bearer") {
+    const val = /^bearer\s+/i.test(cleanToken) ? cleanToken : `Bearer ${cleanToken}`;
+    return { Authorization: val };
+  }
+  const safeHeaderName = /^[A-Za-z0-9-]+$/.test(rawHeader) ? rawHeader : "X-Internal-Token";
+  return { [safeHeaderName]: cleanToken };
+}
+function maskSecretToken(token) {
+  const clean = String(token || "").trim();
+  if (!clean) return "";
+  if (clean.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `\u2022\u2022\u2022\u2022${clean.slice(-4)}`;
 }
 function selectTargetDataset(datasets, reportMonth, vnNow, isDay1Wrap = false) {
   const sorted = [...datasets].sort((a, b) => a.month.localeCompare(b.month));
@@ -4365,20 +4384,52 @@ async function processDiscoveryLeadOutreach(params) {
       });
     }).catch(() => {
     });
+    const targetLower = candidate.username.toLowerCase();
+    const matchesTargetRightPane = (raw) => {
+      const normalized = raw.replace(/@\s+/g, "@").toLowerCase();
+      return normalized.includes(`@${targetLower}`) || normalized.includes(targetLower);
+    };
+    const readRightPaneText = async () => imPage.locator(".im-layout-right").innerText().catch(() => "");
+    let rightPaneText = await readRightPaneText();
+    for (let w = 0; w < 6 && !matchesTargetRightPane(rightPaneText); w++) {
+      await imPage.waitForTimeout(750);
+      rightPaneText = await readRightPaneText();
+    }
     const textarea = imPage.locator(".im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea").first();
-    if (await textarea.count() === 0) {
-      const targetName = (candidate.nickname || candidate.username).trim();
-      const byNick = imPage.locator(".im-layout-left").getByText(targetName, { exact: false }).first();
-      const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
-      if (await byNick.count() > 0) {
-        await politeClick(byNick, imPage, 2200, 3200);
-      } else if (await topItem.count() > 0) {
-        await politeClick(topItem, imPage, 2200, 3200);
+    if (!matchesTargetRightPane(rightPaneText) || await textarea.count() === 0) {
+      const targetNick = (candidate.nickname || "").trim();
+      const byHandle = imPage.locator(".im-layout-left").getByText(candidate.username, { exact: false }).first();
+      const byNick = targetNick && targetNick.toLowerCase() !== targetLower ? imPage.locator(".im-layout-left").getByText(targetNick, { exact: false }).first() : null;
+      if (await byHandle.count() > 0) {
+        await politeClick(byHandle, imPage, 1800, 2600);
+      } else if (byNick && await byNick.count() > 0) {
+        await politeClick(byNick, imPage, 1800, 2600);
+      } else {
+        const leftSearch = imPage.locator(".im-layout-left input").first();
+        if (await leftSearch.count() > 0 && await leftSearch.isVisible().catch(() => false)) {
+          await politeType(leftSearch, imPage, candidate.username, 55);
+          await politePause(imPage, 1600, 2400);
+          const searchedMatch = imPage.locator('.im-layout-left [role="grid"] > div > div, .im-layout-left li').filter({ hasText: new RegExp(escapeRegex(candidate.username), "i") }).first();
+          const firstRow = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+          if (await searchedMatch.count() > 0) {
+            await politeClick(searchedMatch, imPage, 1800, 2600);
+          } else if (await firstRow.count() > 0) {
+            await politeClick(firstRow, imPage, 1800, 2600);
+          }
+        } else if (await textarea.count() === 0) {
+          const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+          if (await topItem.count() > 0) {
+            await politeClick(topItem, imPage, 2e3, 2800);
+          }
+        }
+      }
+      rightPaneText = await readRightPaneText();
+      for (let w = 0; w < 4 && !matchesTargetRightPane(rightPaneText); w++) {
+        await imPage.waitForTimeout(700);
+        rightPaneText = await readRightPaneText();
       }
     }
-    const rightPaneText = await imPage.locator(".im-layout-right").innerText().catch(() => "");
-    const normalizedRight = rightPaneText.replace(/@\s+/g, "@").toLowerCase();
-    if (rightPaneText.trim().length > 0 && !normalizedRight.includes(`@${candidate.username.toLowerCase()}`) && !normalizedRight.includes(candidate.username.toLowerCase())) {
+    if (rightPaneText.trim().length > 0 && !matchesTargetRightPane(rightPaneText)) {
       return {
         outcome: "failed",
         reason: `Khung IM \u0111ang m\u1EDF kh\xF4ng kh\u1EDBp @${candidate.username} \u2014 t\u1EF1 d\u1EEBng \u0111\u1EC3 tr\xE1nh nh\u1EAFn nh\u1EA7m`
@@ -4492,13 +4543,20 @@ async function runAutoRecruiterWorker(params) {
     const latestBatchCheckRef = { data: null };
     let premiumRemainingCount = recruiterState.premiumRemainingCount;
     let currentCaptureTab = "unassigned";
+    let leadApiHits = 0;
     page.on("response", async (res) => {
       try {
         const url = res.url();
         if (res.status() !== 200) return;
-        if (url.includes("/host_recruitment/lead/get_leads_v2")) {
+        if (url.includes("/host_recruitment/lead/get_leads") || url.includes("/host_recruitment/lead/")) {
+          const ct = (res.headers()["content-type"] || "").toLowerCase();
+          if (ct && !ct.includes("json") && !ct.includes("text/plain")) return;
           const json = await res.json();
-          ingestLeadsResponse(json, leadMap, currentCaptureTab);
+          const d = json.data || json;
+          if (Array.isArray(d.LeadList)) {
+            leadApiHits += 1;
+            ingestLeadsResponse(json, leadMap, currentCaptureTab);
+          }
         } else if (url.includes("/union_invite/batch_check_anchor")) {
           const json = await res.json();
           latestBatchCheckRef.data = json.data || json;
@@ -4514,11 +4572,20 @@ async function runAutoRecruiterWorker(params) {
       } catch {
       }
     });
+    const waitForScoutHydration = async () => {
+      await Promise.race([
+        page.locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]').first().waitFor({ state: "visible", timeout: 12e3 }).catch(() => {
+        }),
+        page.getByRole("tab", { name: /Chưa chỉ định|Đã sở hữu|Đã liên hệ/i }).first().waitFor({ state: "visible", timeout: 12e3 }).catch(() => {
+        })
+      ]);
+      await politePause(page, 2800, 4200);
+    };
     await page.goto("https://live-backstage.tiktok.com/portal/anchor/scout-creators", {
       waitUntil: "domcontentloaded",
       timeout: 45e3
     });
-    await politePause(page, 5e3, 6800);
+    await waitForScoutHydration();
     const auth1 = await verifySessionWithSoftReload(
       page,
       "https://live-backstage.tiktok.com/portal/anchor/scout-creators"
@@ -4555,6 +4622,32 @@ async function runAutoRecruiterWorker(params) {
         await politeClick(nextPg, page, 3200, 4600);
         const authPg = await detectAuthOrCaptcha(page);
         if (authPg) return emptyOutcome("auth_required", authPg);
+      }
+    }
+    let zeroScanDiag = "";
+    if (leadMap.size === 0) {
+      const lateAuth = await detectAuthOrCaptcha(page);
+      if (lateAuth) return emptyOutcome("auth_required", lateAuth);
+      console.warn(
+        `[RECRUITER] \u26A0\uFE0F L\u1EA7n qu\xE9t \u0111\u1EA7u \u0111\u01B0\u1EE3c 0 h\u1ED3 s\u01A1 (API hits: ${leadApiHits}, URL: ${page.url()}) \u2014 th\u1EED t\u1EA3i l\u1EA1i trang Chi\xEAu m\u1ED9 1 l\u1EA7n...`
+      );
+      currentCaptureTab = "unassigned";
+      await page.goto("https://live-backstage.tiktok.com/portal/anchor/scout-creators", {
+        waitUntil: "domcontentloaded",
+        timeout: 45e3
+      }).catch(() => {
+      });
+      await waitForScoutHydration();
+      const authReload = await detectAuthOrCaptcha(page);
+      if (authReload) return emptyOutcome("auth_required", authReload);
+      await ensureListViewOnScoutPage(page);
+      currentCaptureTab = "owned";
+      await navigateToScoutTab(page, "owned");
+      currentCaptureTab = "unassigned";
+      await navigateToScoutTab(page, "unassigned");
+      if (leadMap.size === 0) {
+        const domRowCount = await page.locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]').count().catch(() => 0);
+        zeroScanDiag = ` | Ch\u1EA9n \u0111o\xE1n 0 h\u1ED3 s\u01A1: API=${leadApiHits} l\u1EA7n, DOM=${domRowCount} d\xF2ng (${page.url().replace(/^https?:\/\//, "").slice(0, 65)})`;
       }
     }
     const allLeads = rankRecruiterCandidates(
@@ -4739,7 +4832,7 @@ async function runAutoRecruiterWorker(params) {
     } catch {
     }
     const failHint = failedUsernames.length > 0 ? ` | Chi ti\u1EBFt b\u1ECF qua (${failedUsernames.length}): ${failedUsernames.slice(0, 3).map((f) => `@${f.username} (${f.reason})`).join("; ")}` : "";
-    const summaryText = dryRun ? `Ch\u1EA1y th\u1EED th\xE0nh c\xF4ng: qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1 (${toInviteStage2.length} \u0110\xE3 \u0111\u0103ng k\xFD, ${toOutreachStage1.length} Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n) \u2192 s\u1EB5n s\xE0ng m\u1EDDi ch\xEDnh th\u1EE9c ${invitedUsernames.length} b\u1EA1n & g\u1EEDi th\u1EBB IM ${outreachedUsernames.length} b\u1EA1n (ch\u01B0a g\u1EEDi th\u1EADt).${failHint}` : `Ho\xE0n t\u1EA5t \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng: \u0111\xE3 g\u1EEDi ${invitedUsernames.length} L\u1EDDi m\u1EDDi H\u0110 ${recruiterConfig.contractYears} n\u0103m & ${outreachedUsernames.length} th\u1EBB \u0110\u0103ng k\xFD qua IM (qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1, gi\u1EEF l\u1EA1i ${skippedPremium.length} \u1EE9ng vi\xEAn Cao c\u1EA5p).${failHint}`;
+    const summaryText = dryRun ? `Ch\u1EA1y th\u1EED th\xE0nh c\xF4ng: qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1 (${toInviteStage2.length} \u0110\xE3 \u0111\u0103ng k\xFD, ${toOutreachStage1.length} Kh\xE1m ph\xE1 \u0111\u1EA1t chu\u1EA9n) \u2192 s\u1EB5n s\xE0ng m\u1EDDi ch\xEDnh th\u1EE9c ${invitedUsernames.length} b\u1EA1n & g\u1EEDi th\u1EBB IM ${outreachedUsernames.length} b\u1EA1n (ch\u01B0a g\u1EEDi th\u1EADt).${failHint}${zeroScanDiag}` : `Ho\xE0n t\u1EA5t \u0111\u1EE3t tuy\u1EC3n d\u1EE5ng: \u0111\xE3 g\u1EEDi ${invitedUsernames.length} L\u1EDDi m\u1EDDi H\u0110 ${recruiterConfig.contractYears} n\u0103m & ${outreachedUsernames.length} th\u1EBB \u0110\u0103ng k\xFD qua IM (qu\xE9t ${allLeads.length} h\u1ED3 s\u01A1, gi\u1EEF l\u1EA1i ${skippedPremium.length} \u1EE9ng vi\xEAn Cao c\u1EA5p).${failHint}${zeroScanDiag}`;
     return {
       status: "ok",
       message: summaryText,
@@ -4776,6 +4869,8 @@ var DIST_DIR = path2.resolve(ROOT_DIR, "dist");
 var PORT = Number(process.env.PORT || 5178);
 var HOST = process.env.HOST || "0.0.0.0";
 var DEFAULT_ZALO_GW = process.env.ZALO_GATEWAY_URL || "http://127.0.0.1:5055";
+var DEFAULT_ZALO_GW_TOKEN = (process.env.ZALO_GATEWAY_TOKEN || process.env.INTERNAL_API_TOKEN || "").trim();
+var DEFAULT_ZALO_GW_AUTH_HEADER = (process.env.ZALO_GATEWAY_AUTH_HEADER || "X-Internal-Token").trim();
 var DATASETS_FILE = path2.join(DATA_DIR, "datasets.json");
 var ZALO_CONFIG_FILE = path2.join(DATA_DIR, "zalo_report_config.json");
 var ZALO_STATE_FILE = path2.join(DATA_DIR, "zalo_report_state.json");
@@ -5071,20 +5166,65 @@ function buildWatchdogDailySummary() {
 function cleanGatewayUrl(url) {
   return String(url || DEFAULT_ZALO_GW).trim().replace(/\/+$/, "");
 }
-async function checkZaloGatewayHealth(gatewayUrl) {
+function resolveEffectiveZaloAuth(cfg, override) {
+  const authHeader = String(
+    override?.authHeader?.trim() || cfg.zaloGatewayAuthHeader?.trim() || DEFAULT_ZALO_GW_AUTH_HEADER || "X-Internal-Token"
+  ).trim();
+  const overrideToken = typeof override?.token === "string" ? override.token.trim() : "";
+  if (overrideToken) {
+    return { authHeader, token: overrideToken, source: "config" };
+  }
+  const cfgToken = typeof cfg.zaloGatewayToken === "string" ? cfg.zaloGatewayToken.trim() : "";
+  if (cfgToken) {
+    return { authHeader, token: cfgToken, source: "config" };
+  }
+  if (DEFAULT_ZALO_GW_TOKEN) {
+    return { authHeader, token: DEFAULT_ZALO_GW_TOKEN, source: "env" };
+  }
+  return { authHeader, token: "", source: "none" };
+}
+function sanitizeZaloConfigForClient(cfg) {
+  const eff = resolveEffectiveZaloAuth(cfg);
+  return {
+    config: {
+      ...cfg,
+      zaloGatewayAuthHeader: eff.authHeader,
+      zaloGatewayToken: ""
+    },
+    authMeta: {
+      hasToken: eff.token.length > 0,
+      tokenHint: maskSecretToken(eff.token),
+      source: eff.source,
+      authHeader: eff.authHeader
+    }
+  };
+}
+async function checkZaloGatewayHealth(gatewayUrl, authOverride) {
   const base = cleanGatewayUrl(gatewayUrl);
+  const cfg = authOverride?.cfg ?? loadZaloConfig();
+  const effAuth = resolveEffectiveZaloAuth(cfg, authOverride);
+  const headers = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4e3);
-    const resp = await fetch(`${base}/api/zalo/health`, { signal: controller.signal });
+    const resp = await fetch(`${base}/api/zalo/health`, {
+      headers,
+      signal: controller.signal
+    });
     clearTimeout(timer);
     if (!resp.ok) {
+      let detail = "";
+      try {
+        const body = await resp.json();
+        detail = body.msg || body.error || "";
+      } catch {
+      }
       return {
         reachable: true,
         ok: false,
         has_active_bot: false,
         default_bot_name: "",
-        error: `Zalo Gateway HTTP ${resp.status}`
+        error: resp.status === 401 ? `Zalo Gateway HTTP 401 (${detail || "Unauthorized internal request"}) \u2014 h\xE3y ch\u1ECDn \u0111\xFAng ki\u1EC3u Header v\xE0 nh\u1EADp M\xE3 x\xE1c th\u1EF1c n\u1ED9i b\u1ED9 (Internal Token) b\xEAn d\u01B0\u1EDBi.` : `Zalo Gateway HTTP ${resp.status}${detail ? `: ${detail}` : ""}`
       };
     }
     const data = await resp.json();
@@ -5106,18 +5246,31 @@ async function checkZaloGatewayHealth(gatewayUrl) {
     };
   }
 }
-async function fetchZaloGroups(gatewayUrl, companyId, refresh = false) {
+async function fetchZaloGroups(gatewayUrl, companyId, refresh = false, cfg) {
   const base = cleanGatewayUrl(gatewayUrl);
   const cid = encodeURIComponent(companyId || "comp_default");
+  const effAuth = resolveEffectiveZaloAuth(cfg ?? loadZaloConfig());
+  const headers = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8e3);
     const resp = await fetch(
       `${base}/api/zalo/groups/${cid}${refresh ? "?refresh=1" : ""}`,
-      { signal: controller.signal }
+      { headers, signal: controller.signal }
     );
     clearTimeout(timer);
-    const data = await resp.json();
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch {
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        groups: [],
+        msg: resp.status === 401 ? `Zalo Gateway t\u1EEB ch\u1ED1i (HTTP 401: ${data.msg || data.error || "Unauthorized internal request"}). H\xE3y nh\u1EADp \u0111\xFAng Header & Internal Token c\u1EE7a c\u1ED5ng 5055 r\u1ED3i L\u01B0u.` : `Zalo Gateway b\xE1o l\u1ED7i HTTP ${resp.status}: ${data.msg || data.error || "Kh\xF4ng l\u1EA5y \u0111\u01B0\u1EE3c danh s\xE1ch nh\xF3m"}`
+      };
+    }
     return {
       ok: Boolean(data.ok),
       groups: Array.isArray(data.groups) ? data.groups : [],
@@ -5137,6 +5290,8 @@ async function sendRawZaloMessage(config, rawText) {
   const targetGroupName = String(config.targetGroupName || targetGroupId).trim();
   const companyId = String(config.companyId || "comp_default").trim();
   const base = cleanGatewayUrl(config.zaloGatewayUrl);
+  const effAuth = resolveEffectiveZaloAuth(config);
+  const authHeaders = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
   if (!targetGroupId) {
     return {
       ok: false,
@@ -5148,7 +5303,7 @@ async function sendRawZaloMessage(config, rawText) {
     const timer = setTimeout(() => controller.abort(), 12e3);
     const resp = await fetch(`${base}/api/zalo/send`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders },
       body: JSON.stringify({
         company_id: companyId,
         group_id: targetGroupId,
@@ -5493,7 +5648,8 @@ async function executeAutoRecruiterRun(trigger, options) {
       state.outreachedTodayCount += res.outreachedUsernames.length;
       state.totalOutreachedAllTime += res.outreachedUsernames.length;
     }
-    if (options?.slotLabel && res.status === "ok" && (res.invitedUsernames.length > 0 || res.outreachedUsernames.length > 0 || res.failedUsernames.length === 0)) {
+    const slotAttemptCount = options?.slotLabel ? recruiterSlotAttempts.get(options.slotLabel)?.count || 0 : 0;
+    if (options?.slotLabel && res.status === "ok" && (res.invitedUsernames.length > 0 || res.outreachedUsernames.length > 0 || res.scannedCount > 0 && res.failedUsernames.length === 0 || slotAttemptCount >= 2)) {
       if (!state.completedSlotsToday.includes(options.slotLabel)) {
         state.completedSlotsToday.push(options.slotLabel);
       }
@@ -6042,9 +6198,11 @@ app.post("/api/recruiter/clear-processed", (_req, res) => {
   res.json({ ok: true, state: st });
 });
 app.get("/api/zalo/config", (_req, res) => {
+  const sanitized = sanitizeZaloConfigForClient(loadZaloConfig());
   res.json({
     ok: true,
-    config: loadZaloConfig(),
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
     state: loadZaloState(),
     vnTime: getVnTimeParts()
   });
@@ -6052,6 +6210,11 @@ app.get("/api/zalo/config", (_req, res) => {
 app.put("/api/zalo/config", (req, res) => {
   const cur = loadZaloConfig();
   const patch = req.body?.config ?? req.body ?? {};
+  const clearToken = Boolean(req.body?.clearGatewayToken || patch.clearGatewayToken);
+  const incomingToken = typeof patch.zaloGatewayToken === "string" ? patch.zaloGatewayToken.trim() : "";
+  const nextToken = clearToken ? "" : incomingToken || cur.zaloGatewayToken || "";
+  const nextAuthHeader = typeof patch.zaloGatewayAuthHeader === "string" && patch.zaloGatewayAuthHeader.trim() ? patch.zaloGatewayAuthHeader.trim() : cur.zaloGatewayAuthHeader || DEFAULT_ZALO_GW_AUTH_HEADER;
+  const authChanged = nextToken !== (cur.zaloGatewayToken || "") || nextAuthHeader !== (cur.zaloGatewayAuthHeader || "");
   const next = {
     ...cur,
     enabled: patch.enabled !== void 0 ? Boolean(patch.enabled) : cur.enabled,
@@ -6059,6 +6222,8 @@ app.put("/api/zalo/config", (req, res) => {
     scheduleTime: typeof patch.scheduleTime === "string" && /^\d{2}:\d{2}$/.test(patch.scheduleTime) ? patch.scheduleTime : cur.scheduleTime,
     timezone: "Asia/Ho_Chi_Minh",
     zaloGatewayUrl: typeof patch.zaloGatewayUrl === "string" && patch.zaloGatewayUrl.trim() ? cleanGatewayUrl(patch.zaloGatewayUrl) : cur.zaloGatewayUrl,
+    zaloGatewayAuthHeader: nextAuthHeader,
+    zaloGatewayToken: nextToken,
     companyId: typeof patch.companyId === "string" && patch.companyId.trim() ? patch.companyId.trim() : cur.companyId,
     targetGroupId: typeof patch.targetGroupId === "string" ? patch.targetGroupId.trim() : cur.targetGroupId,
     targetGroupName: typeof patch.targetGroupName === "string" ? patch.targetGroupName.trim() : cur.targetGroupName,
@@ -6074,12 +6239,27 @@ app.put("/api/zalo/config", (req, res) => {
     dashboardUrl: typeof patch.dashboardUrl === "string" ? patch.dashboardUrl.trim() : cur.dashboardUrl
   };
   saveZaloConfig(next);
-  res.json({ ok: true, config: next });
+  if (authChanged) {
+    const zState = loadZaloState();
+    zState.failedAttemptsToday = 0;
+    saveZaloState(zState);
+    eveningReminderFailCountToday = 0;
+  }
+  const sanitized = sanitizeZaloConfigForClient(next);
+  res.json({ ok: true, config: sanitized.config, authMeta: sanitized.authMeta });
 });
 app.get("/api/zalo/gateway-health", async (req, res) => {
   const cfg = loadZaloConfig();
   const url = typeof req.query.url === "string" && req.query.url.trim() ? req.query.url.trim() : cfg.zaloGatewayUrl;
-  const health = await checkZaloGatewayHealth(url);
+  const health = await checkZaloGatewayHealth(url, { cfg });
+  res.json(health);
+});
+app.post("/api/zalo/gateway-health", async (req, res) => {
+  const cfg = loadZaloConfig();
+  const url = typeof req.body?.url === "string" && req.body.url.trim() ? req.body.url.trim() : cfg.zaloGatewayUrl;
+  const authHeader = typeof req.body?.authHeader === "string" && req.body.authHeader.trim() ? req.body.authHeader.trim() : void 0;
+  const token = typeof req.body?.token === "string" ? req.body.token.trim() : void 0;
+  const health = await checkZaloGatewayHealth(url, { cfg, authHeader, token });
   res.json(health);
 });
 app.get("/api/zalo/groups", async (req, res) => {
@@ -6087,11 +6267,17 @@ app.get("/api/zalo/groups", async (req, res) => {
   const url = typeof req.query.url === "string" && req.query.url.trim() ? req.query.url.trim() : cfg.zaloGatewayUrl;
   const companyId = typeof req.query.companyId === "string" && req.query.companyId.trim() ? req.query.companyId.trim() : cfg.companyId;
   const refresh = req.query.refresh === "1" || req.query.refresh === "true";
-  const result = await fetchZaloGroups(url, companyId, refresh);
+  const result = await fetchZaloGroups(url, companyId, refresh, cfg);
   res.json(result);
 });
 app.post("/api/zalo/preview", (req, res) => {
-  const cfg = { ...loadZaloConfig(), ...req.body?.config || {} };
+  const saved = loadZaloConfig();
+  const incoming = req.body?.config || {};
+  const cfg = {
+    ...saved,
+    ...incoming,
+    zaloGatewayToken: incoming.zaloGatewayToken?.trim() || saved.zaloGatewayToken || ""
+  };
   const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
@@ -6100,7 +6286,14 @@ app.post("/api/zalo/preview", (req, res) => {
   res.json({ ok: true, ...built });
 });
 app.post("/api/zalo/send-now", async (req, res) => {
-  const cfg = { ...loadZaloConfig(), ...req.body?.config || {} };
+  const saved = loadZaloConfig();
+  const incoming = req.body?.config || {};
+  const cfg = {
+    ...saved,
+    ...incoming,
+    zaloGatewayAuthHeader: typeof incoming.zaloGatewayAuthHeader === "string" && incoming.zaloGatewayAuthHeader.trim() || saved.zaloGatewayAuthHeader || DEFAULT_ZALO_GW_AUTH_HEADER,
+    zaloGatewayToken: typeof incoming.zaloGatewayToken === "string" && incoming.zaloGatewayToken.trim() || saved.zaloGatewayToken || ""
+  };
   const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
   const log = await dispatchZaloReport(cfg, "manual_test", {
     forceReportType,

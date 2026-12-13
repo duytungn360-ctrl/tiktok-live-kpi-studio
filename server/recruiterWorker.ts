@@ -719,32 +719,78 @@ async function processDiscoveryLeadOutreach(params: {
       })
       .catch(() => {});
 
-    // If TikTok landed on IM without auto-selecting the thread, select the matching thread in .im-layout-left
+    // Verify & align active IM thread to target @username (TikTok IM often restores the previous chat first!)
+    const targetLower = candidate.username.toLowerCase();
+    const matchesTargetRightPane = (raw: string) => {
+      const normalized = raw.replace(/@\s+/g, '@').toLowerCase();
+      return normalized.includes(`@${targetLower}`) || normalized.includes(targetLower);
+    };
+    const readRightPaneText = async () =>
+      imPage
+        .locator('.im-layout-right')
+        .innerText()
+        .catch(() => '');
+
+    // 1) Wait up to 4.5s for TikTok's deep-link from "Trò chuyện" to finish switching from previous thread
+    let rightPaneText = await readRightPaneText();
+    for (let w = 0; w < 6 && !matchesTargetRightPane(rightPaneText); w++) {
+      await imPage.waitForTimeout(750);
+      rightPaneText = await readRightPaneText();
+    }
+
+    // 2) If still not switched to target @username (or no thread selected yet), select it in .im-layout-left
     const textarea = imPage
       .locator('.im-layout-input textarea.semi-input-textarea, textarea.semi-input-textarea')
       .first();
-    if ((await textarea.count()) === 0) {
-      const targetName = (candidate.nickname || candidate.username).trim();
-      const byNick = imPage.locator('.im-layout-left').getByText(targetName, { exact: false }).first();
-      const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
-      if ((await byNick.count()) > 0) {
-        await politeClick(byNick, imPage, 2200, 3200);
-      } else if ((await topItem.count()) > 0) {
-        await politeClick(topItem, imPage, 2200, 3200);
+    if (!matchesTargetRightPane(rightPaneText) || (await textarea.count()) === 0) {
+      const targetNick = (candidate.nickname || '').trim();
+      const byHandle = imPage
+        .locator('.im-layout-left')
+        .getByText(candidate.username, { exact: false })
+        .first();
+      const byNick =
+        targetNick && targetNick.toLowerCase() !== targetLower
+          ? imPage.locator('.im-layout-left').getByText(targetNick, { exact: false }).first()
+          : null;
+
+      if ((await byHandle.count()) > 0) {
+        await politeClick(byHandle, imPage, 1800, 2600);
+      } else if (byNick && (await byNick.count()) > 0) {
+        await politeClick(byNick, imPage, 1800, 2600);
+      } else {
+        // Fallback: use IM left-sidebar search box if available to locate target @username
+        const leftSearch = imPage.locator('.im-layout-left input').first();
+        if ((await leftSearch.count()) > 0 && (await leftSearch.isVisible().catch(() => false))) {
+          await politeType(leftSearch, imPage, candidate.username, 55);
+          await politePause(imPage, 1600, 2400);
+          const searchedMatch = imPage
+            .locator('.im-layout-left [role="grid"] > div > div, .im-layout-left li')
+            .filter({ hasText: new RegExp(escapeRegex(candidate.username), 'i') })
+            .first();
+          const firstRow = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+          if ((await searchedMatch.count()) > 0) {
+            await politeClick(searchedMatch, imPage, 1800, 2600);
+          } else if ((await firstRow.count()) > 0) {
+            await politeClick(firstRow, imPage, 1800, 2600);
+          }
+        } else if ((await textarea.count()) === 0) {
+          const topItem = imPage.locator('.im-layout-left [role="grid"] > div > div').first();
+          if ((await topItem.count()) > 0) {
+            await politeClick(topItem, imPage, 2000, 2800);
+          }
+        }
+      }
+
+      // Re-poll right pane briefly after selecting thread
+      rightPaneText = await readRightPaneText();
+      for (let w = 0; w < 4 && !matchesTargetRightPane(rightPaneText); w++) {
+        await imPage.waitForTimeout(700);
+        rightPaneText = await readRightPaneText();
       }
     }
 
-    // Verify right-hand profile panel matches the target @username (zero wrong-recipient risk!)
-    const rightPaneText = await imPage
-      .locator('.im-layout-right')
-      .innerText()
-      .catch(() => '');
-    const normalizedRight = rightPaneText.replace(/@\s+/g, '@').toLowerCase();
-    if (
-      rightPaneText.trim().length > 0 &&
-      !normalizedRight.includes(`@${candidate.username.toLowerCase()}`) &&
-      !normalizedRight.includes(candidate.username.toLowerCase())
-    ) {
+    // Strict zero wrong-recipient safety gate: abort if right-hand profile panel still doesn't match target @username!
+    if (rightPaneText.trim().length > 0 && !matchesTargetRightPane(rightPaneText)) {
       return {
         outcome: 'failed',
         reason: `Khung IM đang mở không khớp @${candidate.username} — tự dừng để tránh nhắn nhầm`,
@@ -893,14 +939,21 @@ export async function runAutoRecruiterWorker(params: {
     const latestBatchCheckRef: { data: Record<string, unknown> | null } = { data: null };
     let premiumRemainingCount: number | null = recruiterState.premiumRemainingCount;
     let currentCaptureTab: 'owned' | 'contacted' | 'unassigned' = 'unassigned';
+    let leadApiHits = 0;
 
     page.on('response', async (res) => {
       try {
         const url = res.url();
         if (res.status() !== 200) return;
-        if (url.includes('/host_recruitment/lead/get_leads_v2')) {
+        if (url.includes('/host_recruitment/lead/get_leads') || url.includes('/host_recruitment/lead/')) {
+          const ct = (res.headers()['content-type'] || '').toLowerCase();
+          if (ct && !ct.includes('json') && !ct.includes('text/plain')) return;
           const json = (await res.json()) as Record<string, unknown>;
-          ingestLeadsResponse(json, leadMap, currentCaptureTab);
+          const d = (json.data as Record<string, unknown>) || json;
+          if (Array.isArray(d.LeadList)) {
+            leadApiHits += 1;
+            ingestLeadsResponse(json, leadMap, currentCaptureTab);
+          }
         } else if (url.includes('/union_invite/batch_check_anchor')) {
           const json = (await res.json()) as { data?: Record<string, unknown> };
           latestBatchCheckRef.data = json.data || (json as unknown as Record<string, unknown>);
@@ -921,12 +974,28 @@ export async function runAutoRecruiterWorker(params: {
       }
     });
 
+    const waitForScoutHydration = async () => {
+      await Promise.race([
+        page
+          .locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]')
+          .first()
+          .waitFor({ state: 'visible', timeout: 12_000 })
+          .catch(() => {}),
+        page
+          .getByRole('tab', { name: /Chưa chỉ định|Đã sở hữu|Đã liên hệ/i })
+          .first()
+          .waitFor({ state: 'visible', timeout: 12_000 })
+          .catch(() => {}),
+      ]);
+      await politePause(page, 2800, 4200);
+    };
+
     // 1. Open Scout Creators ("Chiêu mộ nhà sáng tạo") calmly
     await page.goto('https://live-backstage.tiktok.com/portal/anchor/scout-creators', {
       waitUntil: 'domcontentloaded',
       timeout: 45_000,
     });
-    await politePause(page, 5000, 6800);
+    await waitForScoutHydration();
 
     const auth1 = await verifySessionWithSoftReload(
       page,
@@ -975,6 +1044,39 @@ export async function runAutoRecruiterWorker(params: {
         await politeClick(nextPg, page, 3200, 4600);
         const authPg = await detectAuthOrCaptcha(page);
         if (authPg) return emptyOutcome('auth_required', authPg);
+      }
+    }
+
+    // If first full pass yielded 0 leads (e.g. slow hydration or transient blank render), try 1 calm reload!
+    let zeroScanDiag = '';
+    if (leadMap.size === 0) {
+      const lateAuth = await detectAuthOrCaptcha(page);
+      if (lateAuth) return emptyOutcome('auth_required', lateAuth);
+      console.warn(
+        `[RECRUITER] ⚠️ Lần quét đầu được 0 hồ sơ (API hits: ${leadApiHits}, URL: ${page.url()}) — thử tải lại trang Chiêu mộ 1 lần...`
+      );
+      currentCaptureTab = 'unassigned';
+      await page
+        .goto('https://live-backstage.tiktok.com/portal/anchor/scout-creators', {
+          waitUntil: 'domcontentloaded',
+          timeout: 45_000,
+        })
+        .catch(() => {});
+      await waitForScoutHydration();
+      const authReload = await detectAuthOrCaptcha(page);
+      if (authReload) return emptyOutcome('auth_required', authReload);
+      await ensureListViewOnScoutPage(page);
+      currentCaptureTab = 'owned';
+      await navigateToScoutTab(page, 'owned');
+      currentCaptureTab = 'unassigned';
+      await navigateToScoutTab(page, 'unassigned');
+
+      if (leadMap.size === 0) {
+        const domRowCount = await page
+          .locator('tbody.semi-table-tbody tr.semi-table-row, div[data-id="scout-creator-card-item"]')
+          .count()
+          .catch(() => 0);
+        zeroScanDiag = ` | Chẩn đoán 0 hồ sơ: API=${leadApiHits} lần, DOM=${domRowCount} dòng (${page.url().replace(/^https?:\/\//, '').slice(0, 65)})`;
       }
     }
 
@@ -1189,8 +1291,8 @@ export async function runAutoRecruiterWorker(params: {
         : '';
 
     const summaryText = dryRun
-      ? `Chạy thử thành công: quét ${allLeads.length} hồ sơ (${toInviteStage2.length} Đã đăng ký, ${toOutreachStage1.length} Khám phá đạt chuẩn) → sẵn sàng mời chính thức ${invitedUsernames.length} bạn & gửi thẻ IM ${outreachedUsernames.length} bạn (chưa gửi thật).${failHint}`
-      : `Hoàn tất đợt tuyển dụng: đã gửi ${invitedUsernames.length} Lời mời HĐ ${recruiterConfig.contractYears} năm & ${outreachedUsernames.length} thẻ Đăng ký qua IM (quét ${allLeads.length} hồ sơ, giữ lại ${skippedPremium.length} ứng viên Cao cấp).${failHint}`;
+      ? `Chạy thử thành công: quét ${allLeads.length} hồ sơ (${toInviteStage2.length} Đã đăng ký, ${toOutreachStage1.length} Khám phá đạt chuẩn) → sẵn sàng mời chính thức ${invitedUsernames.length} bạn & gửi thẻ IM ${outreachedUsernames.length} bạn (chưa gửi thật).${failHint}${zeroScanDiag}`
+      : `Hoàn tất đợt tuyển dụng: đã gửi ${invitedUsernames.length} Lời mời HĐ ${recruiterConfig.contractYears} năm & ${outreachedUsernames.length} thẻ Đăng ký qua IM (quét ${allLeads.length} hồ sơ, giữ lại ${skippedPremium.length} ứng viên Cao cấp).${failHint}${zeroScanDiag}`;
 
     return {
       status: 'ok',

@@ -218,6 +218,8 @@ export interface ZaloReportConfig {
   scheduleTime: string; // HH:MM in Asia/Ho_Chi_Minh (default "08:00")
   timezone: string; // "Asia/Ho_Chi_Minh"
   zaloGatewayUrl: string; // Default "http://127.0.0.1:5055"
+  zaloGatewayAuthHeader?: string; // e.g. "X-Internal-Token", "Authorization: Bearer", "X-API-Key", or custom header
+  zaloGatewayToken?: string; // Stored only on server disk (never echoed in plaintext over HTTP)
   companyId: string; // Default "comp_default"
   targetGroupId: string; // Numeric group ID or exact group name
   targetGroupName: string;
@@ -231,6 +233,13 @@ export interface ZaloReportConfig {
   eveningLiveReminderEnabled?: boolean; // default true: send 19:00 VN "Idol cần lên LIVE tối nay"
   eveningLiveReminderTime?: string; // default "19:00"
   dashboardUrl: string;
+}
+
+export interface ZaloGatewayAuthMeta {
+  hasToken: boolean;
+  tokenHint: string;
+  source: 'config' | 'env' | 'none';
+  authHeader: string;
 }
 
 export interface ZaloDeliveryLog {

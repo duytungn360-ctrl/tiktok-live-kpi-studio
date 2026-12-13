@@ -16,9 +16,11 @@ import {
   getInitialRecruiterState,
 } from '../src/engine/recruiterEngine';
 import {
+  buildZaloGatewayAuthHeaders,
   buildZaloReportMessage,
   getDefaultZaloConfig,
   getVnTimeParts,
+  maskSecretToken,
 } from '../src/engine/reportBuilder';
 import {
   diffAndBuildWatchdogAlerts,
@@ -38,6 +40,7 @@ import type {
   MonthDataset,
   RecruiterRunLog,
   ZaloDeliveryLog,
+  ZaloGatewayAuthMeta,
   ZaloGatewayHealth,
   ZaloGroupInfo,
   ZaloReportConfig,
@@ -60,6 +63,14 @@ const DIST_DIR = path.resolve(ROOT_DIR, 'dist');
 const PORT = Number(process.env.PORT || 5178);
 const HOST = process.env.HOST || '0.0.0.0';
 const DEFAULT_ZALO_GW = process.env.ZALO_GATEWAY_URL || 'http://127.0.0.1:5055';
+const DEFAULT_ZALO_GW_TOKEN = (
+  process.env.ZALO_GATEWAY_TOKEN ||
+  process.env.INTERNAL_API_TOKEN ||
+  ''
+).trim();
+const DEFAULT_ZALO_GW_AUTH_HEADER = (
+  process.env.ZALO_GATEWAY_AUTH_HEADER || 'X-Internal-Token'
+).trim();
 
 const DATASETS_FILE = path.join(DATA_DIR, 'datasets.json');
 const ZALO_CONFIG_FILE = path.join(DATA_DIR, 'zalo_report_config.json');
@@ -430,22 +441,85 @@ function cleanGatewayUrl(url: string): string {
   return String(url || DEFAULT_ZALO_GW).trim().replace(/\/+$/, '');
 }
 
+function resolveEffectiveZaloAuth(
+  cfg: ZaloReportConfig,
+  override?: { authHeader?: string; token?: string }
+): { authHeader: string; token: string; source: 'config' | 'env' | 'none' } {
+  const authHeader = String(
+    override?.authHeader?.trim() ||
+      cfg.zaloGatewayAuthHeader?.trim() ||
+      DEFAULT_ZALO_GW_AUTH_HEADER ||
+      'X-Internal-Token'
+  ).trim();
+  const overrideToken = typeof override?.token === 'string' ? override.token.trim() : '';
+  if (overrideToken) {
+    return { authHeader, token: overrideToken, source: 'config' };
+  }
+  const cfgToken = typeof cfg.zaloGatewayToken === 'string' ? cfg.zaloGatewayToken.trim() : '';
+  if (cfgToken) {
+    return { authHeader, token: cfgToken, source: 'config' };
+  }
+  if (DEFAULT_ZALO_GW_TOKEN) {
+    return { authHeader, token: DEFAULT_ZALO_GW_TOKEN, source: 'env' };
+  }
+  return { authHeader, token: '', source: 'none' };
+}
+
+function sanitizeZaloConfigForClient(cfg: ZaloReportConfig): {
+  config: ZaloReportConfig;
+  authMeta: ZaloGatewayAuthMeta;
+} {
+  const eff = resolveEffectiveZaloAuth(cfg);
+  return {
+    config: {
+      ...cfg,
+      zaloGatewayAuthHeader: eff.authHeader,
+      zaloGatewayToken: '',
+    },
+    authMeta: {
+      hasToken: eff.token.length > 0,
+      tokenHint: maskSecretToken(eff.token),
+      source: eff.source,
+      authHeader: eff.authHeader,
+    },
+  };
+}
+
 // Read-only health check against shared zalo-gateway (Port 5055) — NEVER mutates sessions/config!
-async function checkZaloGatewayHealth(gatewayUrl: string): Promise<ZaloGatewayHealth> {
+async function checkZaloGatewayHealth(
+  gatewayUrl: string,
+  authOverride?: { cfg?: ZaloReportConfig; authHeader?: string; token?: string }
+): Promise<ZaloGatewayHealth> {
   const base = cleanGatewayUrl(gatewayUrl);
+  const cfg = authOverride?.cfg ?? loadZaloConfig();
+  const effAuth = resolveEffectiveZaloAuth(cfg, authOverride);
+  const headers = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
-    const resp = await fetch(`${base}/api/zalo/health`, { signal: controller.signal });
+    const resp = await fetch(`${base}/api/zalo/health`, {
+      headers,
+      signal: controller.signal,
+    });
     clearTimeout(timer);
 
     if (!resp.ok) {
+      let detail = '';
+      try {
+        const body = (await resp.json()) as { msg?: string; error?: string };
+        detail = body.msg || body.error || '';
+      } catch {
+        // ignore non-json error body
+      }
       return {
         reachable: true,
         ok: false,
         has_active_bot: false,
         default_bot_name: '',
-        error: `Zalo Gateway HTTP ${resp.status}`,
+        error:
+          resp.status === 401
+            ? `Zalo Gateway HTTP 401 (${detail || 'Unauthorized internal request'}) — hãy chọn đúng kiểu Header và nhập Mã xác thực nội bộ (Internal Token) bên dưới.`
+            : `Zalo Gateway HTTP ${resp.status}${detail ? `: ${detail}` : ''}`,
       };
     }
     const data = (await resp.json()) as Record<string, unknown>;
@@ -471,19 +545,37 @@ async function checkZaloGatewayHealth(gatewayUrl: string): Promise<ZaloGatewayHe
 async function fetchZaloGroups(
   gatewayUrl: string,
   companyId: string,
-  refresh = false
+  refresh = false,
+  cfg?: ZaloReportConfig
 ): Promise<{ ok: boolean; groups: ZaloGroupInfo[]; msg?: string }> {
   const base = cleanGatewayUrl(gatewayUrl);
   const cid = encodeURIComponent(companyId || 'comp_default');
+  const effAuth = resolveEffectiveZaloAuth(cfg ?? loadZaloConfig());
+  const headers = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
     const resp = await fetch(
       `${base}/api/zalo/groups/${cid}${refresh ? '?refresh=1' : ''}`,
-      { signal: controller.signal }
+      { headers, signal: controller.signal }
     );
     clearTimeout(timer);
-    const data = (await resp.json()) as { ok?: boolean; groups?: ZaloGroupInfo[]; msg?: string };
+    let data: { ok?: boolean; groups?: ZaloGroupInfo[]; msg?: string; error?: string } = {};
+    try {
+      data = (await resp.json()) as typeof data;
+    } catch {
+      // non-json response
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        groups: [],
+        msg:
+          resp.status === 401
+            ? `Zalo Gateway từ chối (HTTP 401: ${data.msg || data.error || 'Unauthorized internal request'}). Hãy nhập đúng Header & Internal Token của cổng 5055 rồi Lưu.`
+            : `Zalo Gateway báo lỗi HTTP ${resp.status}: ${data.msg || data.error || 'Không lấy được danh sách nhóm'}`,
+      };
+    }
     return {
       ok: Boolean(data.ok),
       groups: Array.isArray(data.groups) ? data.groups : [],
@@ -507,6 +599,8 @@ async function sendRawZaloMessage(
   const targetGroupName = String(config.targetGroupName || targetGroupId).trim();
   const companyId = String(config.companyId || 'comp_default').trim();
   const base = cleanGatewayUrl(config.zaloGatewayUrl);
+  const effAuth = resolveEffectiveZaloAuth(config);
+  const authHeaders = buildZaloGatewayAuthHeaders(effAuth.authHeader, effAuth.token);
 
   if (!targetGroupId) {
     return {
@@ -520,7 +614,7 @@ async function sendRawZaloMessage(
     const timer = setTimeout(() => controller.abort(), 12000);
     const resp = await fetch(`${base}/api/zalo/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         company_id: companyId,
         group_id: targetGroupId,
@@ -930,12 +1024,16 @@ async function executeAutoRecruiterRun(
       state.totalOutreachedAllTime += res.outreachedUsernames.length;
     }
 
+    const slotAttemptCount = options?.slotLabel
+      ? recruiterSlotAttempts.get(options.slotLabel)?.count || 0
+      : 0;
     if (
       options?.slotLabel &&
       res.status === 'ok' &&
       (res.invitedUsernames.length > 0 ||
         res.outreachedUsernames.length > 0 ||
-        res.failedUsernames.length === 0)
+        (res.scannedCount > 0 && res.failedUsernames.length === 0) ||
+        slotAttemptCount >= 2)
     ) {
       if (!state.completedSlotsToday.includes(options.slotLabel)) {
         state.completedSlotsToday.push(options.slotLabel);
@@ -1684,9 +1782,11 @@ app.post('/api/recruiter/clear-processed', (_req, res) => {
 
 // ── Zalo Report Endpoints ──
 app.get('/api/zalo/config', (_req, res) => {
+  const sanitized = sanitizeZaloConfigForClient(loadZaloConfig());
   res.json({
     ok: true,
-    config: loadZaloConfig(),
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
     state: loadZaloState(),
     vnTime: getVnTimeParts(),
   });
@@ -1695,6 +1795,19 @@ app.get('/api/zalo/config', (_req, res) => {
 app.put('/api/zalo/config', (req, res) => {
   const cur = loadZaloConfig();
   const patch = req.body?.config ?? req.body ?? {};
+  const clearToken = Boolean(req.body?.clearGatewayToken || patch.clearGatewayToken);
+  const incomingToken =
+    typeof patch.zaloGatewayToken === 'string' ? patch.zaloGatewayToken.trim() : '';
+  const nextToken = clearToken ? '' : incomingToken || cur.zaloGatewayToken || '';
+  const nextAuthHeader =
+    typeof patch.zaloGatewayAuthHeader === 'string' && patch.zaloGatewayAuthHeader.trim()
+      ? patch.zaloGatewayAuthHeader.trim()
+      : cur.zaloGatewayAuthHeader || DEFAULT_ZALO_GW_AUTH_HEADER;
+
+  const authChanged =
+    nextToken !== (cur.zaloGatewayToken || '') ||
+    nextAuthHeader !== (cur.zaloGatewayAuthHeader || '');
+
   const next: ZaloReportConfig = {
     ...cur,
     enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : cur.enabled,
@@ -1709,6 +1822,8 @@ app.put('/api/zalo/config', (req, res) => {
       typeof patch.zaloGatewayUrl === 'string' && patch.zaloGatewayUrl.trim()
         ? cleanGatewayUrl(patch.zaloGatewayUrl)
         : cur.zaloGatewayUrl,
+    zaloGatewayAuthHeader: nextAuthHeader,
+    zaloGatewayToken: nextToken,
     companyId:
       typeof patch.companyId === 'string' && patch.companyId.trim()
         ? patch.companyId.trim()
@@ -1754,7 +1869,17 @@ app.put('/api/zalo/config', (req, res) => {
       typeof patch.dashboardUrl === 'string' ? patch.dashboardUrl.trim() : cur.dashboardUrl,
   };
   saveZaloConfig(next);
-  res.json({ ok: true, config: next });
+
+  // If auth credentials were updated, reset today's failed retry counters so scheduler can recover cleanly!
+  if (authChanged) {
+    const zState = loadZaloState();
+    zState.failedAttemptsToday = 0;
+    saveZaloState(zState);
+    eveningReminderFailCountToday = 0;
+  }
+
+  const sanitized = sanitizeZaloConfigForClient(next);
+  res.json({ ok: true, config: sanitized.config, authMeta: sanitized.authMeta });
 });
 
 app.get('/api/zalo/gateway-health', async (req, res) => {
@@ -1763,7 +1888,22 @@ app.get('/api/zalo/gateway-health', async (req, res) => {
     typeof req.query.url === 'string' && req.query.url.trim()
       ? req.query.url.trim()
       : cfg.zaloGatewayUrl;
-  const health = await checkZaloGatewayHealth(url);
+  const health = await checkZaloGatewayHealth(url, { cfg });
+  res.json(health);
+});
+
+app.post('/api/zalo/gateway-health', async (req, res) => {
+  const cfg = loadZaloConfig();
+  const url =
+    typeof req.body?.url === 'string' && req.body.url.trim()
+      ? req.body.url.trim()
+      : cfg.zaloGatewayUrl;
+  const authHeader =
+    typeof req.body?.authHeader === 'string' && req.body.authHeader.trim()
+      ? req.body.authHeader.trim()
+      : undefined;
+  const token = typeof req.body?.token === 'string' ? req.body.token.trim() : undefined;
+  const health = await checkZaloGatewayHealth(url, { cfg, authHeader, token });
   res.json(health);
 });
 
@@ -1778,12 +1918,18 @@ app.get('/api/zalo/groups', async (req, res) => {
       ? req.query.companyId.trim()
       : cfg.companyId;
   const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  const result = await fetchZaloGroups(url, companyId, refresh);
+  const result = await fetchZaloGroups(url, companyId, refresh, cfg);
   res.json(result);
 });
 
 app.post('/api/zalo/preview', (req, res) => {
-  const cfg: ZaloReportConfig = { ...loadZaloConfig(), ...(req.body?.config || {}) };
+  const saved = loadZaloConfig();
+  const incoming = req.body?.config || {};
+  const cfg: ZaloReportConfig = {
+    ...saved,
+    ...incoming,
+    zaloGatewayToken: incoming.zaloGatewayToken?.trim() || saved.zaloGatewayToken || '',
+  };
   const forceReportType =
     req.body?.reportType === 'monthly_wrap'
       ? 'monthly_wrap'
@@ -1800,7 +1946,20 @@ app.post('/api/zalo/preview', (req, res) => {
 });
 
 app.post('/api/zalo/send-now', async (req, res) => {
-  const cfg: ZaloReportConfig = { ...loadZaloConfig(), ...(req.body?.config || {}) };
+  const saved = loadZaloConfig();
+  const incoming = req.body?.config || {};
+  const cfg: ZaloReportConfig = {
+    ...saved,
+    ...incoming,
+    zaloGatewayAuthHeader:
+      (typeof incoming.zaloGatewayAuthHeader === 'string' && incoming.zaloGatewayAuthHeader.trim()) ||
+      saved.zaloGatewayAuthHeader ||
+      DEFAULT_ZALO_GW_AUTH_HEADER,
+    zaloGatewayToken:
+      (typeof incoming.zaloGatewayToken === 'string' && incoming.zaloGatewayToken.trim()) ||
+      saved.zaloGatewayToken ||
+      '',
+  };
   const forceReportType =
     req.body?.reportType === 'monthly_wrap'
       ? 'monthly_wrap'

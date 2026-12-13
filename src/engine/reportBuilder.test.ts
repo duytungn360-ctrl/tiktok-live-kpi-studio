@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { getInitialDatasets } from '../data/seedData';
-import { buildZaloReportMessage, getDefaultZaloConfig } from './reportBuilder';
+import {
+  buildZaloGatewayAuthHeaders,
+  buildZaloReportMessage,
+  getDefaultZaloConfig,
+  maskSecretToken,
+} from './reportBuilder';
 
 describe('Zalo 08:00 AM Report Builder', () => {
   it('builds a clean daily briefing that NEVER starts with # (safe for zalo-gateway selfListen)', () => {
@@ -118,5 +123,29 @@ describe('Zalo 08:00 AM Report Builder', () => {
     expect(res.message).toContain('IDOL CẦN LÊN SÓNG PK');
     expect(res.message).toContain('IDOL CẦN MỞ LIVE ĐỦ GIỜ');
     expect(res.message).toContain('06:59 sáng mai');
+  });
+
+  it('builds Zalo Gateway auth headers safely for X-Internal-Token, Bearer, custom headers, and empty token', () => {
+    expect(buildZaloGatewayAuthHeaders('X-Internal-Token', '')).toEqual({});
+    expect(buildZaloGatewayAuthHeaders('X-Internal-Token', '  ')).toEqual({});
+    expect(buildZaloGatewayAuthHeaders('X-Internal-Token', 'secret-123')).toEqual({
+      'X-Internal-Token': 'secret-123',
+    });
+    expect(buildZaloGatewayAuthHeaders('authorization-bearer', 'secret-123')).toEqual({
+      Authorization: 'Bearer secret-123',
+    });
+    expect(buildZaloGatewayAuthHeaders('authorization-bearer', 'Bearer already-prefixed')).toEqual({
+      Authorization: 'Bearer already-prefixed',
+    });
+    expect(buildZaloGatewayAuthHeaders('X-API-Key', 'abc999')).toEqual({
+      'X-API-Key': 'abc999',
+    });
+    expect(buildZaloGatewayAuthHeaders('Invalid Header!\r\n', 'tok')).toEqual({
+      'X-Internal-Token': 'tok',
+    });
+
+    expect(maskSecretToken('')).toBe('');
+    expect(maskSecretToken('1234')).toBe('••••');
+    expect(maskSecretToken('my-super-secret-9876')).toBe('••••9876');
   });
 });

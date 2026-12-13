@@ -102,6 +102,7 @@ export function getDefaultZaloConfig(): ZaloReportConfig {
     scheduleTime: '08:00',
     timezone: 'Asia/Ho_Chi_Minh',
     zaloGatewayUrl: 'http://127.0.0.1:5055',
+    zaloGatewayAuthHeader: 'X-Internal-Token',
     companyId: 'comp_default',
     targetGroupId: '',
     targetGroupName: '',
@@ -116,6 +117,31 @@ export function getDefaultZaloConfig(): ZaloReportConfig {
     eveningLiveReminderTime: '19:00',
     dashboardUrl: '',
   };
+}
+
+export function buildZaloGatewayAuthHeaders(
+  authHeader?: string,
+  token?: string
+): Record<string, string> {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return {};
+
+  const rawHeader = String(authHeader || 'X-Internal-Token').trim();
+  const lower = rawHeader.toLowerCase();
+  if (lower === 'authorization-bearer' || lower === 'authorization' || lower === 'bearer') {
+    const val = /^bearer\s+/i.test(cleanToken) ? cleanToken : `Bearer ${cleanToken}`;
+    return { Authorization: val };
+  }
+
+  const safeHeaderName = /^[A-Za-z0-9-]+$/.test(rawHeader) ? rawHeader : 'X-Internal-Token';
+  return { [safeHeaderName]: cleanToken };
+}
+
+export function maskSecretToken(token?: string): string {
+  const clean = String(token || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 4) return '••••';
+  return `••••${clean.slice(-4)}`;
 }
 
 function selectTargetDataset(
