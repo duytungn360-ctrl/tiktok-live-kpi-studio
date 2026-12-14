@@ -30,14 +30,14 @@ for %%I in ("%TARGET_DIR%") do set "TARGET_DIR=%%~fI"
 echo [OK] Thu muc cap nhat: %TARGET_DIR%
 echo.
 
-echo [1/5] Dang dung rieng cua so va tien trinh KPI Studio tai cong 5178...
-taskkill /FI "WINDOWTITLE eq TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
-taskkill /FI "WINDOWTITLE eq Administrator: TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
-taskkill /FI "WINDOWTITLE eq Select TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
-taskkill /FI "WINDOWTITLE eq Select Administrator: TIKTOK LIVE KPI STUDIO*" /T /F >nul 2>&1
+echo [1/5] Dang dung rieng cua so cmd.exe va tien trinh KPI Studio tai cong 5178 (KHONG dung vao Chrome)...
+taskkill /FI "IMAGENAME eq cmd.exe" /FI "WINDOWTITLE eq TIKTOK LIVE KPI STUDIO - PORT 5178*" /F >nul 2>&1
+taskkill /FI "IMAGENAME eq cmd.exe" /FI "WINDOWTITLE eq Administrator: TIKTOK LIVE KPI STUDIO - PORT 5178*" /F >nul 2>&1
+taskkill /FI "IMAGENAME eq cmd.exe" /FI "WINDOWTITLE eq Select TIKTOK LIVE KPI STUDIO - PORT 5178*" /F >nul 2>&1
+taskkill /FI "IMAGENAME eq cmd.exe" /FI "WINDOWTITLE eq Select Administrator: TIKTOK LIVE KPI STUDIO - PORT 5178*" /F >nul 2>&1
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5178 " ^| findstr "LISTENING"') do (
     echo     - Dung PID %%a tren cong 5178...
-    taskkill /PID %%a /F >nul 2>&1
+    taskkill /FI "IMAGENAME eq node.exe" /PID %%a /F >nul 2>&1
 )
 timeout /t 2 /nobreak >nul
 

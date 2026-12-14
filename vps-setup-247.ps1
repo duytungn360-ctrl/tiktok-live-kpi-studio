@@ -21,14 +21,20 @@ $StartupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "TikTok_KPI_St
 
 function Stop-KpiStudioOnly {
     Write-Host "[*] Dang dung rieng tien trinh cu cua TikTok LIVE KPI Studio (cong 5178)..." -ForegroundColor Cyan
-    foreach ($titlePat in @(
-        "TIKTOK LIVE KPI STUDIO*",
-        "Administrator: TIKTOK LIVE KPI STUDIO*",
-        "Select TIKTOK LIVE KPI STUDIO*",
-        "Select Administrator: TIKTOK LIVE KPI STUDIO*"
-    )) {
-        cmd /c "taskkill /FI `"WINDOWTITLE eq $titlePat`" /T /F >nul 2>&1" | Out-Null
-    }
+    $protectedNames = @("chrome", "msedge", "firefox", "brave", "opera", "zalo")
+    # Layer 1: Strictly cmd.exe windows whose title matches START_KPI_STUDIO_VPS.bat (NEVER touches Chrome!)
+    try {
+        $cmdProcs = Get-Process -Name "cmd" -ErrorAction SilentlyContinue
+        foreach ($cp in $cmdProcs) {
+            if ($cp.Id -eq $PID) { continue }
+            $title = [string]$cp.MainWindowTitle
+            if ($title -like "*TIKTOK LIVE KPI STUDIO - PORT 5178*") {
+                Write-Host "    - Tat cua so cmd.exe cu: PID $($cp.Id)" -ForegroundColor DarkGray
+                Stop-Process -Id $cp.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+    # Layer 2: Strictly supervisor/daemon/bat/server.mjs processes ONLY
     try {
         $procs = Get-WmiObject Win32_Process -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
@@ -36,10 +42,14 @@ function Stop-KpiStudioOnly {
             $cl = [string]$p.CommandLine
             $pId = [int]$p.ProcessId
             if ($pId -eq $PID) { continue }
-            $isSup = ($cl -match "kpi-studio-supervisor\.ps1") -or ($cl -match "kpi-studio-daemon\.vbs")
+            $pNameBase = ([System.IO.Path]::GetFileNameWithoutExtension([string]$p.Name)).ToLowerInvariant()
+            if ($protectedNames -contains $pNameBase) { continue }
+
+            $isSup = (($p.Name -ieq "powershell.exe") -or ($p.Name -ieq "pwsh.exe")) -and ($cl -match "kpi-studio-supervisor\.ps1")
+            $isVbs = (($p.Name -ieq "wscript.exe") -or ($p.Name -ieq "cscript.exe")) -and ($cl -match "kpi-studio-daemon\.vbs")
             $isBat = ($p.Name -ieq "cmd.exe") -and ($cl -match "START_KPI_STUDIO_VPS\.bat")
             $isNode = ($p.Name -ieq "node.exe") -and ($cl -match "dist-server[/\\]server\.mjs")
-            if ($isSup -or $isBat -or $isNode) {
+            if ($isSup -or $isVbs -or $isBat -or $isNode) {
                 Write-Host "    - Tat tien trinh cu: $($p.Name) (PID $pId)" -ForegroundColor DarkGray
                 Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
             }
@@ -51,7 +61,10 @@ function Stop-KpiStudioOnly {
         $parts = ($line.ToString().Trim() -split '\s+')
         $procId = $parts[-1]
         if ($procId -match '^\d+$' -and [int]$procId -gt 0 -and [int]$procId -ne $PID) {
-            Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
+            $owner = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue
+            if ($owner -and ($owner.ProcessName -ieq "node")) {
+                Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     Start-Sleep -Seconds 1

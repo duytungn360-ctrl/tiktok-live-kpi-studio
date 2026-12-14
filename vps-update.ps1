@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Repo = "",
     [string]$Branch = "main",
     [string]$Token = "",
@@ -134,19 +134,26 @@ try {
     }
 
     Write-Host "[3/6] Dang dung rieng cua so & tien trinh cu cua KPI Studio (cong 5178)..." -ForegroundColor Cyan
-    Write-Host "    (An toan tuyet doi: KHONG dung vao cac du an khac tren cong 5055 / 8080)" -ForegroundColor DarkGray
+    Write-Host "    (An toan tuyet doi: KHONG dung vao Chrome/trinh duyet hay du an khac tren cong 5055 / 8080)" -ForegroundColor DarkGray
 
-    # Layer 1: Stop ONLY cmd.exe windows running START_KPI_STUDIO_VPS.bat (stop :LOOP parent FIRST!)
-    foreach ($titlePat in @(
-        "TIKTOK LIVE KPI STUDIO*",
-        "Administrator: TIKTOK LIVE KPI STUDIO*",
-        "Select TIKTOK LIVE KPI STUDIO*",
-        "Select Administrator: TIKTOK LIVE KPI STUDIO*"
-    )) {
-        cmd /c "taskkill /FI `"WINDOWTITLE eq $titlePat`" /T /F >nul 2>&1" | Out-Null
-    }
+    # Explicit browser/external app guard — NEVER touch Chrome, Edge, Firefox, Zalo, etc.
+    $protectedNames = @("chrome", "msedge", "firefox", "brave", "opera", "zalo")
 
-    # Layer 2: Surgical WMI match strictly on THIS project's START_KPI_STUDIO_VPS.bat or dist-server\server.mjs
+    # Layer 1: Stop ONLY cmd.exe windows whose title matches START_KPI_STUDIO_VPS.bat ("...PORT 5178...")
+    # NEVER run blanket taskkill /FI "WINDOWTITLE eq ..." without IMAGENAME=cmd.exe (would match browser tab titles!)
+    try {
+        $cmdProcs = Get-Process -Name "cmd" -ErrorAction SilentlyContinue
+        foreach ($cp in $cmdProcs) {
+            if ($cp.Id -eq $PID) { continue }
+            $title = [string]$cp.MainWindowTitle
+            if ($title -like "*TIKTOK LIVE KPI STUDIO - PORT 5178*") {
+                Write-Host "    - Tat cua so cmd.exe cu KPI Studio (PID $($cp.Id))"
+                Stop-Process -Id $cp.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+
+    # Layer 2: Surgical WMI match strictly on THIS project's supervisor/vbs/cmd/node processes ONLY
     try {
         $procs = Get-WmiObject Win32_Process -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
@@ -154,10 +161,14 @@ try {
             $cl = [string]$p.CommandLine
             $pId = [int]$p.ProcessId
             if ($pId -eq $PID) { continue }
-            $isSup = ($cl -match "kpi-studio-supervisor\.ps1") -or ($cl -match "kpi-studio-daemon\.vbs")
+            $pNameBase = ([System.IO.Path]::GetFileNameWithoutExtension([string]$p.Name)).ToLowerInvariant()
+            if ($protectedNames -contains $pNameBase) { continue }
+
+            $isSup = (($p.Name -ieq "powershell.exe") -or ($p.Name -ieq "pwsh.exe")) -and ($cl -match "kpi-studio-supervisor\.ps1")
+            $isVbs = (($p.Name -ieq "wscript.exe") -or ($p.Name -ieq "cscript.exe")) -and ($cl -match "kpi-studio-daemon\.vbs")
             $isOldLoop = ($p.Name -ieq "cmd.exe") -and ($cl -match "START_KPI_STUDIO_VPS\.bat")
             $isOldNode = ($p.Name -ieq "node.exe") -and ($cl -match "dist-server[/\\]server\.mjs")
-            if ($isSup -or $isOldLoop -or $isOldNode) {
+            if ($isSup -or $isVbs -or $isOldLoop -or $isOldNode) {
                 Write-Host "    - Tat tien trinh cu KPI Studio: $($p.Name) (PID $pId)"
                 Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
             }
@@ -168,14 +179,17 @@ try {
 
     Start-Sleep -Seconds 1
 
-    # Layer 3: Final safety check strictly on port :5178 ONLY (NEVER touches 5055 / 8080!)
+    # Layer 3: Final safety check strictly on node.exe LISTENING on port :5178 ONLY (NEVER touches Chrome or 5055 / 8080!)
     $portLines = netstat -ano | Select-String ":5178 " | Select-String "LISTENING"
     foreach ($line in $portLines) {
         $parts = ($line.ToString().Trim() -split '\s+')
         $procId = $parts[-1]
         if ($procId -match '^\d+$' -and [int]$procId -gt 0 -and [int]$procId -ne $PID) {
-            Write-Host "    - Giai phong cong 5178 (PID $procId)..."
-            Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
+            $owner = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue
+            if ($owner -and ($owner.ProcessName -ieq "node")) {
+                Write-Host "    - Giai phong cong 5178 (node.exe PID $procId)..."
+                Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     Start-Sleep -Seconds 2
