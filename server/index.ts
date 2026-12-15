@@ -1316,6 +1316,9 @@ let autoSyncAttemptDate = '';
 let autoSyncFailCountToday = 0;
 let lastAutoSyncAttemptTs = 0;
 let lastZaloMorningAttemptTs = 0;
+let lastAfternoonSyncDate = '';
+let afternoonSyncFailCountToday = 0;
+let lastAfternoonSyncAttemptTs = 0;
 let lastEveningSyncDate = '';
 let eveningReminderAttemptDate = '';
 let eveningReminderFailCountToday = 0;
@@ -1512,6 +1515,47 @@ async function runChromeSchedulerTick() {
       }
     }
 
+    // 1a. Daily 15:30 VN Afternoon Backstage Sync — right after TikTok's official 08:00 UTC (15:00 VN) daily settlement!
+    if (
+      bsCfg.autoSyncEnabled &&
+      lastAfternoonSyncDate !== vnNow.dateStr &&
+      vnNow.minutesSinceMidnight >= 15 * 60 + 25 &&
+      vnNow.minutesSinceMidnight < 15 * 60 + 55 &&
+      !backstageSyncInProgress
+    ) {
+      if (afternoonSyncFailCountToday > 0 && Date.now() - lastAfternoonSyncAttemptTs < 5 * 60_000) {
+        // wait 5 min before retry
+      } else if (afternoonSyncFailCountToday < 2) {
+        lastAfternoonSyncAttemptTs = Date.now();
+        console.log(
+          `[BACKSTAGE SCHEDULER] 🕒 Sau mốc chốt 15:00 VN của TikTok (${vnNow.displayDate}) — Đồng bộ Backstage 15:30 để chuẩn hóa số liệu trước buổi tối...`
+        );
+        try {
+          const log = await withHardTimeout(
+            executeChromeBackstageSync('chrome_manual'),
+            180_000,
+            'Đồng bộ chốt chiều 15:30'
+          );
+          if (log.status === 'ok') {
+            lastAfternoonSyncDate = vnNow.dateStr;
+            afternoonSyncFailCountToday = 0;
+          } else {
+            afternoonSyncFailCountToday += 1;
+          }
+          console.log(`[BACKSTAGE SCHEDULER] [15:30 ${log.status.toUpperCase()}] ${log.message}`);
+        } catch (err) {
+          afternoonSyncFailCountToday += 1;
+          backstageSyncInProgress = false;
+          console.warn(
+            `[BACKSTAGE SCHEDULER] ⚠️ Timeout/lỗi đồng bộ 15:30: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+    if (lastAfternoonSyncDate && lastAfternoonSyncDate !== vnNow.dateStr && vnNow.minutesSinceMidnight < 15 * 60) {
+      afternoonSyncFailCountToday = 0;
+    }
+
     // 1b. Last 5 Days Sprint Refresh — 18:50 VN Backstage sync right before the 19:00 Evening LIVE reminder!
     const [vnY, vnM] = vnNow.monthKey.split('-').map(Number);
     const daysInVnMonth = new Date(Date.UTC(vnY || 2026, vnM || 1, 0)).getUTCDate();
@@ -1555,6 +1599,9 @@ async function runChromeSchedulerTick() {
       const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
       const nearScheduledJob =
         (bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10) ||
+        (bsCfg.autoSyncEnabled &&
+          vnNow.minutesSinceMidnight >= 15 * 60 + 20 &&
+          vnNow.minutesSinceMidnight <= 15 * 60 + 40) ||
         (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5) ||
         (bsCfg.autoSyncEnabled &&
           isLast5SprintDays &&

@@ -6801,6 +6801,9 @@ var autoSyncAttemptDate = "";
 var autoSyncFailCountToday = 0;
 var lastAutoSyncAttemptTs = 0;
 var lastZaloMorningAttemptTs = 0;
+var lastAfternoonSyncDate = "";
+var afternoonSyncFailCountToday = 0;
+var lastAfternoonSyncAttemptTs = 0;
 var lastEveningSyncDate = "";
 var eveningReminderAttemptDate = "";
 var eveningReminderFailCountToday = 0;
@@ -6958,6 +6961,38 @@ async function runChromeSchedulerTick() {
         }
       }
     }
+    if (bsCfg.autoSyncEnabled && lastAfternoonSyncDate !== vnNow.dateStr && vnNow.minutesSinceMidnight >= 15 * 60 + 25 && vnNow.minutesSinceMidnight < 15 * 60 + 55 && !backstageSyncInProgress) {
+      if (afternoonSyncFailCountToday > 0 && Date.now() - lastAfternoonSyncAttemptTs < 5 * 6e4) {
+      } else if (afternoonSyncFailCountToday < 2) {
+        lastAfternoonSyncAttemptTs = Date.now();
+        console.log(
+          `[BACKSTAGE SCHEDULER] \u{1F552} Sau m\u1ED1c ch\u1ED1t 15:00 VN c\u1EE7a TikTok (${vnNow.displayDate}) \u2014 \u0110\u1ED3ng b\u1ED9 Backstage 15:30 \u0111\u1EC3 chu\u1EA9n h\xF3a s\u1ED1 li\u1EC7u tr\u01B0\u1EDBc bu\u1ED5i t\u1ED1i...`
+        );
+        try {
+          const log = await withHardTimeout(
+            executeChromeBackstageSync("chrome_manual"),
+            18e4,
+            "\u0110\u1ED3ng b\u1ED9 ch\u1ED1t chi\u1EC1u 15:30"
+          );
+          if (log.status === "ok") {
+            lastAfternoonSyncDate = vnNow.dateStr;
+            afternoonSyncFailCountToday = 0;
+          } else {
+            afternoonSyncFailCountToday += 1;
+          }
+          console.log(`[BACKSTAGE SCHEDULER] [15:30 ${log.status.toUpperCase()}] ${log.message}`);
+        } catch (err) {
+          afternoonSyncFailCountToday += 1;
+          backstageSyncInProgress = false;
+          console.warn(
+            `[BACKSTAGE SCHEDULER] \u26A0\uFE0F Timeout/l\u1ED7i \u0111\u1ED3ng b\u1ED9 15:30: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+    }
+    if (lastAfternoonSyncDate && lastAfternoonSyncDate !== vnNow.dateStr && vnNow.minutesSinceMidnight < 15 * 60) {
+      afternoonSyncFailCountToday = 0;
+    }
     const [vnY, vnM] = vnNow.monthKey.split("-").map(Number);
     const daysInVnMonth = new Date(Date.UTC(vnY || 2026, vnM || 1, 0)).getUTCDate();
     const isLast5SprintDays = daysInVnMonth - vnNow.dayOfMonth <= 4;
@@ -6985,7 +7020,7 @@ async function runChromeSchedulerTick() {
       const syncMin = parseTimeToMinutes(bsCfg.syncTime);
       const zCfg = loadZaloConfig();
       const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
-      const nearScheduledJob = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5 || bsCfg.autoSyncEnabled && isLast5SprintDays && vnNow.minutesSinceMidnight >= 18 * 60 + 45 && vnNow.minutesSinceMidnight <= 19 * 60 + 2;
+      const nearScheduledJob = bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 10 || bsCfg.autoSyncEnabled && vnNow.minutesSinceMidnight >= 15 * 60 + 20 && vnNow.minutesSinceMidnight <= 15 * 60 + 40 || zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 5 || bsCfg.autoSyncEnabled && isLast5SprintDays && vnNow.minutesSinceMidnight >= 18 * 60 + 45 && vnNow.minutesSinceMidnight <= 19 * 60 + 2;
       if (!nearScheduledJob) {
         const wdState = loadWatchdogState();
         const intervalMs = Math.max(15, wdCfg.intervalMinutes || 60) * 6e4;
