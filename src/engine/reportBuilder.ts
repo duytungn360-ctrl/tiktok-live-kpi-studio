@@ -4,6 +4,7 @@ import type {
   MonthDataset,
   ZaloReportConfig,
 } from '../types/kpi';
+import { buildTierKeepVsBounceAnalysis } from './managementCoach';
 import {
   formatMinutesShort,
   indexRealtimeRecords,
@@ -624,6 +625,20 @@ function buildDailyBriefingMessages(
         m2.push(`  ▸ Năng động: ${formatUsd(ps.card2ActivityBonus)} (+${formatUsd(floorCents(ps.card2ActivityBonus - summary.card2ActivityBonus))})`);
         m2.push(`  ▸ Doanh thu (${(ps.revenueRate * 100).toFixed(0)}%): ${formatUsd(ps.card3RevenueBonus)} (+${formatUsd(floorCents(ps.card3RevenueBonus - summary.card3RevenueBonus))})`);
         m2.push(`  ▸ Ngôi sao: ${formatUsd(ps.card4StarMaintainBonus)} (+${formatUsd(floorCents(ps.card4StarMaintainBonus - summary.card4StarMaintainBonus))})`);
+      }
+    }
+
+    // Days 22–31: Automatic Strategic Keep-vs-Bounce analysis for dropped-tier pillars!
+    if (dataset.daysInMonth - dataset.currentDay <= 9) {
+      const keepVsBounce = buildTierKeepVsBounceAnalysis(dataset, nowDate);
+      if (keepVsBounce.length > 0) {
+        m2.push('');
+        m2.push(`───────────────────`);
+        m2.push(`⚖️ CHIẾN THUẬT CUỐI THÁNG (KÉO GIỮ BẬC HAY BUÔNG BÀN ĐẠP 4%):`);
+        keepVsBounce.slice(0, 3).forEach((item) => {
+          m2.push(`• @${item.creatorId} (B${item.prevMonthTier} → B${item.currentTier}): ${item.verdictLabel}`);
+          m2.push(`  → ${item.rationale}`);
+        });
       }
     }
 

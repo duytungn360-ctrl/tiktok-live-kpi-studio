@@ -102,6 +102,29 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
     const lastLiveEndTs = Number.isFinite(rawEndTs) && rawEndTs > 0 ? Math.floor(rawEndTs) : null;
     const rawBaseDate = String(r.backstage_baseline_date || '').trim();
     const backstageBaselineDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBaseDate) ? rawBaseDate : undefined;
+    const offlineText = String(r.offline_text || '').trim();
+    let offlineDays: number | undefined;
+    const offMatch = /off\s+(\d+)\s*ng[aà]y/i.exec(offlineText);
+    if (offMatch) {
+      offlineDays = parseInt(offMatch[1], 10);
+    } else if (/h[oô]m qua/i.test(offlineText)) {
+      offlineDays = 1;
+    }
+
+    // Read per-idol Zalo group mapping from Port 8080 (read-only; safety-filtered later against management/shared groups!)
+    let zaloGroupId = String(
+      r.own_zalo_group_id || r.zalo_group_id || r.effective_zalo_group_id || ''
+    ).trim();
+    let zaloGroupName = String(
+      r.own_zalo_group_name || r.zalo_group_name || r.effective_zalo_group_name || ''
+    ).trim();
+    if (!zaloGroupId && Array.isArray(r.linked_zalo_groups) && r.linked_zalo_groups.length > 0) {
+      const firstGrp = r.linked_zalo_groups[0] as Record<string, unknown>;
+      if (firstGrp && typeof firstGrp === 'object') {
+        zaloGroupId = String(firstGrp.group_id || firstGrp.id || '').trim();
+        zaloGroupName = String(firstGrp.group_name || firstGrp.name || '').trim();
+      }
+    }
 
     out.push({
       creatorId,
@@ -118,8 +141,11 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
       monthLiveDays,
       backstageBaselineDate,
       lastLiveEndTs,
-      offlineText: String(r.offline_text || '').trim(),
+      offlineText,
+      offlineDays,
       groupName: String(r.group_name || '').trim() || undefined,
+      zaloGroupId: zaloGroupId || undefined,
+      zaloGroupName: zaloGroupName || undefined,
     });
   }
   return out;

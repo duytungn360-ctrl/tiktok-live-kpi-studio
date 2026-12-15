@@ -570,7 +570,10 @@ export interface IdolRealtimeRecord {
   backstageBaselineDate?: string; // YYYY-MM-DD from port 8080 if set
   lastLiveEndTs: number | null; // Unix epoch seconds
   offlineText: string;
+  offlineDays?: number; // parsed days offline (>= 0)
   groupName?: string;
+  zaloGroupId?: string; // per-idol Zalo group ID from Port 8080 (if mapped)
+  zaloGroupName?: string;
 }
 
 export interface DailyRealtimeCreatorLedger {
@@ -655,6 +658,90 @@ export interface IdolWebRealtimeState {
   dailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
   alertHistory: RealtimeAlertLog[];
 }
+
+export interface ManagementCoachConfig {
+  // Feature 1: Early Absent & Drop-Risk Alerts -> Management Group
+  alertPillarAbsentEnabled: boolean; // default true
+  pillarAbsentDaysThreshold: number; // default 2 days
+  // Feature 2 & 4: Keep-vs-Bounce Strategy & Final-7-Days Card 3 Sprint Countdown -> Management Group
+  includeKeepVsBounceInMorning: boolean; // default true (Days 22–31)
+  sprintCountdownEnabled: boolean; // default true (Days 25–31)
+  sprintCountdownTimes: string[]; // default ["21:00", "23:00"]
+  sprintStartDayFromEnd: number; // default 7 (last 7 days of month)
+  // Feature 3: Direct Per-Idol Private Zalo Group Coaching (Safety-first: OFF by default!)
+  directIdolCoachingEnabled: boolean; // default false until user verifies group mappings & enables
+  enabledIdolIds: string[]; // explicit opt-in creator IDs (lowercase)
+  idolGroupOverrides: Record<string, { groupId: string; groupName: string }>; // optional manual private group override
+  personalShortLiveRescue: boolean; // default true
+  personalDailyGoalReminder: boolean; // default true
+  personalReminderTime: string; // default "19:30"
+  personalMilestoneCongrats: boolean; // default true
+}
+
+export interface CoachDeliveryLog {
+  id: string;
+  sentAtVn: string;
+  kind:
+    | 'pillar_absent'
+    | 'sprint_countdown'
+    | 'personal_short_live'
+    | 'personal_daily_goal'
+    | 'personal_milestone_win';
+  creatorId?: string;
+  targetGroupId: string;
+  targetGroupName: string;
+  summary: string;
+  ok: boolean;
+  statusMessage: string;
+}
+
+export interface ManagementCoachState {
+  initializedMilestones: boolean;
+  lastRunDate: string | null; // YYYY-MM-DD VN
+  /** creatorId -> YYYY-MM-DD last alerted absent (cooldown 2 days) */
+  lastAbsentAlertDate: Record<string, string>;
+  /** completed sprint slots today e.g. ["21:00"] */
+  completedSprintSlotsToday: string[];
+  /** daily dedup for personal idol messages */
+  personalShortLiveSentToday: string[];
+  personalDailyGoalSentToday: string[];
+  personalMilestoneSentKeys: string[]; // e.g. "2026-12_ubb3008_act2"
+  /** baseline tracker for milestone celebration (prevents spamming old achievements!) */
+  knownCreatorMilestones: Record<string, { month: string; tier: number; activityLevel: number }>;
+  history: CoachDeliveryLog[];
+}
+
+export interface KeepVsBounceRecommendation {
+  creatorId: string;
+  prevMonthTier: number;
+  currentTier: number;
+  currentDiamonds: number;
+  targetDiamonds: number;
+  gapDiamonds: number;
+  dailyNeededDiamonds: number;
+  directCard1GainUsd: number;
+  dominoCard3GainUsd: number;
+  totalRescueValueUsd: number;
+  nextMonthBounceExtraUsd: number;
+  roiPer1kDiamonds: number;
+  verdict: 'PULL_HARD' | 'SELECTIVE' | 'BOUNCE_NEXT_MONTH';
+  verdictLabel: string;
+  rationale: string;
+}
+
+export interface MappedIdolPrivateGroup {
+  creatorId: string;
+  displayId: string;
+  groupId: string;
+  groupName: string;
+  source: 'override' | 'idol_web' | 'none';
+  isSafePrivateGroup: boolean;
+  unsafeReason?: string;
+  optedIn: boolean;
+  goalSummary: string;
+  sampleMessage: string;
+}
+
 
 
 

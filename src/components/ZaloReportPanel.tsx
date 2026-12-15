@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { buildZaloReportMessage, getDefaultZaloConfig } from '../engine/reportBuilder';
 import { BackstageSyncCard } from './BackstageSyncCard';
+import { ManagementCoachPanel } from './ManagementCoachPanel';
 import { RealtimeIdolCard } from './RealtimeIdolCard';
 import { RecruiterPanel } from './RecruiterPanel';
 import { WatchdogPanel } from './WatchdogPanel';
@@ -445,6 +446,9 @@ export const ZaloReportPanel: React.FC<Props> = ({
 
       {/* Realtime Idol Live Overlay & Event Alerts (Read-Only from TikTok Idol Web Port 8080) */}
       <RealtimeIdolCard serverConnected={serverConnected} />
+
+      {/* Automated Management Coach & Bonus Optimizer (Features ①②③④) */}
+      <ManagementCoachPanel serverConnected={serverConnected} />
 
       {/* Automated Notifications & Violation Center Watchdog */}
       <WatchdogPanel serverConnected={serverConnected} />

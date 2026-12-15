@@ -16,6 +16,15 @@ import {
   getInitialRecruiterState,
 } from '../src/engine/recruiterEngine';
 import {
+  buildFinalSprintCountdownMessage,
+  buildTierKeepVsBounceAnalysis,
+  detectPillarAbsentAlerts,
+  evaluateDirectIdolCoaching,
+  getDefaultManagementCoachConfig,
+  getInitialManagementCoachState,
+  resolveMappedIdolPrivateGroups,
+} from '../src/engine/managementCoach';
+import {
   buildPrimeTimeRealtimeCheckMessage,
   evaluateRealtimeEventAlerts,
   getDefaultIdolWebRealtimeConfig,
@@ -51,6 +60,8 @@ import type {
   IdolWebRealtimeAuthMeta,
   IdolWebRealtimeConfig,
   IdolWebRealtimeState,
+  ManagementCoachConfig,
+  ManagementCoachState,
   MonthDataset,
   RecruiterRunLog,
   ZaloDeliveryLog,
@@ -103,6 +114,8 @@ const REC_CONFIG_FILE = path.join(DATA_DIR, 'recruiter_config.json');
 const REC_STATE_FILE = path.join(DATA_DIR, 'recruiter_state.json');
 const RT_CONFIG_FILE = path.join(DATA_DIR, 'idol_web_realtime_config.json');
 const RT_STATE_FILE = path.join(DATA_DIR, 'idol_web_realtime_state.json');
+const COACH_CONFIG_FILE = path.join(DATA_DIR, 'management_coach_config.json');
+const COACH_STATE_FILE = path.join(DATA_DIR, 'management_coach_state.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -503,6 +516,90 @@ function saveRealtimeState(state: IdolWebRealtimeState) {
   atomicWriteJson(RT_STATE_FILE, state);
 }
 
+function loadCoachConfig(): ManagementCoachConfig {
+  const defaults = getDefaultManagementCoachConfig();
+  try {
+    if (fs.existsSync(COACH_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(COACH_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          ...defaults,
+          ...parsed,
+          sprintCountdownTimes:
+            Array.isArray(parsed.sprintCountdownTimes) && parsed.sprintCountdownTimes.length > 0
+              ? parsed.sprintCountdownTimes
+              : defaults.sprintCountdownTimes,
+          enabledIdolIds: Array.isArray(parsed.enabledIdolIds) ? parsed.enabledIdolIds : [],
+          idolGroupOverrides:
+            parsed.idolGroupOverrides && typeof parsed.idolGroupOverrides === 'object'
+              ? parsed.idolGroupOverrides
+              : {},
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return defaults;
+}
+
+function saveCoachConfig(cfg: ManagementCoachConfig) {
+  atomicWriteJson(COACH_CONFIG_FILE, cfg);
+}
+
+function loadCoachState(): ManagementCoachState {
+  const empty = getInitialManagementCoachState();
+  try {
+    if (fs.existsSync(COACH_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(COACH_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const vnToday = getVnTimeParts().dateStr;
+        const isNewDay = parsed.lastRunDate && parsed.lastRunDate !== vnToday;
+        return {
+          ...empty,
+          ...parsed,
+          lastRunDate: isNewDay ? vnToday : parsed.lastRunDate ?? vnToday,
+          lastAbsentAlertDate:
+            parsed.lastAbsentAlertDate && typeof parsed.lastAbsentAlertDate === 'object'
+              ? parsed.lastAbsentAlertDate
+              : {},
+          completedSprintSlotsToday: isNewDay
+            ? []
+            : Array.isArray(parsed.completedSprintSlotsToday)
+            ? parsed.completedSprintSlotsToday
+            : [],
+          personalShortLiveSentToday: isNewDay
+            ? []
+            : Array.isArray(parsed.personalShortLiveSentToday)
+            ? parsed.personalShortLiveSentToday
+            : [],
+          personalDailyGoalSentToday: isNewDay
+            ? []
+            : Array.isArray(parsed.personalDailyGoalSentToday)
+            ? parsed.personalDailyGoalSentToday
+            : [],
+          personalMilestoneSentKeys: Array.isArray(parsed.personalMilestoneSentKeys)
+            ? parsed.personalMilestoneSentKeys.slice(-300)
+            : [],
+          knownCreatorMilestones:
+            parsed.knownCreatorMilestones && typeof parsed.knownCreatorMilestones === 'object'
+              ? parsed.knownCreatorMilestones
+              : {},
+          history: Array.isArray(parsed.history) ? parsed.history : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveCoachState(state: ManagementCoachState) {
+  state.history = state.history.slice(0, 60);
+  atomicWriteJson(COACH_STATE_FILE, state);
+}
+
 function sanitizeRealtimeConfigForClient(cfg: IdolWebRealtimeConfig): {
   config: IdolWebRealtimeConfig;
   authMeta: IdolWebRealtimeAuthMeta;
@@ -762,11 +859,14 @@ async function fetchZaloGroups(
 
 async function sendRawZaloMessage(
   config: ZaloReportConfig,
-  rawText: string
+  rawText: string,
+  targetOverride?: { groupId: string; groupName?: string }
 ): Promise<{ ok: boolean; statusMessage: string }> {
   const safeMessage = rawText.trim().replace(/^#+/, '📊 ');
-  const targetGroupId = String(config.targetGroupId || '').trim();
-  const targetGroupName = String(config.targetGroupName || targetGroupId).trim();
+  const targetGroupId = String(targetOverride?.groupId || config.targetGroupId || '').trim();
+  const targetGroupName = String(
+    targetOverride?.groupName || (targetOverride ? targetOverride.groupId : config.targetGroupName) || targetGroupId
+  ).trim();
   const companyId = String(config.companyId || 'comp_default').trim();
   const base = cleanGatewayUrl(config.zaloGatewayUrl);
   const effAuth = resolveEffectiveZaloAuth(config);
@@ -1686,6 +1786,179 @@ let lastRealtimeZaloFailTs = 0;
 let primeTimeAttemptDate = '';
 let primeTimeFailCountToday = 0;
 let lastPrimeTimeAttemptTs = 0;
+let sprintAttemptDate = '';
+const sprintSlotAttempts = new Map<string, { count: number; lastTs: number }>();
+
+async function runManagementCoachCycle(
+  snapshot: IdolRealtimeFeedSnapshot | null,
+  vnNow: ReturnType<typeof getVnTimeParts>
+) {
+  const coachCfg = loadCoachConfig();
+  const coachState = loadCoachState();
+  const zCfg = loadZaloConfig();
+  const rtState = loadRealtimeState();
+  const mgmtGid = String(zCfg.targetGroupId || '').trim();
+  const mgmtGname = String(zCfg.targetGroupName || mgmtGid).trim();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  let stateDirty = false;
+
+  // 1. Feature ① — Pillar Absent >= N Days Alert (Management Group, active hours)
+  if (snapshot && mgmtGid && coachCfg.alertPillarAbsentEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000) {
+    const absRes = detectPillarAbsentAlerts({
+      dataset,
+      snapshot,
+      config: coachCfg,
+      state: coachState,
+      vnNow,
+    });
+    for (const al of absRes.alertsToSend.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, al.message);
+      if (sendRes.ok) {
+        coachState.lastAbsentAlertDate[normalizeIdolHandle(al.creatorId)] = vnNow.dateStr;
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_abs_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'pillar_absent',
+        creatorId: al.creatorId,
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: al.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      stateDirty = true;
+      if (!sendRes.ok) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+
+  // 2. Feature ③ — Direct Per-Idol Private Zalo Group Coaching (Safety-first: OFF by default + explicit allowlist + hard isolation!)
+  if (snapshot) {
+    const remMin = parseTimeToMinutes(coachCfg.personalReminderTime || '19:30');
+    const inPersonalReminderWindow =
+      vnNow.minutesSinceMidnight >= remMin && vnNow.minutesSinceMidnight < remMin + 45;
+
+    const directEval = evaluateDirectIdolCoaching({
+      dataset,
+      snapshot,
+      dailyLedger: rtState.dailyLedger,
+      coachConfig: coachCfg,
+      coachState,
+      managementGroupId: mgmtGid,
+      vnNow,
+      allowDailyReminderNow: inPersonalReminderWindow,
+    });
+
+    // Always keep milestone baseline fresh & persisted (even when OFF) so enabling later NEVER spams past wins!
+    const prevMilestonesJson = JSON.stringify(coachState.knownCreatorMilestones || {});
+    const nextMilestonesJson = JSON.stringify(directEval.nextKnownMilestones || {});
+    if (prevMilestonesJson !== nextMilestonesJson) {
+      coachState.knownCreatorMilestones = directEval.nextKnownMilestones;
+      stateDirty = true;
+    }
+    if (!coachState.initializedMilestones) {
+      coachState.initializedMilestones = true;
+      stateDirty = true;
+    }
+
+    if (
+      coachCfg.directIdolCoachingEnabled &&
+      directEval.messages.length > 0 &&
+      Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000
+    ) {
+      for (const m of directEval.messages.slice(0, 6)) {
+        // Double defensive server-side safety guard: NEVER send personal idol message to mgmt group or with '$'!
+        if (!m.targetGroupId || (mgmtGid && m.targetGroupId === mgmtGid) || m.message.includes('$')) {
+          continue;
+        }
+        const sendRes = await sendRawZaloMessage(zCfg, m.message, {
+          groupId: m.targetGroupId,
+          groupName: m.targetGroupName,
+        });
+        if (sendRes.ok) {
+          if (m.kind === 'personal_short_live' && !coachState.personalShortLiveSentToday.includes(m.dedupKey)) {
+            coachState.personalShortLiveSentToday.push(m.dedupKey);
+          } else if (m.kind === 'personal_daily_goal' && !coachState.personalDailyGoalSentToday.includes(m.dedupKey)) {
+            coachState.personalDailyGoalSentToday.push(m.dedupKey);
+          } else if (m.kind === 'personal_milestone_win' && !coachState.personalMilestoneSentKeys.includes(m.dedupKey)) {
+            coachState.personalMilestoneSentKeys.push(m.dedupKey);
+          }
+        } else {
+          lastRealtimeZaloFailTs = Date.now();
+        }
+        coachState.history.unshift({
+          id: `${Date.now()}_per_${Math.random().toString(36).slice(2, 5)}`,
+          sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+          kind: m.kind,
+          creatorId: m.creatorId,
+          targetGroupId: m.targetGroupId,
+          targetGroupName: m.targetGroupName,
+          summary: m.summary,
+          ok: sendRes.ok,
+          statusMessage: sendRes.statusMessage,
+        });
+        stateDirty = true;
+        if (!sendRes.ok) break;
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+    }
+  }
+
+  // 3. Feature ④ — Final-7-Days Card 3 Sprint Countdown + Keep-vs-Bounce Brief (Management Group)
+  const [vnY, vnM] = vnNow.monthKey.split('-').map(Number);
+  const daysInVnMonth = new Date(Date.UTC(vnY || 2026, vnM || 1, 0)).getUTCDate();
+  const isFinalSprintDays =
+    daysInVnMonth - vnNow.dayOfMonth < Math.max(1, coachCfg.sprintStartDayFromEnd || 7);
+
+  if (coachCfg.sprintCountdownEnabled && isFinalSprintDays && mgmtGid) {
+    if (sprintAttemptDate !== vnNow.dateStr) {
+      sprintAttemptDate = vnNow.dateStr;
+      sprintSlotAttempts.clear();
+    }
+    const dueSlot = coachCfg.sprintCountdownTimes.find((slot) => {
+      if (coachState.completedSprintSlotsToday.includes(slot)) return false;
+      const att = sprintSlotAttempts.get(slot);
+      if (att && (att.count >= 2 || Date.now() - att.lastTs < 5 * 60_000)) return false;
+      const sMin = parseTimeToMinutes(slot);
+      return vnNow.minutesSinceMidnight >= sMin && vnNow.minutesSinceMidnight < sMin + 35;
+    });
+
+    if (dueSlot) {
+      const prev = sprintSlotAttempts.get(dueSlot) || { count: 0, lastTs: 0 };
+      sprintSlotAttempts.set(dueSlot, { count: prev.count + 1, lastTs: Date.now() });
+      const msg = buildFinalSprintCountdownMessage({
+        dataset,
+        snapshot,
+        dailyLedger: rtState.dailyLedger,
+        vnNow,
+      });
+      const sendRes = await sendRawZaloMessage(zCfg, msg);
+      if (sendRes.ok) {
+        coachState.completedSprintSlotsToday.push(dueSlot);
+        console.log(`[COACH] 🏁 Đã gửi Đếm ngược nước rút Quỹ 3 (${dueSlot}) vào nhóm quản lý!`);
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_spr_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'sprint_countdown',
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: `Đếm ngược chốt tháng & Quỹ 3 (${dueSlot})`,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      stateDirty = true;
+    }
+  }
+
+  if (stateDirty) {
+    coachState.lastRunDate = vnNow.dateStr;
+    saveCoachState(coachState);
+  }
+}
 
 async function executeRealtimePoll(
   trigger: 'auto' | 'manual',
@@ -1806,11 +2079,15 @@ async function runRealtimeSchedulerTick() {
   realtimeSchedulerBusy = true;
   try {
     const rtCfg = loadRealtimeConfig();
+    const vnNow = getVnTimeParts();
     if (!rtCfg.enabled || !rtCfg.username.trim() || !String(rtCfg.pin || '').trim()) {
+      // Still allow end-of-month Card 3 sprint countdown even if Port 8080 realtime is off
+      if (!isWithinQuietHours(vnNow, '00:30', '07:00')) {
+        await runManagementCoachCycle(null, vnNow);
+      }
       return;
     }
 
-    const vnNow = getVnTimeParts();
     const rtState = loadRealtimeState();
     const zCfg = loadZaloConfig();
     const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
@@ -1823,7 +2100,11 @@ async function runRealtimeSchedulerTick() {
     if (!inQuiet) {
       const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1000;
       if (elapsedMs >= intervalMs) {
-        await executeRealtimePoll('auto', { dispatchAlerts: true });
+        const pollOut = await executeRealtimePoll('auto', { dispatchAlerts: true });
+        await runManagementCoachCycle(pollOut.snapshot, vnNow);
+      } else {
+        // Still evaluate time-bound Coach slots (e.g. final-7-days sprint countdown) using latest snapshot
+        await runManagementCoachCycle(getCachedIdolWebSnapshot(), vnNow);
       }
     } else {
       const isPreUtcBoundaryWindow =
@@ -2629,6 +2910,215 @@ app.post('/api/zalo/send-now', async (req, res) => {
   saveZaloState(state);
 
   res.status(log.ok ? 200 : 400).json({ ok: log.ok, log, state });
+});
+
+// ── Management Coach & Bonus Optimizer Endpoints (Features ①②③④) ──
+app.get('/api/coach/status', (_req, res) => {
+  const vnNow = getVnTimeParts();
+  const coachCfg = loadCoachConfig();
+  const coachState = loadCoachState();
+  const zCfg = loadZaloConfig();
+  const rtState = loadRealtimeState();
+  const snapshot = getCachedIdolWebSnapshot();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const rtIndex = indexRealtimeRecords(snapshot, 60 * 60_000);
+  const reconciled = rtIndex.fresh
+    ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
+        dailyLedger: rtState.dailyLedger,
+        fetchedAtVn: snapshot?.fetchedAtVn,
+      })
+    : null;
+  const effDataset = reconciled ? reconciled.dataset : dataset;
+  const keepVsBounce = buildTierKeepVsBounceAnalysis(effDataset);
+  const absentRes = snapshot
+    ? detectPillarAbsentAlerts({
+        dataset: effDataset,
+        snapshot,
+        config: coachCfg,
+        state: coachState,
+        vnNow,
+      })
+    : { allAbsentPillars: [], alertsToSend: [] };
+  const mappedIdols = resolveMappedIdolPrivateGroups({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    coachConfig: coachCfg,
+    managementGroupId: zCfg.targetGroupId,
+  });
+  const sprintPreview = buildFinalSprintCountdownMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
+
+  res.json({
+    ok: true,
+    config: coachCfg,
+    state: {
+      ...coachState,
+      knownCreatorMilestones: undefined,
+    },
+    strategy: {
+      keepVsBounce,
+      absentPillars: absentRes.allAbsentPillars,
+      mappedIdols,
+      sprintPreview,
+      reconciliationLine: reconciled?.meta.summaryLine || null,
+    },
+    vnTime: vnNow,
+  });
+});
+
+app.put('/api/coach/config', (req, res) => {
+  const cur = loadCoachConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const next: ManagementCoachConfig = {
+    ...cur,
+    alertPillarAbsentEnabled:
+      p.alertPillarAbsentEnabled !== undefined
+        ? Boolean(p.alertPillarAbsentEnabled)
+        : cur.alertPillarAbsentEnabled,
+    pillarAbsentDaysThreshold:
+      Number.isFinite(Number(p.pillarAbsentDaysThreshold)) && Number(p.pillarAbsentDaysThreshold) >= 2
+        ? Math.min(7, Math.round(Number(p.pillarAbsentDaysThreshold)))
+        : cur.pillarAbsentDaysThreshold,
+    includeKeepVsBounceInMorning:
+      p.includeKeepVsBounceInMorning !== undefined
+        ? Boolean(p.includeKeepVsBounceInMorning)
+        : cur.includeKeepVsBounceInMorning,
+    sprintCountdownEnabled:
+      p.sprintCountdownEnabled !== undefined
+        ? Boolean(p.sprintCountdownEnabled)
+        : cur.sprintCountdownEnabled,
+    sprintCountdownTimes:
+      Array.isArray(p.sprintCountdownTimes) && p.sprintCountdownTimes.length > 0
+        ? p.sprintCountdownTimes.filter((t: unknown) => typeof t === 'string' && /^\d{2}:\d{2}$/.test(t))
+        : cur.sprintCountdownTimes,
+    sprintStartDayFromEnd:
+      Number.isFinite(Number(p.sprintStartDayFromEnd)) && Number(p.sprintStartDayFromEnd) >= 3
+        ? Math.min(15, Math.round(Number(p.sprintStartDayFromEnd)))
+        : cur.sprintStartDayFromEnd,
+    directIdolCoachingEnabled:
+      p.directIdolCoachingEnabled !== undefined
+        ? Boolean(p.directIdolCoachingEnabled)
+        : cur.directIdolCoachingEnabled,
+    enabledIdolIds: Array.isArray(p.enabledIdolIds)
+      ? Array.from(new Set(p.enabledIdolIds.map((x: unknown) => normalizeIdolHandle(x)).filter(Boolean)))
+      : cur.enabledIdolIds,
+    idolGroupOverrides:
+      p.idolGroupOverrides && typeof p.idolGroupOverrides === 'object'
+        ? (p.idolGroupOverrides as ManagementCoachConfig['idolGroupOverrides'])
+        : cur.idolGroupOverrides,
+    personalShortLiveRescue:
+      p.personalShortLiveRescue !== undefined
+        ? Boolean(p.personalShortLiveRescue)
+        : cur.personalShortLiveRescue,
+    personalDailyGoalReminder:
+      p.personalDailyGoalReminder !== undefined
+        ? Boolean(p.personalDailyGoalReminder)
+        : cur.personalDailyGoalReminder,
+    personalReminderTime:
+      typeof p.personalReminderTime === 'string' && /^\d{2}:\d{2}$/.test(p.personalReminderTime)
+        ? p.personalReminderTime
+        : cur.personalReminderTime,
+    personalMilestoneCongrats:
+      p.personalMilestoneCongrats !== undefined
+        ? Boolean(p.personalMilestoneCongrats)
+        : cur.personalMilestoneCongrats,
+  };
+  saveCoachConfig(next);
+  res.json({ ok: true, config: next });
+});
+
+app.post('/api/coach/send-sprint-now', async (_req, res) => {
+  const zCfg = loadZaloConfig();
+  if (!zCfg.targetGroupId.trim()) {
+    return res.status(400).json({ ok: false, msg: 'Chưa cấu hình Nhóm Zalo Quản lý.' });
+  }
+  const vnNow = getVnTimeParts();
+  const snapshot = await getFreshRealtimeSnapshotIfEnabled();
+  const rtState = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildFinalSprintCountdownMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
+  const sendRes = await sendRawZaloMessage(zCfg, msg);
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_spr_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: 'sprint_countdown',
+    targetGroupId: zCfg.targetGroupId,
+    targetGroupName: zCfg.targetGroupName || zCfg.targetGroupId,
+    summary: 'Gửi tay Chiến lược Kéo/Buông & Đếm ngược Quỹ 3',
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage,
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
+    state: { ...st, knownCreatorMilestones: undefined },
+  });
+});
+
+app.post('/api/coach/send-idol-test', async (req, res) => {
+  const creatorId = normalizeIdolHandle(req.body?.creatorId);
+  if (!creatorId) {
+    return res.status(400).json({ ok: false, msg: 'Thiếu creatorId cần gửi thử.' });
+  }
+  const zCfg = loadZaloConfig();
+  const coachCfg = loadCoachConfig();
+  const rtState = loadRealtimeState();
+  const snapshot = (await getFreshRealtimeSnapshotIfEnabled()) ?? getCachedIdolWebSnapshot();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const mapped = resolveMappedIdolPrivateGroups({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    coachConfig: coachCfg,
+    managementGroupId: zCfg.targetGroupId,
+  });
+  const target = mapped.find((m) => m.creatorId === creatorId);
+  if (!target || !target.isSafePrivateGroup || !target.groupId) {
+    return res.status(400).json({
+      ok: false,
+      msg: target?.unsafeReason || 'Idol này chưa có nhóm Zalo riêng an toàn (không gửi vào nhóm chung).',
+    });
+  }
+  const customText =
+    typeof req.body?.customMessage === 'string' && req.body.customMessage.trim()
+      ? req.body.customMessage.trim().replace(/\$[\d.,]+/g, '').replace(/\$/g, '')
+      : target.sampleMessage;
+  const sendRes = await sendRawZaloMessage(zCfg, customText, {
+    groupId: target.groupId,
+    groupName: target.groupName,
+  });
+  const vnNow = getVnTimeParts();
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_per_test`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: 'personal_daily_goal',
+    creatorId: target.displayId,
+    targetGroupId: target.groupId,
+    targetGroupName: target.groupName,
+    summary: `Gửi thử nhóm riêng @${target.displayId} (${target.groupName})`,
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage,
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    state: { ...st, knownCreatorMilestones: undefined },
+  });
 });
 
 // Serve built React frontend in production
