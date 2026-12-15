@@ -16,6 +16,13 @@ import {
   getInitialRecruiterState,
 } from '../src/engine/recruiterEngine';
 import {
+  buildPrimeTimeRealtimeCheckMessage,
+  evaluateRealtimeEventAlerts,
+  getDefaultIdolWebRealtimeConfig,
+  getInitialIdolWebRealtimeState,
+  normalizeIdolHandle,
+} from '../src/engine/realtimeOverlay';
+import {
   buildZaloGatewayAuthHeaders,
   buildZaloReportMessage,
   getDefaultZaloConfig,
@@ -37,6 +44,10 @@ import type {
   BackstageSyncState,
   BackstageWatchdogConfig,
   BackstageWatchdogState,
+  IdolRealtimeFeedSnapshot,
+  IdolWebRealtimeAuthMeta,
+  IdolWebRealtimeConfig,
+  IdolWebRealtimeState,
   MonthDataset,
   RecruiterRunLog,
   ZaloDeliveryLog,
@@ -52,6 +63,12 @@ import {
   runBackstageAutoSync,
   runBackstageWatchdogScan,
 } from './backstageSyncWorker';
+import {
+  fetchIdolWebRealtimeSnapshot,
+  getCachedIdolWebSnapshot,
+  getIdolWebConnectionInfo,
+  resetIdolWebSessionCache,
+} from './idolWebClient';
 import { runAutoRecruiterWorker } from './recruiterWorker';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,6 +98,8 @@ const WD_CONFIG_FILE = path.join(DATA_DIR, 'watchdog_config.json');
 const WD_STATE_FILE = path.join(DATA_DIR, 'watchdog_state.json');
 const REC_CONFIG_FILE = path.join(DATA_DIR, 'recruiter_config.json');
 const REC_STATE_FILE = path.join(DATA_DIR, 'recruiter_state.json');
+const RT_CONFIG_FILE = path.join(DATA_DIR, 'idol_web_realtime_config.json');
+const RT_STATE_FILE = path.join(DATA_DIR, 'idol_web_realtime_state.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -421,6 +440,132 @@ function saveRecruiterState(state: AutoRecruiterState) {
   atomicWriteJson(REC_STATE_FILE, state);
 }
 
+function loadRealtimeConfig(): IdolWebRealtimeConfig {
+  const defaults = getDefaultIdolWebRealtimeConfig();
+  try {
+    if (fs.existsSync(RT_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(RT_CONFIG_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return { ...defaults, ...parsed };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return defaults;
+}
+
+function saveRealtimeConfig(cfg: IdolWebRealtimeConfig) {
+  atomicWriteJson(RT_CONFIG_FILE, cfg);
+}
+
+function loadRealtimeState(): IdolWebRealtimeState {
+  const empty = getInitialIdolWebRealtimeState();
+  try {
+    if (fs.existsSync(RT_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(RT_STATE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        const vnToday = getVnTimeParts().dateStr;
+        const isNewDay = parsed.alertDate && parsed.alertDate !== vnToday;
+        return {
+          ...empty,
+          ...parsed,
+          alertDate: isNewDay ? vnToday : parsed.alertDate ?? vnToday,
+          alertedShortLiveIds: isNewDay
+            ? []
+            : Array.isArray(parsed.alertedShortLiveIds)
+            ? parsed.alertedShortLiveIds
+            : [],
+          alertedNearTierKeys: isNewDay
+            ? []
+            : Array.isArray(parsed.alertedNearTierKeys)
+            ? parsed.alertedNearTierKeys
+            : [],
+          alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [],
+        };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return empty;
+}
+
+function saveRealtimeState(state: IdolWebRealtimeState) {
+  state.alertHistory = state.alertHistory.slice(0, 50);
+  atomicWriteJson(RT_STATE_FILE, state);
+}
+
+function sanitizeRealtimeConfigForClient(cfg: IdolWebRealtimeConfig): {
+  config: IdolWebRealtimeConfig;
+  authMeta: IdolWebRealtimeAuthMeta;
+} {
+  const conn = getIdolWebConnectionInfo();
+  const hasCreds = Boolean(String(cfg.username || '').trim() && String(cfg.pin || '').trim());
+  return {
+    config: {
+      ...cfg,
+      pin: '',
+    },
+    authMeta: {
+      hasCredentials: hasCreds,
+      username: String(cfg.username || '').trim(),
+      pinHint: maskSecretToken(cfg.pin),
+      connected: conn.connected,
+      userDisplayName: conn.userDisplayName,
+    },
+  };
+}
+
+function selectCurrentDatasetForRealtime(datasets: MonthDataset[]): MonthDataset {
+  const vnNow = getVnTimeParts();
+  const sorted = [...datasets].sort((a, b) => a.month.localeCompare(b.month));
+  const exact = sorted.find((d) => d.month === vnNow.monthKey);
+  return exact ?? sorted[sorted.length - 1];
+}
+
+function buildRealtimeUiSummary(dataset: MonthDataset, snapshot: IdolRealtimeFeedSnapshot | null) {
+  if (!snapshot || snapshot.records.length === 0) {
+    return {
+      fetchedAtVn: null as string | null,
+      liveNow: [] as Array<{ id: string; nickname: string; mins: number; viewers: number; diamondsToday: number }>,
+      shortLiveRisk: [] as Array<{ id: string; mins: number; missingMins: number }>,
+      doneToday: [] as Array<{ id: string; mins: number; diamondsToday: number }>,
+    };
+  }
+  const agencySet = new Set(dataset.creators.map((c) => normalizeIdolHandle(c.id)));
+  const matched = snapshot.records.filter((r) => agencySet.has(r.creatorId));
+  return {
+    fetchedAtVn: snapshot.fetchedAtVn,
+    liveNow: matched
+      .filter((r) => r.isLive)
+      .sort((a, b) => b.diamondsToday - a.diamondsToday)
+      .map((r) => ({
+        id: r.displayId,
+        nickname: r.nickname,
+        mins: r.liveDurationMinutes,
+        viewers: r.viewers,
+        diamondsToday: r.diamondsToday,
+      })),
+    shortLiveRisk: matched
+      .filter((r) => !r.isLive && r.todayLiveMinutes >= 15 && r.todayLiveMinutes < 60)
+      .sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes)
+      .map((r) => ({
+        id: r.displayId,
+        mins: r.todayLiveMinutes,
+        missingMins: 60 - r.todayLiveMinutes,
+      })),
+    doneToday: matched
+      .filter((r) => r.todayLiveMinutes >= 60)
+      .sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes)
+      .map((r) => ({
+        id: r.displayId,
+        mins: r.todayLiveMinutes,
+        diamondsToday: r.diamondsToday,
+      })),
+  };
+}
+
 function buildWatchdogDailySummary() {
   const wd = loadWatchdogState();
   if (!wd.initialized && wd.healthScore === null && wd.unreadTotal === 0) return undefined;
@@ -652,6 +797,19 @@ async function sendRawZaloMessage(
   }
 }
 
+async function getFreshRealtimeSnapshotIfEnabled(): Promise<IdolRealtimeFeedSnapshot | null> {
+  const rtCfg = loadRealtimeConfig();
+  if (!rtCfg.enabled || !rtCfg.username.trim() || !String(rtCfg.pin || '').trim()) {
+    return null;
+  }
+  const cached = getCachedIdolWebSnapshot();
+  if (cached && Date.now() - cached.fetchedAtTs <= 2 * 60_000) {
+    return cached;
+  }
+  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg);
+  return fetched.snapshot;
+}
+
 async function dispatchZaloReport(
   config: ZaloReportConfig,
   trigger: 'auto_schedule' | 'manual_test',
@@ -659,9 +817,14 @@ async function dispatchZaloReport(
 ): Promise<ZaloDeliveryLog> {
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
+  const realtimeSnapshot =
+    options?.forceReportType === 'evening_live'
+      ? await getFreshRealtimeSnapshotIfEnabled()
+      : null;
   const built = buildZaloReportMessage(datasets, config, {
     forceReportType: options?.forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
+    realtimeSnapshot,
   });
 
   const messagesToSend = options?.customMessage?.trim()
@@ -1444,6 +1607,187 @@ async function runChromeSchedulerTick() {
   }
 }
 
+let realtimeSchedulerBusy = false;
+
+async function executeRealtimePoll(
+  trigger: 'auto' | 'manual',
+  options?: { bypassLoginCooldown?: boolean; dispatchAlerts?: boolean; forceFresh?: boolean }
+): Promise<{
+  ok: boolean;
+  msg: string;
+  alertsSent: number;
+  state: IdolWebRealtimeState;
+  snapshot: IdolRealtimeFeedSnapshot | null;
+}> {
+  const rtCfg = loadRealtimeConfig();
+  const rtState = loadRealtimeState();
+  const zCfg = loadZaloConfig();
+  const vnNow = getVnTimeParts();
+
+  if (!rtCfg.username.trim() || !String(rtCfg.pin || '').trim()) {
+    return {
+      ok: false,
+      msg: 'Chưa cấu hình Tên đăng nhập & Mã PIN cho TikTok Idol Web (Port 8080).',
+      alertsSent: 0,
+      state: rtState,
+      snapshot: null,
+    };
+  }
+
+  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg, {
+    forceFresh: options?.forceFresh,
+    bypassLoginCooldown: options?.bypassLoginCooldown,
+  });
+
+  if (!fetched.ok || !fetched.snapshot) {
+    rtState.lastStatus = fetched.authRequired ? 'auth_required' : 'error';
+    rtState.lastMessage = fetched.msg;
+    saveRealtimeState(rtState);
+    return {
+      ok: false,
+      msg: fetched.msg,
+      alertsSent: 0,
+      state: rtState,
+      snapshot: fetched.snapshot,
+    };
+  }
+
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const evaluated = evaluateRealtimeEventAlerts({
+    dataset,
+    snapshot: fetched.snapshot,
+    config: rtCfg,
+    state: rtState,
+    vnNow,
+  });
+
+  rtState.lastStatus = 'ok';
+  rtState.lastFetchAtVn = fetched.snapshot.fetchedAtVn;
+  rtState.lastFetchTs = fetched.snapshot.fetchedAtTs;
+  rtState.matchedCreatorsCount = evaluated.stats.matchedCreatorsCount;
+  rtState.liveNowCount = evaluated.stats.liveNowCount;
+  rtState.doneTodayCount = evaluated.stats.doneTodayCount;
+  rtState.shortLiveRiskCount = evaluated.stats.shortLiveRiskCount;
+  rtState.alertDate = vnNow.dateStr;
+  rtState.lastMessage = `Đã kết nối Realtime (${fetched.snapshot.fetchedAtVn}): ${evaluated.stats.liveNowCount} đang LIVE · ${evaluated.stats.doneTodayCount} đã xong ≥ 60p · ${evaluated.stats.matchedCreatorsCount}/${dataset.creators.length} Idol khớp.`;
+
+  let alertsSent = 0;
+  const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
+  if (
+    options?.dispatchAlerts &&
+    !inQuiet &&
+    zCfg.targetGroupId.trim() &&
+    evaluated.alerts.length > 0
+  ) {
+    const shortSet = new Set(rtState.alertedShortLiveIds);
+    const nearSet = new Set(rtState.alertedNearTierKeys);
+    for (const alert of evaluated.alerts.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, alert.message);
+      if (sendRes.ok) {
+        alertsSent += 1;
+        if (alert.kind === 'short_live_drop') shortSet.add(alert.dedupKey);
+        if (alert.kind === 'near_tier_live') nearSet.add(alert.dedupKey);
+      }
+      rtState.alertHistory.unshift({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: alert.kind,
+        creatorId: alert.creatorId,
+        summary: alert.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    rtState.alertedShortLiveIds = Array.from(shortSet);
+    rtState.alertedNearTierKeys = Array.from(nearSet);
+    if (trigger === 'auto' && alertsSent > 0) {
+      console.log(`[REALTIME 8080] ⚡ Đã gửi ${alertsSent} cảnh báo nóng Realtime vào Zalo!`);
+    }
+  }
+
+  saveRealtimeState(rtState);
+  return {
+    ok: true,
+    msg: rtState.lastMessage,
+    alertsSent,
+    state: rtState,
+    snapshot: fetched.snapshot,
+  };
+}
+
+async function runRealtimeSchedulerTick() {
+  if (realtimeSchedulerBusy) return;
+  realtimeSchedulerBusy = true;
+  try {
+    const rtCfg = loadRealtimeConfig();
+    if (!rtCfg.enabled || !rtCfg.username.trim() || !String(rtCfg.pin || '').trim()) {
+      return;
+    }
+
+    const vnNow = getVnTimeParts();
+    const rtState = loadRealtimeState();
+    const zCfg = loadZaloConfig();
+    const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
+
+    // 1. Periodic lightweight ETag-304 poll during active hours
+    const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1000;
+    if (!inQuiet && Date.now() - (rtState.lastFetchTs || 0) >= intervalMs) {
+      await executeRealtimePoll('auto', { dispatchAlerts: true });
+    }
+
+    // 2. Daily Prime-Time Realtime Check (default 21:30 VN — 45-min window, once per day)
+    const freshState = loadRealtimeState();
+    if (
+      rtCfg.primeTimeCheckEnabled &&
+      zCfg.targetGroupId.trim() &&
+      freshState.lastPrimeTimeCheckDate !== vnNow.dateStr
+    ) {
+      const targetMin = parseTimeToMinutes(rtCfg.primeTimeCheckTime || '21:30');
+      const inPrimeWindow =
+        vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 45;
+      if (inPrimeWindow) {
+        const pollRes = await executeRealtimePoll('auto', {
+          forceFresh: true,
+          dispatchAlerts: false,
+        });
+        if (pollRes.ok && pollRes.snapshot) {
+          const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const msg = buildPrimeTimeRealtimeCheckMessage({
+            dataset,
+            snapshot: pollRes.snapshot,
+            vnNow,
+          });
+          const latestState = loadRealtimeState();
+          if (msg) {
+            const sendRes = await sendRawZaloMessage(zCfg, msg);
+            latestState.alertHistory.unshift({
+              id: `${Date.now()}_prime`,
+              sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+              kind: 'prime_time_check',
+              summary: `Điểm danh giờ vàng ${rtCfg.primeTimeCheckTime || '21:30'} (${pollRes.state.liveNowCount} đang LIVE · ${pollRes.state.doneTodayCount} đủ 60p)`,
+              ok: sendRes.ok,
+              statusMessage: sendRes.statusMessage,
+            });
+            if (sendRes.ok) {
+              latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+              console.log(`[REALTIME 8080] ⏰ Đã gửi Điểm danh giờ vàng ${rtCfg.primeTimeCheckTime} vào Zalo!`);
+            }
+            saveRealtimeState(latestState);
+          } else {
+            latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+            saveRealtimeState(latestState);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[REALTIME 8080] Poll error:', err instanceof Error ? err.message : String(err));
+  } finally {
+    realtimeSchedulerBusy = false;
+  }
+}
+
 async function runSchedulerTick() {
   // Proactively ensure the current VN calendar month exists on Mùng 1 rollover (zero-touch!)
   try {
@@ -1451,8 +1795,12 @@ async function runSchedulerTick() {
   } catch {
     // ignore
   }
-  // Run Zalo & Chrome schedulers independently in parallel — Chrome can NEVER block 08:00 Zalo!
-  await Promise.allSettled([runZaloSchedulerTick(), runChromeSchedulerTick()]);
+  // Run Zalo, Chrome & Realtime-8080 schedulers independently in parallel!
+  await Promise.allSettled([
+    runZaloSchedulerTick(),
+    runChromeSchedulerTick(),
+    runRealtimeSchedulerTick(),
+  ]);
 }
 
 // ── Express HTTP Server ──
@@ -1510,6 +1858,9 @@ app.get('/api/health', (_req, res) => {
     watchdogHealthScore: wdState.healthScore,
     recruiterEnabled: loadRecruiterConfig().enabled,
     recruiterDryRun: loadRecruiterConfig().dryRun,
+    realtimeEnabled: loadRealtimeConfig().enabled,
+    realtimeLastStatus: loadRealtimeState().lastStatus,
+    realtimeLiveNowCount: loadRealtimeState().liveNowCount,
   });
 });
 
@@ -1922,7 +2273,7 @@ app.get('/api/zalo/groups', async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/zalo/preview', (req, res) => {
+app.post('/api/zalo/preview', async (req, res) => {
   const saved = loadZaloConfig();
   const incoming = req.body?.config || {};
   const cfg: ZaloReportConfig = {
@@ -1938,11 +2289,190 @@ app.post('/api/zalo/preview', (req, res) => {
       : req.body?.reportType === 'daily'
       ? 'daily'
       : undefined;
+  const realtimeSnapshot =
+    forceReportType === 'evening_live' ? await getFreshRealtimeSnapshotIfEnabled() : null;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
+    realtimeSnapshot,
   });
   res.json({ ok: true, ...built });
+});
+
+// ── Realtime Idol Overlay Endpoints (Read-Only link to TikTok Idol Web Port 8080) ──
+app.get('/api/realtime/status', (_req, res) => {
+  const cfg = loadRealtimeConfig();
+  const sanitized = sanitizeRealtimeConfigForClient(cfg);
+  const state = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot());
+  res.json({
+    ok: true,
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
+    state,
+    liveSummary,
+    vnTime: getVnTimeParts(),
+  });
+});
+
+app.put('/api/realtime/config', async (req, res) => {
+  const cur = loadRealtimeConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const clearPin = Boolean(req.body?.clearPin || p.clearPin);
+  const incomingPin = typeof p.pin === 'string' ? p.pin.trim() : '';
+  const nextPin = clearPin ? '' : incomingPin || cur.pin || '';
+  const nextUsername = typeof p.username === 'string' ? p.username.trim() : cur.username;
+  const nextBaseUrl =
+    typeof p.baseUrl === 'string' && p.baseUrl.trim()
+      ? p.baseUrl.trim().replace(/\/+$/, '')
+      : cur.baseUrl;
+
+  const credsChanged =
+    nextBaseUrl !== cur.baseUrl ||
+    nextUsername !== cur.username ||
+    nextPin !== (cur.pin || '');
+
+  const next: IdolWebRealtimeConfig = {
+    ...cur,
+    enabled: p.enabled !== undefined ? Boolean(p.enabled) : cur.enabled,
+    baseUrl: nextBaseUrl,
+    username: nextUsername,
+    pin: nextPin,
+    companyId: typeof p.companyId === 'string' ? p.companyId.trim() : cur.companyId,
+    pollIntervalSeconds:
+      Number.isFinite(Number(p.pollIntervalSeconds)) && Number(p.pollIntervalSeconds) >= 60
+        ? Math.min(900, Math.round(Number(p.pollIntervalSeconds)))
+        : cur.pollIntervalSeconds,
+    alertShortLiveDrop:
+      p.alertShortLiveDrop !== undefined ? Boolean(p.alertShortLiveDrop) : cur.alertShortLiveDrop,
+    shortLiveMinMinutes:
+      Number.isFinite(Number(p.shortLiveMinMinutes)) && Number(p.shortLiveMinMinutes) >= 10
+        ? Math.min(55, Math.round(Number(p.shortLiveMinMinutes)))
+        : cur.shortLiveMinMinutes,
+    shortLiveGraceSeconds:
+      Number.isFinite(Number(p.shortLiveGraceSeconds)) && Number(p.shortLiveGraceSeconds) >= 60
+        ? Math.min(900, Math.round(Number(p.shortLiveGraceSeconds)))
+        : cur.shortLiveGraceSeconds,
+    alertNearTierInLive:
+      p.alertNearTierInLive !== undefined
+        ? Boolean(p.alertNearTierInLive)
+        : cur.alertNearTierInLive,
+    nearTierGapDiamonds:
+      Number.isFinite(Number(p.nearTierGapDiamonds)) && Number(p.nearTierGapDiamonds) >= 500
+        ? Math.min(50_000, Math.round(Number(p.nearTierGapDiamonds)))
+        : cur.nearTierGapDiamonds,
+    primeTimeCheckEnabled:
+      p.primeTimeCheckEnabled !== undefined
+        ? Boolean(p.primeTimeCheckEnabled)
+        : cur.primeTimeCheckEnabled,
+    primeTimeCheckTime:
+      typeof p.primeTimeCheckTime === 'string' && /^\d{2}:\d{2}$/.test(p.primeTimeCheckTime)
+        ? p.primeTimeCheckTime
+        : cur.primeTimeCheckTime,
+    quietHoursStart:
+      typeof p.quietHoursStart === 'string' && /^\d{2}:\d{2}$/.test(p.quietHoursStart)
+        ? p.quietHoursStart
+        : cur.quietHoursStart,
+    quietHoursEnd:
+      typeof p.quietHoursEnd === 'string' && /^\d{2}:\d{2}$/.test(p.quietHoursEnd)
+        ? p.quietHoursEnd
+        : cur.quietHoursEnd,
+  };
+
+  if (credsChanged) {
+    resetIdolWebSessionCache();
+  }
+  saveRealtimeConfig(next);
+
+  let pollMsg = '';
+  let pollOk = true;
+  if (req.body?.connectNow && next.username.trim() && String(next.pin || '').trim()) {
+    const pollRes = await executeRealtimePoll('manual', {
+      bypassLoginCooldown: true,
+      forceFresh: true,
+      dispatchAlerts: false,
+    });
+    pollOk = pollRes.ok;
+    pollMsg = pollRes.msg;
+  }
+
+  const sanitized = sanitizeRealtimeConfigForClient(next);
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  res.json({
+    ok: pollOk,
+    msg: pollMsg || 'Đã lưu cấu hình Realtime TikTok Idol Web.',
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
+    state: loadRealtimeState(),
+    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot()),
+  });
+});
+
+app.post('/api/realtime/poll-now', async (req, res) => {
+  const dispatchAlerts = Boolean(req.body?.dispatchAlerts);
+  const result = await executeRealtimePoll('manual', {
+    bypassLoginCooldown: true,
+    forceFresh: true,
+    dispatchAlerts,
+  });
+  const cfg = loadRealtimeConfig();
+  const sanitized = sanitizeRealtimeConfigForClient(cfg);
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  res.status(result.ok ? 200 : 400).json({
+    ok: result.ok,
+    msg: result.msg,
+    alertsSent: result.alertsSent,
+    authMeta: sanitized.authMeta,
+    state: result.state,
+    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot),
+  });
+});
+
+app.post('/api/realtime/send-prime-check', async (_req, res) => {
+  const zCfg = loadZaloConfig();
+  if (!zCfg.targetGroupId.trim()) {
+    return res.status(400).json({ ok: false, msg: 'Chưa cấu hình Nhóm Zalo nhận báo cáo.' });
+  }
+  const pollRes = await executeRealtimePoll('manual', {
+    bypassLoginCooldown: true,
+    forceFresh: true,
+    dispatchAlerts: false,
+  });
+  if (!pollRes.ok || !pollRes.snapshot) {
+    return res.status(400).json({ ok: false, msg: pollRes.msg });
+  }
+  const vnNow = getVnTimeParts();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildPrimeTimeRealtimeCheckMessage({
+    dataset,
+    snapshot: pollRes.snapshot,
+    vnNow,
+  });
+  if (!msg) {
+    return res.json({
+      ok: true,
+      msg: 'Tất cả Idol ưu tiên hiện đang ON LIVE hoặc đã hoàn thành ≥ 60 phút hôm nay — không cần nhắc thêm!',
+      state: loadRealtimeState(),
+    });
+  }
+  const sendRes = await sendRawZaloMessage(zCfg, msg);
+  const st = loadRealtimeState();
+  st.alertHistory.unshift({
+    id: `${Date.now()}_prime_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: 'prime_time_check',
+    summary: `Gửi tay Điểm danh giờ vàng Realtime (${st.liveNowCount} đang LIVE · ${st.doneTodayCount} đủ 60p)`,
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage,
+  });
+  saveRealtimeState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
+    state: st,
+  });
 });
 
 app.post('/api/zalo/send-now', async (req, res) => {

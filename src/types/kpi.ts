@@ -554,5 +554,85 @@ export interface AutoRecruiterState {
   history: RecruiterRunLog[];
 }
 
+export interface IdolRealtimeRecord {
+  creatorId: string; // normalized lowercase without '@'
+  displayId: string; // original unique_id without '@'
+  nickname: string;
+  isLive: boolean;
+  liveDurationMinutes: number;
+  viewers: number;
+  todayLiveMinutes: number;
+  requiredLiveMinutes: number;
+  diamondsToday: number;
+  diamondsMonth: number;
+  monthLiveMinutes: number;
+  monthLiveDays: number;
+  lastLiveEndTs: number | null; // Unix epoch seconds
+  offlineText: string;
+  groupName?: string;
+}
+
+export interface IdolRealtimeFeedSnapshot {
+  fetchedAtIso: string;
+  fetchedAtVn: string;
+  fetchedAtTs: number; // ms
+  sourceUrl: string;
+  totalFromSource: number;
+  records: IdolRealtimeRecord[];
+}
+
+export interface IdolWebRealtimeConfig {
+  enabled: boolean;
+  baseUrl: string;
+  username: string;
+  pin?: string; // stored ONLY on server disk (never echoed in plaintext over HTTP)
+  companyId: string;
+  pollIntervalSeconds: number;
+  alertShortLiveDrop: boolean;
+  shortLiveMinMinutes: number;
+  shortLiveGraceSeconds: number;
+  alertNearTierInLive: boolean;
+  nearTierGapDiamonds: number;
+  primeTimeCheckEnabled: boolean;
+  primeTimeCheckTime: string;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+}
+
+export interface IdolWebRealtimeAuthMeta {
+  hasCredentials: boolean;
+  username: string;
+  pinHint: string;
+  connected: boolean;
+  userDisplayName: string;
+}
+
+export interface RealtimeAlertLog {
+  id: string;
+  sentAtVn: string;
+  kind: 'short_live_drop' | 'near_tier_live' | 'prime_time_check';
+  creatorId?: string;
+  summary: string;
+  ok: boolean;
+  statusMessage: string;
+}
+
+export interface IdolWebRealtimeState {
+  lastStatus: 'never' | 'ok' | 'auth_required' | 'error';
+  lastMessage: string;
+  lastFetchAtVn: string | null;
+  lastFetchTs: number;
+  matchedCreatorsCount: number;
+  liveNowCount: number;
+  doneTodayCount: number;
+  shortLiveRiskCount: number;
+  alertDate: string | null;
+  alertedShortLiveIds: string[];
+  alertedNearTierKeys: string[];
+  lastPrimeTimeCheckDate: string | null;
+  alertHistory: RealtimeAlertLog[];
+}
+
+
 
 

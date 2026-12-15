@@ -1156,6 +1156,337 @@ function formatHoursCeil(hours) {
   return `${wholeH}h${mins}m`;
 }
 
+// src/engine/realtimeOverlay.ts
+function getDefaultIdolWebRealtimeConfig() {
+  return {
+    enabled: false,
+    baseUrl: "http://127.0.0.1:8080",
+    username: "",
+    pin: "",
+    companyId: "",
+    pollIntervalSeconds: 120,
+    alertShortLiveDrop: true,
+    shortLiveMinMinutes: 20,
+    shortLiveGraceSeconds: 180,
+    alertNearTierInLive: true,
+    nearTierGapDiamonds: 5e3,
+    primeTimeCheckEnabled: true,
+    primeTimeCheckTime: "21:30",
+    quietHoursStart: "00:30",
+    quietHoursEnd: "07:00"
+  };
+}
+function getInitialIdolWebRealtimeState() {
+  return {
+    lastStatus: "never",
+    lastMessage: "Ch\u01B0a k\u1EBFt n\u1ED1i TikTok Idol Web (Port 8080). Nh\u1EADp t\xE0i kho\u1EA3n \u0111\u1EC3 b\u1EADt nh\u1EAFc nh\u1EDF Realtime.",
+    lastFetchAtVn: null,
+    lastFetchTs: 0,
+    matchedCreatorsCount: 0,
+    liveNowCount: 0,
+    doneTodayCount: 0,
+    shortLiveRiskCount: 0,
+    alertDate: null,
+    alertedShortLiveIds: [],
+    alertedNearTierKeys: [],
+    lastPrimeTimeCheckDate: null,
+    alertHistory: []
+  };
+}
+function normalizeIdolHandle(raw) {
+  return String(raw || "").trim().replace(/^@+/, "").toLowerCase();
+}
+function parseIdolWebPayload(rawPayload) {
+  let list = [];
+  if (Array.isArray(rawPayload)) {
+    list = rawPayload;
+  } else if (rawPayload && typeof rawPayload === "object") {
+    const obj = rawPayload;
+    if (Array.isArray(obj.idols)) list = obj.idols;
+    else if (Array.isArray(obj.data)) list = obj.data;
+    else if (Array.isArray(obj.items)) list = obj.items;
+  }
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const r = item;
+    const rawUid = String(r.tiktok_unique_id || r.unique_id || r.username || "").trim();
+    const displayId = rawUid.replace(/^@+/, "");
+    const creatorId = displayId.toLowerCase();
+    if (!creatorId || seen.has(creatorId)) continue;
+    seen.add(creatorId);
+    const statusStr = String(r.status || "").toUpperCase();
+    const isLive = Boolean(r.is_live) || statusStr === "LIVE";
+    const liveDurationMinutes = Math.max(0, Math.round(Number(r.live_duration_minutes || 0) || 0));
+    const todayLiveMinutes = Math.max(
+      liveDurationMinutes,
+      Math.round(Number(r.today_live_minutes || 0) || 0)
+    );
+    const reqMins = Math.max(30, Math.round(Number(r.required_live_minutes || 60) || 60));
+    const viewers = Math.max(0, Math.round(Number(r.viewers || 0) || 0));
+    const diamondsToday = Math.max(0, Math.round(Number(r.diamonds_today || 0) || 0));
+    const diamondsMonth = Math.max(0, Math.round(Number(r.diamonds_month || 0) || 0));
+    const monthLiveMinutes = Math.max(0, Math.round(Number(r.month_live_minutes || 0) || 0));
+    const monthLiveDays = Math.max(0, Math.round(Number(r.month_live_days || 0) || 0));
+    const rawEndTs = Number(r.last_live_end_ts);
+    const lastLiveEndTs = Number.isFinite(rawEndTs) && rawEndTs > 0 ? Math.floor(rawEndTs) : null;
+    out.push({
+      creatorId,
+      displayId,
+      nickname: String(r.nickname || displayId).trim(),
+      isLive,
+      liveDurationMinutes,
+      viewers,
+      todayLiveMinutes,
+      requiredLiveMinutes: reqMins,
+      diamondsToday,
+      diamondsMonth,
+      monthLiveMinutes,
+      monthLiveDays,
+      lastLiveEndTs,
+      offlineText: String(r.offline_text || "").trim(),
+      groupName: String(r.group_name || "").trim() || void 0
+    });
+  }
+  return out;
+}
+function indexRealtimeRecords(snapshot, maxAgeMs = 15 * 6e4, nowMs = Date.now()) {
+  const byId = /* @__PURE__ */ new Map();
+  if (!snapshot || !Array.isArray(snapshot.records) || snapshot.records.length === 0) {
+    return { fresh: false, byId };
+  }
+  const fresh = nowMs - snapshot.fetchedAtTs <= maxAgeMs;
+  if (!fresh) return { fresh: false, byId };
+  for (const rec of snapshot.records) {
+    byId.set(normalizeIdolHandle(rec.creatorId), rec);
+  }
+  return { fresh: true, byId };
+}
+function buildRealtimeAdjustedDataset(dataset, realtimeById, options) {
+  if (realtimeById.size === 0) return dataset;
+  const addDay = options?.addTodayValidDay !== false;
+  return {
+    ...dataset,
+    creators: dataset.creators.map((c) => {
+      const rec = realtimeById.get(normalizeIdolHandle(c.id));
+      if (!rec) return c;
+      const nextDiamonds = c.diamonds + Math.max(0, rec.diamondsToday);
+      const nextHours = Number((c.liveHours + Math.max(0, rec.todayLiveMinutes) / 60).toFixed(4));
+      const completedToday = rec.todayLiveMinutes >= 60;
+      const nextValidDays = addDay && completedToday ? Math.min(dataset.daysInMonth, c.validLiveDays + 1) : c.validLiveDays;
+      const nextStarDays = addDay && completedToday && (c.starMaintainEligible || c.starBreakthroughEligible) ? Math.min(dataset.daysInMonth, c.starDays + 1) : c.starDays;
+      return {
+        ...c,
+        diamonds: nextDiamonds,
+        liveHours: nextHours,
+        validLiveDays: nextValidDays,
+        starDays: nextStarDays
+      };
+    })
+  };
+}
+function formatMinutesShort(mins) {
+  const m = Math.max(0, Math.round(mins));
+  if (m < 60) return `${m}p`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem === 0 ? `${h}h` : `${h}h${rem}p`;
+}
+function evaluateRealtimeEventAlerts(params) {
+  const { dataset, snapshot, config, state, vnNow } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const nowSec = Math.floor(nowMs / 1e3);
+  const isSameDay = state.alertDate === vnNow.dateStr;
+  const alertedShortSet = new Set(isSameDay ? state.alertedShortLiveIds : []);
+  const alertedNearSet = new Set(isSameDay ? state.alertedNearTierKeys : []);
+  const byId = /* @__PURE__ */ new Map();
+  for (const r of snapshot.records) {
+    byId.set(normalizeIdolHandle(r.creatorId), r);
+  }
+  const baseSummary = evaluateMonth(dataset);
+  const adjustedDataset = buildRealtimeAdjustedDataset(dataset, byId);
+  const adjustedSummary = evaluateMonth(adjustedDataset);
+  const adjustedEvalById = /* @__PURE__ */ new Map();
+  for (const ev of adjustedSummary.creatorEvaluations) {
+    adjustedEvalById.set(normalizeIdolHandle(ev.creator.id), ev);
+  }
+  let matchedCreatorsCount = 0;
+  let liveNowCount = 0;
+  let doneTodayCount = 0;
+  let shortLiveRiskCount = 0;
+  const alerts = [];
+  for (const baseEv of baseSummary.creatorEvaluations) {
+    const key = normalizeIdolHandle(baseEv.creator.id);
+    const rec = byId.get(key);
+    if (!rec) continue;
+    matchedCreatorsCount += 1;
+    if (rec.isLive) liveNowCount += 1;
+    if (rec.todayLiveMinutes >= 60) doneTodayCount += 1;
+    if (!rec.isLive && rec.todayLiveMinutes >= config.shortLiveMinMinutes && rec.todayLiveMinutes < 60) {
+      shortLiveRiskCount += 1;
+    }
+    if (config.alertShortLiveDrop && !rec.isLive && rec.todayLiveMinutes >= Math.max(10, config.shortLiveMinMinutes) && rec.todayLiveMinutes < 60 && !alertedShortSet.has(key)) {
+      const endedAgoSec = rec.lastLiveEndTs ? nowSec - rec.lastLiveEndTs : config.shortLiveGraceSeconds + 1;
+      const withinRescueWindow = endedAgoSec >= Math.max(60, config.shortLiveGraceSeconds) && endedAgoSec <= 2 * 3600;
+      const hasKpiStake = baseEv.nextActivityLevel !== null || baseEv.creator.starMaintainEligible || baseEv.creator.starBreakthroughEligible || baseEv.creator.diamonds >= 500 || baseEv.creator.prevMonthDiamonds >= 5e3;
+      if (withinRescueWindow && hasKpiStake) {
+        const missingMins = 60 - rec.todayLiveMinutes;
+        const contextParts = [];
+        if (baseEv.nextActivityLevel !== null) {
+          contextParts.push(
+            `${baseEv.creator.validLiveDays}d \u2192 c\u1EA7n +${baseEv.daysToNextActivity}d l\xEAn C\u1EA5p ${baseEv.nextActivityLevel}`
+          );
+        }
+        if (baseEv.creator.starMaintainEligible || baseEv.creator.starBreakthroughEligible) {
+          contextParts.push(`Ng\xF4i sao ${baseEv.creator.starDays}/20d`);
+        }
+        const ctxLine = contextParts.length > 0 ? `\u2022 M\u1EE5c ti\xEAu KPI: ${contextParts.join(" \xB7 ")}` : `\u2022 \u0110\xE3 t\xEDch l\u0169y ${baseEv.creator.validLiveDays} ng\xE0y h\u1EE3p l\u1EC7 trong th\xE1ng`;
+        const msg = [
+          `\u{1F6A8} C\u1EE8U NG\xC0Y H\u1EE2P L\u1EC6 (REALTIME \u2014 ${vnNow.timeStr})`,
+          `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+          `\u2022 @${baseEv.creator.id} v\u1EEBa t\u1EAFt LIVE khi h\xF4m nay m\u1EDBi \u0111\u1EA1t ${rec.todayLiveMinutes}/60 ph\xFAt!`,
+          `\u2022 Ch\u1EC9 c\xF2n thi\u1EBFu +${missingMins} ph\xFAt n\u1EEFa l\xE0 ch\u1ED1t tr\xF2n 1 ng\xE0y h\u1EE3p l\u1EC7 (tr\u01B0\u1EDBc 06:59 s\xE1ng mai).`,
+          ctxLine,
+          `\u{1F449} Nh\u1EAFc @${baseEv.creator.id} m\u1EDF LIVE th\xEAm ~${missingMins + 2} ph\xFAt ngay k\u1EBBo m\u1EA5t oan 1 ng\xE0y nh\xE9!`
+        ].join("\n");
+        alertedShortSet.add(key);
+        alerts.push({
+          kind: "short_live_drop",
+          creatorId: baseEv.creator.id,
+          dedupKey: key,
+          summary: `@${baseEv.creator.id} t\u1EAFt LIVE l\xFAc ${rec.todayLiveMinutes}p (thi\u1EBFu +${missingMins}p)`,
+          message: msg
+        });
+      }
+    }
+    if (config.alertNearTierInLive && rec.isLive) {
+      const adjEv = adjustedEvalById.get(key);
+      if (adjEv) {
+        const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
+        if (nextTierDef) {
+          const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
+          const nearKey = `${key}_B${nextTierDef.tier}`;
+          if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
+            const msg = [
+              `\u{1F525} \u0110\u1EA8Y K\xC8O NGAY (REALTIME \u2014 ${vnNow.timeStr})`,
+              `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+              `\u2022 @${baseEv.creator.id} \u0111ang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` \xB7 ${rec.viewers} m\u1EAFt xem` : ""}) \u2014 h\xF4m nay \u0111\xE3 +${formatDiamonds(rec.diamondsToday)} KC!`,
+              `\u2022 L\u0169y k\u1EBF realtime: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC \u2192 CH\u1EC8 THI\u1EBEU ${formatDiamonds(gap)} KC l\xE0 l\xEAn B\u1EADc ${nextTierDef.tier}!`,
+              `\u{1F449} Qu\u1EA3n l\xFD v\xE0o h\u1ED7 tr\u1EE3 gh\xE9p k\xE8o PK / b\u01A1m th\u1EBB b\xF9ng n\u1ED5 ch\u1ED1t m\u1ED1c ngay trong phi\xEAn n\xE0y nh\xE9!`
+            ].join("\n");
+            alertedNearSet.add(nearKey);
+            alerts.push({
+              kind: "near_tier_live",
+              creatorId: baseEv.creator.id,
+              dedupKey: nearKey,
+              summary: `@${baseEv.creator.id} \u0111ang LIVE, thi\u1EBFu ${formatDiamonds(gap)} KC l\xEAn B\u1EADc ${nextTierDef.tier}`,
+              message: msg
+            });
+          }
+        }
+      }
+    }
+  }
+  return {
+    alerts,
+    nextAlertedShortLiveIds: Array.from(alertedShortSet),
+    nextAlertedNearTierKeys: Array.from(alertedNearSet),
+    stats: {
+      matchedCreatorsCount,
+      liveNowCount,
+      doneTodayCount,
+      shortLiveRiskCount
+    }
+  };
+}
+function buildPrimeTimeRealtimeCheckMessage(params) {
+  const { dataset, snapshot, vnNow } = params;
+  const nowDate = params.nowDate ?? /* @__PURE__ */ new Date();
+  const remainingDays = getRemainingDaysUtc(dataset, nowDate);
+  const byId = /* @__PURE__ */ new Map();
+  for (const r of snapshot.records) {
+    byId.set(normalizeIdolHandle(r.creatorId), r);
+  }
+  const baseSummary = evaluateMonth(dataset);
+  const liveNowList = [];
+  const doneTodayList = [];
+  const shortOfflineList = [];
+  const zeroTodayPriority = [];
+  for (const ev of baseSummary.creatorEvaluations) {
+    const rec = byId.get(normalizeIdolHandle(ev.creator.id));
+    if (!rec) continue;
+    if (rec.isLive) {
+      liveNowList.push({ id: ev.creator.id, mins: rec.liveDurationMinutes, kc: rec.diamondsToday });
+      continue;
+    }
+    if (rec.todayLiveMinutes >= 60) {
+      doneTodayList.push(ev.creator.id);
+      continue;
+    }
+    const goalParts = [];
+    let score = 0;
+    if (ev.nextActivityLevel !== null && ev.daysToNextActivity <= Math.max(remainingDays, 1)) {
+      const extraHours = ev.hoursToNextActivity > 0 ? ` & +${formatHoursCeil(ev.hoursToNextActivity)}` : "";
+      goalParts.push(`thi\u1EBFu +${ev.daysToNextActivity}d${extraHours} l\xEAn C\u1EA5p ${ev.nextActivityLevel}`);
+      score += ev.daysToNextActivity <= 2 ? 100 : 60;
+    }
+    if ((ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20) {
+      goalParts.push(`Ng\xF4i sao ${ev.creator.starDays}/20d`);
+      score += 80;
+    }
+    if (ev.creator.diamonds >= 2e4 || ev.creator.prevMonthDiamonds >= 4e4) {
+      score += 40;
+      if (goalParts.length === 0) goalParts.push(`gi\u1EEF nh\u1ECBp B${ev.currentTier}`);
+    }
+    if (goalParts.length === 0) continue;
+    const goalText = goalParts.join(" \xB7 ");
+    if (rec.todayLiveMinutes > 0 && rec.todayLiveMinutes < 60) {
+      shortOfflineList.push({ id: ev.creator.id, mins: rec.todayLiveMinutes, goal: goalText });
+    } else if (rec.todayLiveMinutes === 0) {
+      zeroTodayPriority.push({ id: ev.creator.id, goal: goalText, priorityScore: score + ev.creator.diamonds / 1e4 });
+    }
+  }
+  if (shortOfflineList.length === 0 && zeroTodayPriority.length === 0) {
+    return null;
+  }
+  zeroTodayPriority.sort((a, b) => b.priorityScore - a.priorityScore);
+  shortOfflineList.sort((a, b) => b.mins - a.mins);
+  const lines = [];
+  lines.push(`\u23F0 \u0110I\u1EC2M DANH GI\u1EDC V\xC0NG REALTIME (${vnNow.timeStr} \xB7 ${vnNow.displayDate})`);
+  lines.push(`\u26A1 C\u1EADp nh\u1EADt tr\u1EF1c ti\u1EBFp t\u1EEB TikTok Idol Web (${snapshot.fetchedAtVn})`);
+  lines.push(
+    `\u{1F4CA} Hi\u1EC7n t\u1EA1i: \u{1F534} ${liveNowList.length} \u0111ang LIVE \xB7 \u2705 ${doneTodayList.length} \u0111\xE3 xong \u2265 60p h\xF4m nay`
+  );
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  if (shortOfflineList.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F6A8} \u0110\xC3 LIVE D\u1EDE NH\u01AFNG CH\u01AFA \u0110\u1EE6 60 PH\xDAT (\u01B0u ti\xEAn g\u1ECDi m\u1EDF b\xF9 ngay!):`);
+    shortOfflineList.slice(0, 6).forEach((item) => {
+      lines.push(
+        `  \u25B8 @${item.id}: m\u1EDBi ${item.mins}/60p (thi\u1EBFu +${60 - item.mins}p) \u2014 ${item.goal}`
+      );
+    });
+  }
+  if (zeroTodayPriority.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F4E2} IDOL \u01AFU TI\xCAN CH\u01AFA L\xCAN S\xD3NG H\xD4M NAY (0 ph\xFAt):`);
+    zeroTodayPriority.slice(0, 10).forEach((item) => {
+      lines.push(`  \u25B8 @${item.id} \u2192 ${item.goal}`);
+    });
+  }
+  if (liveNowList.length > 0) {
+    lines.push("");
+    const livePreview = liveNowList.slice(0, 6).map((x) => `@${x.id} (${formatMinutesShort(x.mins)}${x.kc > 0 ? ` \xB7 +${formatDiamonds(x.kc)}` : ""})`).join(", ");
+    lines.push(`\u{1F534} \u0110ang ON LIVE (\u0111\xE3 t\u1EF1 b\u1ECF qua kh\xF4ng nh\u1EAFc): ${livePreview}${liveNowList.length > 6 ? ` (+${liveNowList.length - 6})` : ""}`);
+  }
+  lines.push("");
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  lines.push(`\u23F0 Ch\u1ED1t ng\xE0y h\u1EE3p l\u1EC7 l\xFAc 06:59 s\xE1ng mai (\u2265 60 ph\xFAt, m\u1ED7i phi\xEAn \u2265 25p).`);
+  lines.push(`\u{1F916} TikTok LIVE KPI Studio \xD7 TikTok Idol Web`);
+  return lines.join("\n").trim();
+}
+
 // src/engine/roadmapEngine.ts
 function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, remainingDaysInput) {
   const tierObj = REVENUE_TIERS.find((t) => t.level === targetLevel);
@@ -1496,7 +1827,13 @@ function buildZaloReportMessage(datasets, config, options) {
   const vnNow = getVnTimeParts(nowDate);
   if (options?.forceReportType === "evening_live") {
     const { current: current2 } = selectTargetDataset(datasets, config.reportMonth, vnNow, false);
-    const msg = buildEveningLiveReminderMessage(current2, config, vnNow, nowDate);
+    const msg = buildEveningLiveReminderMessage(
+      current2,
+      config,
+      vnNow,
+      nowDate,
+      options?.realtimeSnapshot
+    );
     return {
       reportType: "evening_live",
       datasetMonth: current2.month,
@@ -1994,28 +2331,59 @@ function buildMonthlyWrapMessage(dataset, prevDataset, config, vnNow) {
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
 }
-function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate) {
-  const summary = evaluateMonth(dataset);
-  const remainingDays = getRemainingDaysUtc(dataset, nowDate);
+function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realtimeSnapshot) {
+  const rtIndex = indexRealtimeRecords(realtimeSnapshot, 15 * 6e4, nowDate.getTime());
+  const effectiveDataset = rtIndex.fresh ? buildRealtimeAdjustedDataset(dataset, rtIndex.byId) : dataset;
+  const summary = evaluateMonth(effectiveDataset);
+  const remainingDays = getRemainingDaysUtc(effectiveDataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
-  const roadmaps = buildAgencyBonusRoadmaps(dataset, summary, nowDate);
+  const roadmaps = buildAgencyBonusRoadmaps(effectiveDataset, summary, nowDate);
   const lines = [];
-  lines.push(`\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY`);
+  lines.push(
+    rtIndex.fresh ? `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY (\u26A1 REALTIME)` : `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY`
+  );
   lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate}  |  \u23F0 ${config.eveningLiveReminderTime || "19:00"} (Tr\u01B0\u1EDBc khung gi\u1EDD v\xE0ng 20h\u201323h30)`);
+  if (rtIndex.fresh && realtimeSnapshot) {
+    lines.push(`\u26A1 Ngu\u1ED3n realtime: Ch\u1ED1t s\xE1ng Backstage + LIVE h\xF4m nay l\xFAc ${realtimeSnapshot.fetchedAtVn} (Port 8080)`);
+  }
   lines.push(`\u23F3 C\xF2n ${remainingDays} ng\xE0y ch\u1ED1t th\xE1ng (ch\u1ED1t ng\xE0y l\xFAc 06:59 s\xE1ng mai)`);
   lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  const doneTodaySkippedIds = [];
+  if (rtIndex.fresh) {
+    const agencyIdSet = new Set(dataset.creators.map((c) => normalizeIdolHandle(c.id)));
+    const currentlyLive = Array.from(rtIndex.byId.values()).filter((r) => r.isLive && agencyIdSet.has(r.creatorId)).sort((a, b) => b.diamondsToday - a.diamondsToday);
+    if (currentlyLive.length > 0) {
+      const liveText = currentlyLive.slice(0, 6).map(
+        (r) => `@${r.displayId} (${formatMinutesShort(r.liveDurationMinutes)}${r.diamondsToday > 0 ? ` \xB7 +${formatDiamonds(r.diamondsToday)} KC` : ""})`
+      ).join(", ");
+      lines.push("");
+      lines.push(
+        `\u{1F534} \u0110ANG ON LIVE NGAY L\xDAC N\xC0Y (${currentlyLive.length} Idol): ${liveText}${currentlyLive.length > 6 ? ` (+${currentlyLive.length - 6})` : ""}`
+      );
+    }
+  }
   const pkTasks = roadmaps.milestone1Safe?.tasks ?? [];
   if (pkTasks.length > 0) {
     lines.push("");
     lines.push(`\u{1F525} 1. IDOL C\u1EA6N L\xCAN S\xD3NG PK CH\u1ED0T B\u1EACC T\u1ED0I NAY:`);
     pkTasks.slice(0, 3).forEach((t, idx) => {
       const shortGoal = t.reason.split("+")[0].trim().replace(/\s*\([^)]*\)/g, "").replace(/\$[\d.,]+/g, "");
+      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(t.creatorId)) : void 0;
+      const rtSuffix = rt ? rt.isLive ? ` [\u{1F534} \u0110ang LIVE ${formatMinutesShort(rt.liveDurationMinutes)}${rt.diamondsToday > 0 ? ` \xB7 \u0111\xE3 +${formatDiamonds(rt.diamondsToday)} KC` : ""}]` : rt.diamondsToday > 0 ? ` [h\xF4m nay \u0111\xE3 +${formatDiamonds(rt.diamondsToday)} KC]` : "" : "";
       lines.push(
-        `  ${idx + 1}. @${t.creatorId} \u2192 M\u1EE5c ti\xEAu +${formatDiamonds(t.dailyDiamonds)} KC t\u1ED1i nay (${shortGoal})`
+        `  ${idx + 1}. @${t.creatorId} \u2192 M\u1EE5c ti\xEAu +${formatDiamonds(t.dailyDiamonds)} KC t\u1ED1i nay (${shortGoal})${rtSuffix}`
       );
     });
   }
-  const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).map((ev) => {
+  const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).filter((ev) => {
+    if (!rtIndex.fresh) return true;
+    const rt = rtIndex.byId.get(normalizeIdolHandle(ev.creator.id));
+    if (rt && rt.todayLiveMinutes >= 60) {
+      doneTodaySkippedIds.push(ev.creator.id);
+      return false;
+    }
+    return true;
+  }).map((ev) => {
     const rec = computeDailyLiveRecommendation(
       ev.daysToNextActivity,
       ev.hoursToNextActivity,
@@ -2028,24 +2396,51 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate) {
     lines.push(`\u23F1\uFE0F 2. IDOL C\u1EA6N M\u1EDE LIVE \u0110\u1EE6 GI\u1EDC (T\u0102NG C\u1EA4P N\u0102NG \u0110\u1ED8NG):`);
     hourNeedList.slice(0, 8).forEach(({ ev, rec }) => {
       const totalStr = ev.daysToNextActivity > 0 ? `+${ev.daysToNextActivity}d & +${formatHoursCeil(ev.hoursToNextActivity)}` : `+${formatHoursCeil(ev.hoursToNextActivity)}`;
+      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(ev.creator.id)) : void 0;
+      let rtTag = "";
+      if (rt) {
+        if (rt.isLive) {
+          const left = Math.max(0, 60 - rt.todayLiveMinutes);
+          rtTag = left > 0 ? ` \xB7 \u{1F534} \u0110ang LIVE ${rt.todayLiveMinutes}p (gi\u1EEF th\xEAm +${left}p ch\u1ED1t ng\xE0y)` : ` \xB7 \u{1F534} \u0110ang LIVE (${formatMinutesShort(rt.todayLiveMinutes)})`;
+        } else if (rt.todayLiveMinutes > 0 && rt.todayLiveMinutes < 60) {
+          rtTag = ` \xB7 \u26A0\uFE0F \u0110\xE3 live ${rt.todayLiveMinutes}p (ch\u1EC9 c\u1EA7n th\xEAm +${60 - rt.todayLiveMinutes}p!)`;
+        }
+      }
       lines.push(
-        `  \u25B8 @${ev.creator.id}: ${rec.label} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})`
+        `  \u25B8 @${ev.creator.id}: ${rec.label} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})${rtTag}`
       );
     });
   }
-  const starNeedLive = summary.creatorEvaluations.filter(
-    (ev) => (ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20 && 20 - ev.creator.starDays <= remainingDays + 2
-  );
+  const starNeedLive = summary.creatorEvaluations.filter((ev) => {
+    const eligible = (ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20 && 20 - ev.creator.starDays <= remainingDays + 2;
+    if (!eligible) return false;
+    if (rtIndex.fresh) {
+      const rt = rtIndex.byId.get(normalizeIdolHandle(ev.creator.id));
+      if (rt && rt.todayLiveMinutes >= 60) {
+        if (!doneTodaySkippedIds.includes(ev.creator.id)) doneTodaySkippedIds.push(ev.creator.id);
+        return false;
+      }
+    }
+    return true;
+  });
   if (starNeedLive.length > 0) {
     lines.push("");
     lines.push(`\u2B50 3. NH\xD3M NG\xD4I SAO C\u1EA6N DUY TR\xCC NG\xC0Y LIVE (${starNeedLive.length} Idol):`);
     starNeedLive.slice(0, 6).forEach((ev) => {
+      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(ev.creator.id)) : void 0;
+      const rtTag = rt?.isLive ? ` \xB7 \u{1F534} \u0110ang LIVE ${rt.todayLiveMinutes}p` : rt && rt.todayLiveMinutes > 0 ? ` \xB7 \u0111\xE3 ${rt.todayLiveMinutes}p (thi\u1EBFu +${60 - rt.todayLiveMinutes}p)` : "";
       lines.push(
-        `  \u25B8 @${ev.creator.id} (${ev.creator.starDays}/20d) \u2192 C\u1EA7n \u2265 1h/ng\xE0y & phi\xEAn \u2265 25p`
+        `  \u25B8 @${ev.creator.id} (${ev.creator.starDays}/20d) \u2192 C\u1EA7n \u2265 1h/ng\xE0y & phi\xEAn \u2265 25p${rtTag}`
       );
     });
   }
-  if (pkTasks.length === 0 && hourNeedList.length === 0 && starNeedLive.length === 0) {
+  if (rtIndex.fresh && doneTodaySkippedIds.length > 0) {
+    lines.push("");
+    lines.push(
+      `\u2705 \u0110\xC3 CH\u1ED0T \u2265 60p H\xD4M NAY (t\u1EF1 \u1EA9n kh\u1ECFi danh s\xE1ch nh\u1EAFc): ${doneTodaySkippedIds.slice(0, 8).map((id) => `@${id}`).join(", ")}${doneTodaySkippedIds.length > 8 ? ` (+${doneTodaySkippedIds.length - 8})` : ""}`
+    );
+  }
+  if (pkTasks.length === 0 && hourNeedList.length === 0 && starNeedLive.length === 0 && doneTodaySkippedIds.length === 0) {
     const bounceOrTop = summary.creatorEvaluations.filter((e) => e.creator.prevMonthDiamonds >= 1e4 || e.creator.starMaintainEligible).slice(0, 6);
     lines.push("");
     lines.push(`\u{1F680} KH\u1EDEI \u0110\u1ED8NG \u0110\u1EA6U TH\xC1NG \u2014 NH\u1EAEC TOP IDOL M\u1EDE S\xD3NG S\u1EDAM:`);
@@ -3900,6 +4295,218 @@ async function runBackstageWatchdogScan(rootDir, config, monthKey) {
   }
 }
 
+// server/idolWebClient.ts
+var sessionCache = {
+  key: "",
+  token: "",
+  userDisplayName: "",
+  etag: "",
+  lastSnapshot: null,
+  lastLoginFailTs: 0,
+  lastLoginFailMsg: ""
+};
+var LOGIN_FAIL_COOLDOWN_MS = 10 * 6e4;
+function cleanBaseUrl(url) {
+  return String(url || "http://127.0.0.1:8080").trim().replace(/\/+$/, "");
+}
+function resetIdolWebSessionCache() {
+  sessionCache.key = "";
+  sessionCache.token = "";
+  sessionCache.userDisplayName = "";
+  sessionCache.etag = "";
+  sessionCache.lastLoginFailTs = 0;
+  sessionCache.lastLoginFailMsg = "";
+}
+function getCachedIdolWebSnapshot() {
+  return sessionCache.lastSnapshot;
+}
+function getIdolWebConnectionInfo() {
+  return {
+    connected: Boolean(sessionCache.token && sessionCache.lastSnapshot),
+    userDisplayName: sessionCache.userDisplayName
+  };
+}
+async function loginToIdolWeb(config, options) {
+  const base = cleanBaseUrl(config.baseUrl);
+  const username = String(config.username || "").trim();
+  const pin = String(config.pin || "").trim();
+  const cacheKey = `${base}|${username.toLowerCase()}`;
+  if (!username || !pin) {
+    return {
+      ok: false,
+      msg: "Ch\u01B0a nh\u1EADp T\xEAn \u0111\u0103ng nh\u1EADp & M\xE3 PIN t\xE0i kho\u1EA3n TikTok Idol Web (Port 8080)."
+    };
+  }
+  if (!options?.bypassCooldown && sessionCache.key === cacheKey && sessionCache.lastLoginFailTs > 0 && Date.now() - sessionCache.lastLoginFailTs < LOGIN_FAIL_COOLDOWN_MS) {
+    return {
+      ok: false,
+      msg: sessionCache.lastLoginFailMsg || "\u0110ang t\u1EA1m ngh\u1EC9 sau l\u1ED7i \u0111\u0103ng nh\u1EADp (ch\u1ED1ng gi\u1EDBi h\u1EA1n t\u1EA7n su\u1EA5t 429)."
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6e3);
+  try {
+    const resp = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, pin }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch {
+    }
+    if (!resp.ok || !data.ok || !data.token) {
+      const msg = data.msg || `TikTok Idol Web t\u1EEB ch\u1ED1i \u0111\u0103ng nh\u1EADp (HTTP ${resp.status})`;
+      sessionCache.key = cacheKey;
+      sessionCache.token = "";
+      sessionCache.lastLoginFailTs = Date.now();
+      sessionCache.lastLoginFailMsg = msg;
+      return { ok: false, msg };
+    }
+    const displayName = String(data.user?.display_name || data.user?.username || username).trim();
+    sessionCache.key = cacheKey;
+    sessionCache.token = String(data.token).trim();
+    sessionCache.userDisplayName = displayName;
+    sessionCache.etag = "";
+    sessionCache.lastLoginFailTs = 0;
+    sessionCache.lastLoginFailMsg = "";
+    return {
+      ok: true,
+      token: sessionCache.token,
+      displayName,
+      msg: `\u0110\xE3 \u0111\u0103ng nh\u1EADp TikTok Idol Web (${displayName})`
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      ok: false,
+      msg: `Kh\xF4ng k\u1EBFt n\u1ED1i \u0111\u01B0\u1EE3c TikTok Idol Web (${base}): ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+async function fetchIdolWebRealtimeSnapshot(config, options) {
+  const base = cleanBaseUrl(config.baseUrl);
+  const username = String(config.username || "").trim();
+  const cacheKey = `${base}|${username.toLowerCase()}`;
+  if (sessionCache.key !== cacheKey) {
+    sessionCache.token = "";
+    sessionCache.etag = "";
+    sessionCache.userDisplayName = "";
+  }
+  if (!sessionCache.token) {
+    const loginRes = await loginToIdolWeb(config, {
+      bypassCooldown: options?.bypassLoginCooldown
+    });
+    if (!loginRes.ok) {
+      return {
+        ok: false,
+        authRequired: true,
+        snapshot: sessionCache.lastSnapshot,
+        msg: loginRes.msg
+      };
+    }
+  }
+  const doGet = async (token, allowEtag) => {
+    const qs = new URLSearchParams();
+    if (config.companyId && config.companyId.trim()) {
+      qs.set("company_id", config.companyId.trim());
+    }
+    const qStr = qs.toString() ? `?${qs.toString()}` : "";
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json"
+    };
+    if (allowEtag && sessionCache.etag && sessionCache.lastSnapshot) {
+      headers["If-None-Match"] = sessionCache.etag;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8e3);
+    try {
+      const resp = await fetch(`${base}/api/tiktok/idols${qStr}`, {
+        method: "GET",
+        headers,
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      return resp;
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  };
+  try {
+    let resp = await doGet(sessionCache.token, !options?.forceFresh);
+    if (resp.status === 401) {
+      sessionCache.token = "";
+      sessionCache.etag = "";
+      const relogin = await loginToIdolWeb(config, {
+        bypassCooldown: options?.bypassLoginCooldown
+      });
+      if (!relogin.ok || !relogin.token) {
+        return {
+          ok: false,
+          authRequired: true,
+          snapshot: sessionCache.lastSnapshot,
+          msg: relogin.msg
+        };
+      }
+      resp = await doGet(relogin.token, false);
+    }
+    const vnNow = getVnTimeParts();
+    const nowMs = Date.now();
+    const vnLabel = `${vnNow.timeStr} ${vnNow.displayDate}`;
+    if (resp.status === 304 && sessionCache.lastSnapshot) {
+      const refreshed = {
+        ...sessionCache.lastSnapshot,
+        fetchedAtIso: new Date(nowMs).toISOString(),
+        fetchedAtVn: vnLabel,
+        fetchedAtTs: nowMs
+      };
+      sessionCache.lastSnapshot = refreshed;
+      return {
+        ok: true,
+        notModified: true,
+        snapshot: refreshed,
+        msg: `Realtime 304 Not Modified (${refreshed.records.length} Idol, c\u1EADp nh\u1EADt ${vnLabel})`
+      };
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        snapshot: sessionCache.lastSnapshot,
+        msg: `TikTok Idol Web tr\u1EA3 l\u1ED7i HTTP ${resp.status}`
+      };
+    }
+    const newEtag = resp.headers.get("etag") || "";
+    const json = await resp.json();
+    const records = parseIdolWebPayload(json);
+    const snapshot = {
+      fetchedAtIso: new Date(nowMs).toISOString(),
+      fetchedAtVn: vnLabel,
+      fetchedAtTs: nowMs,
+      sourceUrl: base,
+      totalFromSource: records.length,
+      records
+    };
+    sessionCache.etag = newEtag;
+    sessionCache.lastSnapshot = snapshot;
+    return {
+      ok: true,
+      snapshot,
+      msg: `\u0110\xE3 \u0111\u1ED3ng b\u1ED9 realtime ${records.length} Idol t\u1EEB TikTok Idol Web (${vnLabel})`
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      snapshot: sessionCache.lastSnapshot,
+      msg: `L\u1ED7i \u0111\u1ECDc d\u1EEF li\u1EC7u realtime t\u1EEB ${base}: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
+
 // server/recruiterWorker.ts
 function randomDelayMs(minMs, maxMs) {
   return Math.floor(minMs + Math.random() * Math.max(100, maxMs - minMs));
@@ -4880,6 +5487,8 @@ var WD_CONFIG_FILE = path2.join(DATA_DIR, "watchdog_config.json");
 var WD_STATE_FILE = path2.join(DATA_DIR, "watchdog_state.json");
 var REC_CONFIG_FILE = path2.join(DATA_DIR, "recruiter_config.json");
 var REC_STATE_FILE = path2.join(DATA_DIR, "recruiter_state.json");
+var RT_CONFIG_FILE = path2.join(DATA_DIR, "idol_web_realtime_config.json");
+var RT_STATE_FILE = path2.join(DATA_DIR, "idol_web_realtime_state.json");
 fs2.mkdirSync(DATA_DIR, { recursive: true });
 function atomicWriteJson(filePath, data) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
@@ -5148,6 +5757,103 @@ function saveRecruiterState(state) {
   state.premiumCandidates = state.premiumCandidates.slice(0, 50);
   atomicWriteJson(REC_STATE_FILE, state);
 }
+function loadRealtimeConfig() {
+  const defaults = getDefaultIdolWebRealtimeConfig();
+  try {
+    if (fs2.existsSync(RT_CONFIG_FILE)) {
+      const parsed = JSON.parse(fs2.readFileSync(RT_CONFIG_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        return { ...defaults, ...parsed };
+      }
+    }
+  } catch {
+  }
+  return defaults;
+}
+function saveRealtimeConfig(cfg) {
+  atomicWriteJson(RT_CONFIG_FILE, cfg);
+}
+function loadRealtimeState() {
+  const empty = getInitialIdolWebRealtimeState();
+  try {
+    if (fs2.existsSync(RT_STATE_FILE)) {
+      const parsed = JSON.parse(fs2.readFileSync(RT_STATE_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        const vnToday = getVnTimeParts().dateStr;
+        const isNewDay = parsed.alertDate && parsed.alertDate !== vnToday;
+        return {
+          ...empty,
+          ...parsed,
+          alertDate: isNewDay ? vnToday : parsed.alertDate ?? vnToday,
+          alertedShortLiveIds: isNewDay ? [] : Array.isArray(parsed.alertedShortLiveIds) ? parsed.alertedShortLiveIds : [],
+          alertedNearTierKeys: isNewDay ? [] : Array.isArray(parsed.alertedNearTierKeys) ? parsed.alertedNearTierKeys : [],
+          alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : []
+        };
+      }
+    }
+  } catch {
+  }
+  return empty;
+}
+function saveRealtimeState(state) {
+  state.alertHistory = state.alertHistory.slice(0, 50);
+  atomicWriteJson(RT_STATE_FILE, state);
+}
+function sanitizeRealtimeConfigForClient(cfg) {
+  const conn = getIdolWebConnectionInfo();
+  const hasCreds = Boolean(String(cfg.username || "").trim() && String(cfg.pin || "").trim());
+  return {
+    config: {
+      ...cfg,
+      pin: ""
+    },
+    authMeta: {
+      hasCredentials: hasCreds,
+      username: String(cfg.username || "").trim(),
+      pinHint: maskSecretToken(cfg.pin),
+      connected: conn.connected,
+      userDisplayName: conn.userDisplayName
+    }
+  };
+}
+function selectCurrentDatasetForRealtime(datasets) {
+  const vnNow = getVnTimeParts();
+  const sorted = [...datasets].sort((a, b) => a.month.localeCompare(b.month));
+  const exact = sorted.find((d) => d.month === vnNow.monthKey);
+  return exact ?? sorted[sorted.length - 1];
+}
+function buildRealtimeUiSummary(dataset, snapshot) {
+  if (!snapshot || snapshot.records.length === 0) {
+    return {
+      fetchedAtVn: null,
+      liveNow: [],
+      shortLiveRisk: [],
+      doneToday: []
+    };
+  }
+  const agencySet = new Set(dataset.creators.map((c) => normalizeIdolHandle(c.id)));
+  const matched = snapshot.records.filter((r) => agencySet.has(r.creatorId));
+  return {
+    fetchedAtVn: snapshot.fetchedAtVn,
+    liveNow: matched.filter((r) => r.isLive).sort((a, b) => b.diamondsToday - a.diamondsToday).map((r) => ({
+      id: r.displayId,
+      nickname: r.nickname,
+      mins: r.liveDurationMinutes,
+      viewers: r.viewers,
+      diamondsToday: r.diamondsToday
+    })),
+    shortLiveRisk: matched.filter((r) => !r.isLive && r.todayLiveMinutes >= 15 && r.todayLiveMinutes < 60).sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes).map((r) => ({
+      id: r.displayId,
+      mins: r.todayLiveMinutes,
+      missingMins: 60 - r.todayLiveMinutes
+    })),
+    doneToday: matched.filter((r) => r.todayLiveMinutes >= 60).sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes).map((r) => ({
+      id: r.displayId,
+      mins: r.todayLiveMinutes,
+      diamondsToday: r.diamondsToday
+    }))
+  };
+}
 function buildWatchdogDailySummary() {
   const wd = loadWatchdogState();
   if (!wd.initialized && wd.healthScore === null && wd.unreadTotal === 0) return void 0;
@@ -5337,12 +6043,26 @@ async function sendRawZaloMessage(config, rawText) {
     };
   }
 }
+async function getFreshRealtimeSnapshotIfEnabled() {
+  const rtCfg = loadRealtimeConfig();
+  if (!rtCfg.enabled || !rtCfg.username.trim() || !String(rtCfg.pin || "").trim()) {
+    return null;
+  }
+  const cached = getCachedIdolWebSnapshot();
+  if (cached && Date.now() - cached.fetchedAtTs <= 2 * 6e4) {
+    return cached;
+  }
+  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg);
+  return fetched.snapshot;
+}
 async function dispatchZaloReport(config, trigger, options) {
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
+  const realtimeSnapshot = options?.forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
   const built = buildZaloReportMessage(datasets, config, {
     forceReportType: options?.forceReportType,
-    watchdogSummary: buildWatchdogDailySummary()
+    watchdogSummary: buildWatchdogDailySummary(),
+    realtimeSnapshot
   });
   const messagesToSend = options?.customMessage?.trim() ? [options.customMessage.trim().replace(/^#+/, "\u{1F4CA} ")] : built.messages.map((m) => m.replace(/^#+/, "\u{1F4CA} "));
   let sentCount = 0;
@@ -5973,12 +6693,163 @@ async function runChromeSchedulerTick() {
     chromeSchedulerBusy = false;
   }
 }
+var realtimeSchedulerBusy = false;
+async function executeRealtimePoll(trigger, options) {
+  const rtCfg = loadRealtimeConfig();
+  const rtState = loadRealtimeState();
+  const zCfg = loadZaloConfig();
+  const vnNow = getVnTimeParts();
+  if (!rtCfg.username.trim() || !String(rtCfg.pin || "").trim()) {
+    return {
+      ok: false,
+      msg: "Ch\u01B0a c\u1EA5u h\xECnh T\xEAn \u0111\u0103ng nh\u1EADp & M\xE3 PIN cho TikTok Idol Web (Port 8080).",
+      alertsSent: 0,
+      state: rtState,
+      snapshot: null
+    };
+  }
+  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg, {
+    forceFresh: options?.forceFresh,
+    bypassLoginCooldown: options?.bypassLoginCooldown
+  });
+  if (!fetched.ok || !fetched.snapshot) {
+    rtState.lastStatus = fetched.authRequired ? "auth_required" : "error";
+    rtState.lastMessage = fetched.msg;
+    saveRealtimeState(rtState);
+    return {
+      ok: false,
+      msg: fetched.msg,
+      alertsSent: 0,
+      state: rtState,
+      snapshot: fetched.snapshot
+    };
+  }
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const evaluated = evaluateRealtimeEventAlerts({
+    dataset,
+    snapshot: fetched.snapshot,
+    config: rtCfg,
+    state: rtState,
+    vnNow
+  });
+  rtState.lastStatus = "ok";
+  rtState.lastFetchAtVn = fetched.snapshot.fetchedAtVn;
+  rtState.lastFetchTs = fetched.snapshot.fetchedAtTs;
+  rtState.matchedCreatorsCount = evaluated.stats.matchedCreatorsCount;
+  rtState.liveNowCount = evaluated.stats.liveNowCount;
+  rtState.doneTodayCount = evaluated.stats.doneTodayCount;
+  rtState.shortLiveRiskCount = evaluated.stats.shortLiveRiskCount;
+  rtState.alertDate = vnNow.dateStr;
+  rtState.lastMessage = `\u0110\xE3 k\u1EBFt n\u1ED1i Realtime (${fetched.snapshot.fetchedAtVn}): ${evaluated.stats.liveNowCount} \u0111ang LIVE \xB7 ${evaluated.stats.doneTodayCount} \u0111\xE3 xong \u2265 60p \xB7 ${evaluated.stats.matchedCreatorsCount}/${dataset.creators.length} Idol kh\u1EDBp.`;
+  let alertsSent = 0;
+  const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
+  if (options?.dispatchAlerts && !inQuiet && zCfg.targetGroupId.trim() && evaluated.alerts.length > 0) {
+    const shortSet = new Set(rtState.alertedShortLiveIds);
+    const nearSet = new Set(rtState.alertedNearTierKeys);
+    for (const alert of evaluated.alerts.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, alert.message);
+      if (sendRes.ok) {
+        alertsSent += 1;
+        if (alert.kind === "short_live_drop") shortSet.add(alert.dedupKey);
+        if (alert.kind === "near_tier_live") nearSet.add(alert.dedupKey);
+      }
+      rtState.alertHistory.unshift({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: alert.kind,
+        creatorId: alert.creatorId,
+        summary: alert.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage
+      });
+      await new Promise((r) => setTimeout(r, 1e3));
+    }
+    rtState.alertedShortLiveIds = Array.from(shortSet);
+    rtState.alertedNearTierKeys = Array.from(nearSet);
+    if (trigger === "auto" && alertsSent > 0) {
+      console.log(`[REALTIME 8080] \u26A1 \u0110\xE3 g\u1EEDi ${alertsSent} c\u1EA3nh b\xE1o n\xF3ng Realtime v\xE0o Zalo!`);
+    }
+  }
+  saveRealtimeState(rtState);
+  return {
+    ok: true,
+    msg: rtState.lastMessage,
+    alertsSent,
+    state: rtState,
+    snapshot: fetched.snapshot
+  };
+}
+async function runRealtimeSchedulerTick() {
+  if (realtimeSchedulerBusy) return;
+  realtimeSchedulerBusy = true;
+  try {
+    const rtCfg = loadRealtimeConfig();
+    if (!rtCfg.enabled || !rtCfg.username.trim() || !String(rtCfg.pin || "").trim()) {
+      return;
+    }
+    const vnNow = getVnTimeParts();
+    const rtState = loadRealtimeState();
+    const zCfg = loadZaloConfig();
+    const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
+    const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1e3;
+    if (!inQuiet && Date.now() - (rtState.lastFetchTs || 0) >= intervalMs) {
+      await executeRealtimePoll("auto", { dispatchAlerts: true });
+    }
+    const freshState = loadRealtimeState();
+    if (rtCfg.primeTimeCheckEnabled && zCfg.targetGroupId.trim() && freshState.lastPrimeTimeCheckDate !== vnNow.dateStr) {
+      const targetMin = parseTimeToMinutes(rtCfg.primeTimeCheckTime || "21:30");
+      const inPrimeWindow = vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 45;
+      if (inPrimeWindow) {
+        const pollRes = await executeRealtimePoll("auto", {
+          forceFresh: true,
+          dispatchAlerts: false
+        });
+        if (pollRes.ok && pollRes.snapshot) {
+          const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const msg = buildPrimeTimeRealtimeCheckMessage({
+            dataset,
+            snapshot: pollRes.snapshot,
+            vnNow
+          });
+          const latestState = loadRealtimeState();
+          if (msg) {
+            const sendRes = await sendRawZaloMessage(zCfg, msg);
+            latestState.alertHistory.unshift({
+              id: `${Date.now()}_prime`,
+              sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+              kind: "prime_time_check",
+              summary: `\u0110i\u1EC3m danh gi\u1EDD v\xE0ng ${rtCfg.primeTimeCheckTime || "21:30"} (${pollRes.state.liveNowCount} \u0111ang LIVE \xB7 ${pollRes.state.doneTodayCount} \u0111\u1EE7 60p)`,
+              ok: sendRes.ok,
+              statusMessage: sendRes.statusMessage
+            });
+            if (sendRes.ok) {
+              latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+              console.log(`[REALTIME 8080] \u23F0 \u0110\xE3 g\u1EEDi \u0110i\u1EC3m danh gi\u1EDD v\xE0ng ${rtCfg.primeTimeCheckTime} v\xE0o Zalo!`);
+            }
+            saveRealtimeState(latestState);
+          } else {
+            latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+            saveRealtimeState(latestState);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[REALTIME 8080] Poll error:", err instanceof Error ? err.message : String(err));
+  } finally {
+    realtimeSchedulerBusy = false;
+  }
+}
 async function runSchedulerTick() {
   try {
     loadDatasets();
   } catch {
   }
-  await Promise.allSettled([runZaloSchedulerTick(), runChromeSchedulerTick()]);
+  await Promise.allSettled([
+    runZaloSchedulerTick(),
+    runChromeSchedulerTick(),
+    runRealtimeSchedulerTick()
+  ]);
 }
 var app = express();
 app.use(express.json({ limit: "15mb" }));
@@ -6026,7 +6897,10 @@ app.get("/api/health", (_req, res) => {
     watchdogEnabled: wdCfg.enabled,
     watchdogHealthScore: wdState.healthScore,
     recruiterEnabled: loadRecruiterConfig().enabled,
-    recruiterDryRun: loadRecruiterConfig().dryRun
+    recruiterDryRun: loadRecruiterConfig().dryRun,
+    realtimeEnabled: loadRealtimeConfig().enabled,
+    realtimeLastStatus: loadRealtimeState().lastStatus,
+    realtimeLiveNowCount: loadRealtimeState().liveNowCount
   });
 });
 app.get("/api/datasets", (_req, res) => {
@@ -6270,7 +7144,7 @@ app.get("/api/zalo/groups", async (req, res) => {
   const result = await fetchZaloGroups(url, companyId, refresh, cfg);
   res.json(result);
 });
-app.post("/api/zalo/preview", (req, res) => {
+app.post("/api/zalo/preview", async (req, res) => {
   const saved = loadZaloConfig();
   const incoming = req.body?.config || {};
   const cfg = {
@@ -6279,11 +7153,145 @@ app.post("/api/zalo/preview", (req, res) => {
     zaloGatewayToken: incoming.zaloGatewayToken?.trim() || saved.zaloGatewayToken || ""
   };
   const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
+  const realtimeSnapshot = forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
-    watchdogSummary: buildWatchdogDailySummary()
+    watchdogSummary: buildWatchdogDailySummary(),
+    realtimeSnapshot
   });
   res.json({ ok: true, ...built });
+});
+app.get("/api/realtime/status", (_req, res) => {
+  const cfg = loadRealtimeConfig();
+  const sanitized = sanitizeRealtimeConfigForClient(cfg);
+  const state = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot());
+  res.json({
+    ok: true,
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
+    state,
+    liveSummary,
+    vnTime: getVnTimeParts()
+  });
+});
+app.put("/api/realtime/config", async (req, res) => {
+  const cur = loadRealtimeConfig();
+  const p = req.body?.config ?? req.body ?? {};
+  const clearPin = Boolean(req.body?.clearPin || p.clearPin);
+  const incomingPin = typeof p.pin === "string" ? p.pin.trim() : "";
+  const nextPin = clearPin ? "" : incomingPin || cur.pin || "";
+  const nextUsername = typeof p.username === "string" ? p.username.trim() : cur.username;
+  const nextBaseUrl = typeof p.baseUrl === "string" && p.baseUrl.trim() ? p.baseUrl.trim().replace(/\/+$/, "") : cur.baseUrl;
+  const credsChanged = nextBaseUrl !== cur.baseUrl || nextUsername !== cur.username || nextPin !== (cur.pin || "");
+  const next = {
+    ...cur,
+    enabled: p.enabled !== void 0 ? Boolean(p.enabled) : cur.enabled,
+    baseUrl: nextBaseUrl,
+    username: nextUsername,
+    pin: nextPin,
+    companyId: typeof p.companyId === "string" ? p.companyId.trim() : cur.companyId,
+    pollIntervalSeconds: Number.isFinite(Number(p.pollIntervalSeconds)) && Number(p.pollIntervalSeconds) >= 60 ? Math.min(900, Math.round(Number(p.pollIntervalSeconds))) : cur.pollIntervalSeconds,
+    alertShortLiveDrop: p.alertShortLiveDrop !== void 0 ? Boolean(p.alertShortLiveDrop) : cur.alertShortLiveDrop,
+    shortLiveMinMinutes: Number.isFinite(Number(p.shortLiveMinMinutes)) && Number(p.shortLiveMinMinutes) >= 10 ? Math.min(55, Math.round(Number(p.shortLiveMinMinutes))) : cur.shortLiveMinMinutes,
+    shortLiveGraceSeconds: Number.isFinite(Number(p.shortLiveGraceSeconds)) && Number(p.shortLiveGraceSeconds) >= 60 ? Math.min(900, Math.round(Number(p.shortLiveGraceSeconds))) : cur.shortLiveGraceSeconds,
+    alertNearTierInLive: p.alertNearTierInLive !== void 0 ? Boolean(p.alertNearTierInLive) : cur.alertNearTierInLive,
+    nearTierGapDiamonds: Number.isFinite(Number(p.nearTierGapDiamonds)) && Number(p.nearTierGapDiamonds) >= 500 ? Math.min(5e4, Math.round(Number(p.nearTierGapDiamonds))) : cur.nearTierGapDiamonds,
+    primeTimeCheckEnabled: p.primeTimeCheckEnabled !== void 0 ? Boolean(p.primeTimeCheckEnabled) : cur.primeTimeCheckEnabled,
+    primeTimeCheckTime: typeof p.primeTimeCheckTime === "string" && /^\d{2}:\d{2}$/.test(p.primeTimeCheckTime) ? p.primeTimeCheckTime : cur.primeTimeCheckTime,
+    quietHoursStart: typeof p.quietHoursStart === "string" && /^\d{2}:\d{2}$/.test(p.quietHoursStart) ? p.quietHoursStart : cur.quietHoursStart,
+    quietHoursEnd: typeof p.quietHoursEnd === "string" && /^\d{2}:\d{2}$/.test(p.quietHoursEnd) ? p.quietHoursEnd : cur.quietHoursEnd
+  };
+  if (credsChanged) {
+    resetIdolWebSessionCache();
+  }
+  saveRealtimeConfig(next);
+  let pollMsg = "";
+  let pollOk = true;
+  if (req.body?.connectNow && next.username.trim() && String(next.pin || "").trim()) {
+    const pollRes = await executeRealtimePoll("manual", {
+      bypassLoginCooldown: true,
+      forceFresh: true,
+      dispatchAlerts: false
+    });
+    pollOk = pollRes.ok;
+    pollMsg = pollRes.msg;
+  }
+  const sanitized = sanitizeRealtimeConfigForClient(next);
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  res.json({
+    ok: pollOk,
+    msg: pollMsg || "\u0110\xE3 l\u01B0u c\u1EA5u h\xECnh Realtime TikTok Idol Web.",
+    config: sanitized.config,
+    authMeta: sanitized.authMeta,
+    state: loadRealtimeState(),
+    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot())
+  });
+});
+app.post("/api/realtime/poll-now", async (req, res) => {
+  const dispatchAlerts = Boolean(req.body?.dispatchAlerts);
+  const result = await executeRealtimePoll("manual", {
+    bypassLoginCooldown: true,
+    forceFresh: true,
+    dispatchAlerts
+  });
+  const cfg = loadRealtimeConfig();
+  const sanitized = sanitizeRealtimeConfigForClient(cfg);
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  res.status(result.ok ? 200 : 400).json({
+    ok: result.ok,
+    msg: result.msg,
+    alertsSent: result.alertsSent,
+    authMeta: sanitized.authMeta,
+    state: result.state,
+    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot)
+  });
+});
+app.post("/api/realtime/send-prime-check", async (_req, res) => {
+  const zCfg = loadZaloConfig();
+  if (!zCfg.targetGroupId.trim()) {
+    return res.status(400).json({ ok: false, msg: "Ch\u01B0a c\u1EA5u h\xECnh Nh\xF3m Zalo nh\u1EADn b\xE1o c\xE1o." });
+  }
+  const pollRes = await executeRealtimePoll("manual", {
+    bypassLoginCooldown: true,
+    forceFresh: true,
+    dispatchAlerts: false
+  });
+  if (!pollRes.ok || !pollRes.snapshot) {
+    return res.status(400).json({ ok: false, msg: pollRes.msg });
+  }
+  const vnNow = getVnTimeParts();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildPrimeTimeRealtimeCheckMessage({
+    dataset,
+    snapshot: pollRes.snapshot,
+    vnNow
+  });
+  if (!msg) {
+    return res.json({
+      ok: true,
+      msg: "T\u1EA5t c\u1EA3 Idol \u01B0u ti\xEAn hi\u1EC7n \u0111ang ON LIVE ho\u1EB7c \u0111\xE3 ho\xE0n th\xE0nh \u2265 60 ph\xFAt h\xF4m nay \u2014 kh\xF4ng c\u1EA7n nh\u1EAFc th\xEAm!",
+      state: loadRealtimeState()
+    });
+  }
+  const sendRes = await sendRawZaloMessage(zCfg, msg);
+  const st = loadRealtimeState();
+  st.alertHistory.unshift({
+    id: `${Date.now()}_prime_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: "prime_time_check",
+    summary: `G\u1EEDi tay \u0110i\u1EC3m danh gi\u1EDD v\xE0ng Realtime (${st.liveNowCount} \u0111ang LIVE \xB7 ${st.doneTodayCount} \u0111\u1EE7 60p)`,
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage
+  });
+  saveRealtimeState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
+    state: st
+  });
 });
 app.post("/api/zalo/send-now", async (req, res) => {
   const saved = loadZaloConfig();
