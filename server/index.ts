@@ -20,7 +20,10 @@ import {
   evaluateRealtimeEventAlerts,
   getDefaultIdolWebRealtimeConfig,
   getInitialIdolWebRealtimeState,
+  indexRealtimeRecords,
   normalizeIdolHandle,
+  reconcileDatasetWithRealtime,
+  updateDailyRealtimeLedger,
 } from '../src/engine/realtimeOverlay';
 import {
   buildZaloGatewayAuthHeaders,
@@ -481,6 +484,10 @@ function loadRealtimeState(): IdolWebRealtimeState {
             : Array.isArray(parsed.alertedNearTierKeys)
             ? parsed.alertedNearTierKeys
             : [],
+          dailyLedger:
+            parsed.dailyLedger && typeof parsed.dailyLedger === 'object'
+              ? parsed.dailyLedger
+              : {},
           alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : [],
         };
       }
@@ -524,10 +531,23 @@ function selectCurrentDatasetForRealtime(datasets: MonthDataset[]): MonthDataset
   return exact ?? sorted[sorted.length - 1];
 }
 
-function buildRealtimeUiSummary(dataset: MonthDataset, snapshot: IdolRealtimeFeedSnapshot | null) {
+function buildRealtimeUiSummary(
+  dataset: MonthDataset,
+  snapshot: IdolRealtimeFeedSnapshot | null,
+  dailyLedger?: IdolWebRealtimeState['dailyLedger']
+) {
+  const indexed = indexRealtimeRecords(snapshot, 60 * 60_000);
+  const reconciled = reconcileDatasetWithRealtime(dataset, indexed.byId, {
+    dailyLedger,
+    fetchedAtVn: snapshot?.fetchedAtVn,
+  });
+  const ledgerDays = Object.keys(dailyLedger || {}).sort();
+
   if (!snapshot || snapshot.records.length === 0) {
     return {
       fetchedAtVn: null as string | null,
+      reconciliation: reconciled.meta,
+      ledgerDays,
       liveNow: [] as Array<{ id: string; nickname: string; mins: number; viewers: number; diamondsToday: number }>,
       shortLiveRisk: [] as Array<{ id: string; mins: number; missingMins: number }>,
       doneToday: [] as Array<{ id: string; mins: number; diamondsToday: number }>,
@@ -535,8 +555,13 @@ function buildRealtimeUiSummary(dataset: MonthDataset, snapshot: IdolRealtimeFee
   }
   const agencySet = new Set(dataset.creators.map((c) => normalizeIdolHandle(c.id)));
   const matched = snapshot.records.filter((r) => agencySet.has(r.creatorId));
+  const netMinsOf = (r: (typeof matched)[number]) =>
+    reconciled.netTodayById.get(r.creatorId)?.netMinutes ?? r.todayLiveMinutes;
+
   return {
     fetchedAtVn: snapshot.fetchedAtVn,
+    reconciliation: reconciled.meta,
+    ledgerDays,
     liveNow: matched
       .filter((r) => r.isLive)
       .sort((a, b) => b.diamondsToday - a.diamondsToday)
@@ -548,19 +573,19 @@ function buildRealtimeUiSummary(dataset: MonthDataset, snapshot: IdolRealtimeFee
         diamondsToday: r.diamondsToday,
       })),
     shortLiveRisk: matched
-      .filter((r) => !r.isLive && r.todayLiveMinutes >= 15 && r.todayLiveMinutes < 60)
-      .sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes)
+      .filter((r) => !r.isLive && netMinsOf(r) >= 15 && netMinsOf(r) < 60)
+      .sort((a, b) => netMinsOf(b) - netMinsOf(a))
       .map((r) => ({
         id: r.displayId,
-        mins: r.todayLiveMinutes,
-        missingMins: 60 - r.todayLiveMinutes,
+        mins: netMinsOf(r),
+        missingMins: 60 - netMinsOf(r),
       })),
     doneToday: matched
-      .filter((r) => r.todayLiveMinutes >= 60)
-      .sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes)
+      .filter((r) => netMinsOf(r) >= 60)
+      .sort((a, b) => netMinsOf(b) - netMinsOf(a))
       .map((r) => ({
         id: r.displayId,
-        mins: r.todayLiveMinutes,
+        mins: netMinsOf(r),
         diamondsToday: r.diamondsToday,
       })),
   };
@@ -821,10 +846,12 @@ async function dispatchZaloReport(
     options?.forceReportType === 'evening_live'
       ? await getFreshRealtimeSnapshotIfEnabled()
       : null;
+  const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : undefined;
   const built = buildZaloReportMessage(datasets, config, {
     forceReportType: options?.forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
     realtimeSnapshot,
+    realtimeDailyLedger,
   });
 
   const messagesToSend = options?.customMessage?.trim()
@@ -1653,6 +1680,8 @@ async function executeRealtimePoll(
   }
 
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  // Update rolling 4-day VN calendar ledger (including pre-07:00 overlap capture) BEFORE evaluating alerts!
+  rtState.dailyLedger = updateDailyRealtimeLedger(rtState.dailyLedger, fetched.snapshot, vnNow);
   const evaluated = evaluateRealtimeEventAlerts({
     dataset,
     snapshot: fetched.snapshot,
@@ -1753,12 +1782,13 @@ async function runRealtimeSchedulerTick() {
         });
         if (pollRes.ok && pollRes.snapshot) {
           const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const latestState = loadRealtimeState();
           const msg = buildPrimeTimeRealtimeCheckMessage({
             dataset,
             snapshot: pollRes.snapshot,
             vnNow,
+            dailyLedger: latestState.dailyLedger,
           });
-          const latestState = loadRealtimeState();
           if (msg) {
             const sendRes = await sendRawZaloMessage(zCfg, msg);
             latestState.alertHistory.unshift({
@@ -2291,10 +2321,12 @@ app.post('/api/zalo/preview', async (req, res) => {
       : undefined;
   const realtimeSnapshot =
     forceReportType === 'evening_live' ? await getFreshRealtimeSnapshotIfEnabled() : null;
+  const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : undefined;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
     realtimeSnapshot,
+    realtimeDailyLedger,
   });
   res.json({ ok: true, ...built });
 });
@@ -2305,12 +2337,12 @@ app.get('/api/realtime/status', (_req, res) => {
   const sanitized = sanitizeRealtimeConfigForClient(cfg);
   const state = loadRealtimeState();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
-  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot());
+  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot(), state.dailyLedger);
   res.json({
     ok: true,
     config: sanitized.config,
     authMeta: sanitized.authMeta,
-    state,
+    state: { ...state, dailyLedger: undefined },
     liveSummary,
     vnTime: getVnTimeParts(),
   });
@@ -2398,14 +2430,15 @@ app.put('/api/realtime/config', async (req, res) => {
   }
 
   const sanitized = sanitizeRealtimeConfigForClient(next);
+  const latestSt = loadRealtimeState();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
   res.json({
     ok: pollOk,
     msg: pollMsg || 'Đã lưu cấu hình Realtime TikTok Idol Web.',
     config: sanitized.config,
     authMeta: sanitized.authMeta,
-    state: loadRealtimeState(),
-    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot()),
+    state: { ...latestSt, dailyLedger: undefined },
+    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot(), latestSt.dailyLedger),
   });
 });
 
@@ -2424,8 +2457,8 @@ app.post('/api/realtime/poll-now', async (req, res) => {
     msg: result.msg,
     alertsSent: result.alertsSent,
     authMeta: sanitized.authMeta,
-    state: result.state,
-    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot),
+    state: { ...result.state, dailyLedger: undefined },
+    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot, result.state.dailyLedger),
   });
 });
 
@@ -2444,10 +2477,12 @@ app.post('/api/realtime/send-prime-check', async (_req, res) => {
   }
   const vnNow = getVnTimeParts();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const stNow = loadRealtimeState();
   const msg = buildPrimeTimeRealtimeCheckMessage({
     dataset,
     snapshot: pollRes.snapshot,
     vnNow,
+    dailyLedger: stNow.dailyLedger,
   });
   if (!msg) {
     return res.json({

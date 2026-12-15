@@ -1,10 +1,12 @@
 import type {
   CreatorKpiEvaluation,
+  DailyRealtimeCreatorLedger,
   IdolRealtimeFeedSnapshot,
   IdolRealtimeRecord,
   IdolWebRealtimeConfig,
   IdolWebRealtimeState,
   MonthDataset,
+  RealtimeReconciliationMeta,
 } from '../types/kpi';
 import {
   TIER_THRESHOLDS,
@@ -13,7 +15,7 @@ import {
   formatHoursCeil,
   getRemainingDaysUtc,
 } from './kpiEngine';
-import type { VnNowParts } from './reportBuilder';
+import { getVnTimeParts, type VnNowParts } from './reportBuilder';
 
 export function getDefaultIdolWebRealtimeConfig(): IdolWebRealtimeConfig {
   return {
@@ -49,6 +51,7 @@ export function getInitialIdolWebRealtimeState(): IdolWebRealtimeState {
     alertedShortLiveIds: [],
     alertedNearTierKeys: [],
     lastPrimeTimeCheckDate: null,
+    dailyLedger: {},
     alertHistory: [],
   };
 }
@@ -97,6 +100,8 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
     const monthLiveDays = Math.max(0, Math.round(Number(r.month_live_days || 0) || 0));
     const rawEndTs = Number(r.last_live_end_ts);
     const lastLiveEndTs = Number.isFinite(rawEndTs) && rawEndTs > 0 ? Math.floor(rawEndTs) : null;
+    const rawBaseDate = String(r.backstage_baseline_date || '').trim();
+    const backstageBaselineDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBaseDate) ? rawBaseDate : undefined;
 
     out.push({
       creatorId,
@@ -111,6 +116,7 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
       diamondsMonth,
       monthLiveMinutes,
       monthLiveDays,
+      backstageBaselineDate,
       lastLiveEndTs,
       offlineText: String(r.offline_text || '').trim(),
       groupName: String(r.group_name || '').trim() || undefined,
@@ -137,40 +143,353 @@ export function indexRealtimeRecords(
 }
 
 /**
- * Produces a non-mutating realtime overlay of a MonthDataset by adding today's live minutes & diamonds
- * from TikTok Idol Web onto the morning 07:45 Backstage baseline (avoiding double-counting when
- * Backstage already synced today's UTC date).
+ * Parses Backstage's exact UTC cutoff timestamp from MonthDataset.lastUpdated
+ * (e.g. "14/12/2026 21:58:38(UTC+00:00)" or "2026-12-14 21:58:38 (UTC+00:00)"),
+ * falling back to latest syncSnapshots date or dataset.currentDay.
+ */
+export function parseBackstageCutoffUtc(dataset: MonthDataset): {
+  cutoffUtcMs: number | null;
+  cutoffUtcDate: string | null;
+  label: string;
+} {
+  const raw = String(dataset.lastUpdated || '').trim();
+
+  // Pattern 1: DD/MM/YYYY HH:mm:ss(UTC+00:00)
+  const dmyMatch = /(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+  if (dmyMatch && /utc\+00|utc\+0\b|\(utc\)/i.test(raw)) {
+    const [, dd, mm, yyyy, hh, min, ss = '00'] = dmyMatch;
+    const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}Z`;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) {
+      return {
+        cutoffUtcMs: ms,
+        cutoffUtcDate: `${yyyy}-${mm}-${dd}`,
+        label: `${dd}/${mm} ${hh}:${min} UTC`,
+      };
+    }
+  }
+
+  // Pattern 2: YYYY-MM-DD HH:mm:ss(UTC+00:00)
+  const ymdMatch = /(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+  if (ymdMatch && /utc\+00|utc\+0\b|\(utc\)/i.test(raw)) {
+    const [, yyyy, mm, dd, hh, min, ss = '00'] = ymdMatch;
+    const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}Z`;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) {
+      return {
+        cutoffUtcMs: ms,
+        cutoffUtcDate: `${yyyy}-${mm}-${dd}`,
+        label: `${dd}/${mm} ${hh}:${min} UTC`,
+      };
+    }
+  }
+
+  // Fallback 1: latest syncSnapshots date (YYYY-MM-DD)
+  if (dataset.syncSnapshots && typeof dataset.syncSnapshots === 'object') {
+    const dates = Object.keys(dataset.syncSnapshots)
+      .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k))
+      .sort();
+    if (dates.length > 0) {
+      const latest = dates[dates.length - 1];
+      const [, m, d] = latest.split('-');
+      return {
+        cutoffUtcMs: Date.parse(`${latest}T23:59:59Z`),
+        cutoffUtcDate: latest,
+        label: `hết ${d}/${m} UTC`,
+      };
+    }
+  }
+
+  // Fallback 2: dataset.month + dataset.currentDay
+  if (/^\d{4}-\d{2}$/.test(dataset.month) && dataset.currentDay >= 1) {
+    const dd = String(Math.min(31, dataset.currentDay)).padStart(2, '0');
+    const cutoffDate = `${dataset.month}-${dd}`;
+    const mm = dataset.month.split('-')[1];
+    return {
+      cutoffUtcMs: Date.parse(`${cutoffDate}T23:59:59Z`),
+      cutoffUtcDate: cutoffDate,
+      label: `hết ${dd}/${mm} UTC`,
+    };
+  }
+
+  return { cutoffUtcMs: null, cutoffUtcDate: null, label: 'chưa rõ mốc' };
+}
+
+function getUtcDateStr(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function diffIsoDays(fromYmd: string, toYmd: string): number {
+  const a = Date.parse(`${fromYmd}T00:00:00Z`);
+  const b = Date.parse(`${toYmd}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  return Math.round((b - a) / 86_400_000);
+}
+
+/**
+ * Updates the rolling 4-day VN calendar ledger on every Port 8080 poll.
+ * Captures pre-07:00 VN (late-night 00:00–06:59) totals separately so sessions that already closed
+ * in Backstage's previous UTC day are NEVER double-counted!
+ */
+export function updateDailyRealtimeLedger(
+  prevLedger: Record<string, Record<string, DailyRealtimeCreatorLedger>> | undefined,
+  snapshot: IdolRealtimeFeedSnapshot,
+  vnNow: VnNowParts
+): Record<string, Record<string, DailyRealtimeCreatorLedger>> {
+  const next: Record<string, Record<string, DailyRealtimeCreatorLedger>> = {};
+  const todayKey = vnNow.dateStr;
+
+  // Keep only the most recent 4 calendar days
+  if (prevLedger && typeof prevLedger === 'object') {
+    const keptDates = Object.keys(prevLedger)
+      .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k))
+      .sort()
+      .slice(-4);
+    for (const d of keptDates) {
+      next[d] = { ...prevLedger[d] };
+    }
+  }
+
+  if (!next[todayKey]) next[todayKey] = {};
+  const isBeforeTikTokUtcRollover = vnNow.minutesSinceMidnight < 7 * 60; // 00:00–06:59 VN
+
+  for (const rec of snapshot.records) {
+    const cid = normalizeIdolHandle(rec.creatorId);
+    const prev = next[todayKey][cid];
+    const maxTodayMinutes = Math.max(prev?.maxTodayMinutes ?? 0, rec.todayLiveMinutes);
+    const maxTodayDiamonds = Math.max(prev?.maxTodayDiamonds ?? 0, rec.diamondsToday);
+    const preUtcCutoffMinutes = isBeforeTikTokUtcRollover
+      ? Math.max(prev?.preUtcCutoffMinutes ?? 0, rec.todayLiveMinutes)
+      : prev?.preUtcCutoffMinutes ?? 0;
+    const preUtcCutoffDiamonds = isBeforeTikTokUtcRollover
+      ? Math.max(prev?.preUtcCutoffDiamonds ?? 0, rec.diamondsToday)
+      : prev?.preUtcCutoffDiamonds ?? 0;
+
+    const netPostUtcMins = Math.max(0, maxTodayMinutes - preUtcCutoffMinutes);
+    next[todayKey][cid] = {
+      maxTodayMinutes,
+      maxTodayDiamonds,
+      preUtcCutoffMinutes,
+      preUtcCutoffDiamonds,
+      completedValidDay: netPostUtcMins >= 60,
+      updatedAtIso: snapshot.fetchedAtIso,
+    };
+  }
+
+  // Final prune to max 4 dates
+  const finalDates = Object.keys(next).sort().slice(-4);
+  const pruned: Record<string, Record<string, DailyRealtimeCreatorLedger>> = {};
+  for (const d of finalDates) pruned[d] = next[d];
+  return pruned;
+}
+
+export interface NetTodayIdolStatus {
+  netMinutes: number;
+  netDiamonds: number;
+  preUtcOverlapMinutes: number;
+  doneToday: boolean;
+}
+
+/**
+ * 3-Layer Perfect Reconciliation between KPI Studio (Backstage official baseline at T_backstage)
+ * and TikTok Idol Web Port 8080 (live tracker + rolling 4-day ledger + same-month cumulative cross-check):
+ *  - lagDays === 0 (Backstage already updated today UTC): never double-counts full today; safe max cross-check only.
+ *  - lagDays === 1 (Normal 07:45 Backstage close = yesterday UTC): adds net post-07:00 VN minutes/diamonds
+ *    (subtracting any 00:00–06:59 overlap already in Backstage) + safe same-month max cross-check.
+ *  - lagDays >= 2 (Backstage delayed 1+ extra full days!): sums ALL missing post-cutoff days from dailyLedger
+ *    (e.g. yesterday + today) AND cross-checks same-month Port 8080 totals so zero days/KC are lost!
+ */
+export function reconcileDatasetWithRealtime(
+  dataset: MonthDataset,
+  realtimeById: Map<string, IdolRealtimeRecord>,
+  options?: {
+    nowDate?: Date;
+    dailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
+    fetchedAtVn?: string;
+  }
+): {
+  dataset: MonthDataset;
+  meta: RealtimeReconciliationMeta;
+  netTodayById: Map<string, NetTodayIdolStatus>;
+} {
+  const nowDate = options?.nowDate ?? new Date();
+  const vnNow = getVnTimeParts(nowDate);
+  const nowUtcDate = getUtcDateStr(nowDate);
+  const cutoff = parseBackstageCutoffUtc(dataset);
+  const rawLag = cutoff.cutoffUtcDate ? diffIsoDays(cutoff.cutoffUtcDate, nowUtcDate) : 1;
+  const lagDays = Math.max(0, Math.min(5, rawLag));
+  const ledger = options?.dailyLedger || {};
+  const netTodayById = new Map<string, NetTodayIdolStatus>();
+
+  if (realtimeById.size === 0) {
+    return {
+      dataset,
+      meta: {
+        backstageCutoffUtcDate: cutoff.cutoffUtcDate,
+        backstageCutoffLabel: cutoff.label,
+        nowUtcDate,
+        lagDays,
+        reconciledDaysAdded: [],
+        usedMonthCrossCheck: false,
+        summaryLine: `Chưa có dữ liệu Realtime 8080 (đang dùng mốc Backstage ${cutoff.label})`,
+      },
+      netTodayById,
+    };
+  }
+
+  // Identify missing historical ledger dates strictly between cutoffUtcDate and today (exclusive of today, which comes live from rec)
+  const missingPastLedgerDates: string[] = [];
+  if (lagDays >= 2 && cutoff.cutoffUtcDate) {
+    for (const d of Object.keys(ledger).sort()) {
+      if (d > cutoff.cutoffUtcDate && d < vnNow.dateStr && d.startsWith(dataset.month)) {
+        missingPastLedgerDates.push(d);
+      }
+    }
+  }
+
+  const reconciledDaysAdded: string[] = [...missingPastLedgerDates];
+  if (lagDays >= 1) reconciledDaysAdded.push(vnNow.dateStr);
+  let usedMonthCrossCheck = false;
+
+  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
+  const todayLedgerMap = ledger[vnNow.dateStr] || {};
+
+  const adjustedCreators = dataset.creators.map((c) => {
+    const cid = normalizeIdolHandle(c.id);
+    const rec = realtimeById.get(cid);
+    if (!rec) return c;
+
+    // 1. Compute net today activity (subtracting 00:00-06:59 pre-cutoff overlap when >= 07:00 VN & Backstage already closed yesterday)
+    const todayEntry = todayLedgerMap[cid];
+    const preOverlapMins =
+      lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
+    const preOverlapDias =
+      lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
+
+    const netTodayMins = Math.max(0, rec.todayLiveMinutes - preOverlapMins);
+    const netTodayDias = Math.max(0, rec.diamondsToday - preOverlapDias);
+    const doneToday = netTodayMins >= 60;
+
+    netTodayById.set(cid, {
+      netMinutes: netTodayMins,
+      netDiamonds: netTodayDias,
+      preUtcOverlapMinutes: preOverlapMins,
+      doneToday,
+    });
+
+    // 2. Compute extra minutes, diamonds & valid days strictly AFTER Backstage cutoff
+    let extraMins = 0;
+    let extraDias = 0;
+    let extraValidDays = 0;
+
+    if (lagDays >= 1) {
+      // Add live today's net post-cutoff activity
+      extraMins += netTodayMins;
+      extraDias += netTodayDias;
+      if (doneToday) extraValidDays += 1;
+
+      // If Backstage lagged >= 2 days, also add missed intermediate days from rolling ledger!
+      for (const pastDate of missingPastLedgerDates) {
+        const pastEntry = ledger[pastDate]?.[cid];
+        if (!pastEntry) continue;
+        const pastNetMins = Math.max(
+          0,
+          pastEntry.maxTodayMinutes - (pastEntry.preUtcCutoffMinutes ?? 0)
+        );
+        const pastNetDias = Math.max(
+          0,
+          pastEntry.maxTodayDiamonds - (pastEntry.preUtcCutoffDiamonds ?? 0)
+        );
+        extraMins += pastNetMins;
+        extraDias += pastNetDias;
+        if (pastNetMins >= 60 || pastEntry.completedValidDay) extraValidDays += 1;
+      }
+    }
+
+    let nextDiamonds = c.diamonds + extraDias;
+    let nextHours = Number((c.liveHours + extraMins / 60).toFixed(4));
+    let nextValidDays = Math.min(dataset.daysInMonth, c.validLiveDays + extraValidDays);
+
+    // 3. Cross-check against Port 8080's own same-month cumulative totals!
+    //    Safeguard: ONLY apply when Port 8080's baseline date is in the SAME calendar month (prevents last-month leakage!)
+    //    AND when Port 8080 actually tracked higher cumulative numbers (e.g. Day 1 before yesterday's ledger existed, or lagDays === 0 delta!).
+    const hasSameMonth8080Baseline = Boolean(
+      rec.backstageBaselineDate && rec.backstageBaselineDate.startsWith(dataset.month)
+    );
+    if (hasSameMonth8080Baseline) {
+      if (rec.diamondsMonth > nextDiamonds) {
+        nextDiamonds = rec.diamondsMonth;
+        usedMonthCrossCheck = true;
+      }
+      if (rec.monthLiveMinutes > 0 && rec.monthLiveMinutes / 60 > nextHours) {
+        nextHours = Number((rec.monthLiveMinutes / 60).toFixed(4));
+        usedMonthCrossCheck = true;
+      }
+      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= dataset.daysInMonth) {
+        nextValidDays = rec.monthLiveDays;
+        usedMonthCrossCheck = true;
+      }
+    }
+
+    const addedDaysActual = Math.max(0, nextValidDays - c.validLiveDays);
+    const nextStarDays =
+      addedDaysActual > 0 && (c.starMaintainEligible || c.starBreakthroughEligible)
+        ? Math.min(dataset.daysInMonth, c.starDays + addedDaysActual)
+        : c.starDays;
+
+    return {
+      ...c,
+      diamonds: nextDiamonds,
+      liveHours: nextHours,
+      validLiveDays: nextValidDays,
+      starDays: nextStarDays,
+    };
+  });
+
+  const liveClock = options?.fetchedAtVn || `${vnNow.timeStr} ${vnNow.displayDate}`;
+  let summaryLine: string;
+  if (lagDays === 0) {
+    summaryLine = `Đối chiếu chuẩn: Backstage đã cập nhật hôm nay (${cutoff.label}) + Realtime 8080 lúc ${liveClock} (0% cộng trùng)`;
+  } else if (lagDays === 1) {
+    summaryLine = `Đối chiếu chuẩn: Backstage chốt ${cutoff.label} + Realtime 8080 hôm nay lúc ${liveClock}`;
+  } else {
+    const shortDays = reconciledDaysAdded.map((d) => d.slice(5).split('-').reverse().join('/')).join(', ');
+    summaryLine = `Đối chiếu bù trễ ${lagDays} ngày: Backstage mới chốt ${cutoff.label} → đã tự bù ${shortDays || 'dữ liệu mới'}${usedMonthCrossCheck ? ' + lũy kế tháng 8080' : ''} lúc ${liveClock}`;
+  }
+
+  return {
+    dataset: {
+      ...dataset,
+      creators: adjustedCreators,
+    },
+    meta: {
+      backstageCutoffUtcDate: cutoff.cutoffUtcDate,
+      backstageCutoffLabel: cutoff.label,
+      nowUtcDate,
+      lagDays,
+      reconciledDaysAdded,
+      usedMonthCrossCheck,
+      summaryLine,
+    },
+    netTodayById,
+  };
+}
+
+/**
+ * Backward-compatible wrapper around reconcileDatasetWithRealtime.
  */
 export function buildRealtimeAdjustedDataset(
   dataset: MonthDataset,
   realtimeById: Map<string, IdolRealtimeRecord>,
-  options?: { addTodayValidDay?: boolean }
+  options?: {
+    nowDate?: Date;
+    dailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
+  }
 ): MonthDataset {
-  if (realtimeById.size === 0) return dataset;
-  const addDay = options?.addTodayValidDay !== false;
-  return {
-    ...dataset,
-    creators: dataset.creators.map((c) => {
-      const rec = realtimeById.get(normalizeIdolHandle(c.id));
-      if (!rec) return c;
-      const nextDiamonds = c.diamonds + Math.max(0, rec.diamondsToday);
-      const nextHours = Number((c.liveHours + Math.max(0, rec.todayLiveMinutes) / 60).toFixed(4));
-      const completedToday = rec.todayLiveMinutes >= 60;
-      const nextValidDays =
-        addDay && completedToday ? Math.min(dataset.daysInMonth, c.validLiveDays + 1) : c.validLiveDays;
-      const nextStarDays =
-        addDay && completedToday && (c.starMaintainEligible || c.starBreakthroughEligible)
-          ? Math.min(dataset.daysInMonth, c.starDays + 1)
-          : c.starDays;
-      return {
-        ...c,
-        diamonds: nextDiamonds,
-        liveHours: nextHours,
-        validLiveDays: nextValidDays,
-        starDays: nextStarDays,
-      };
-    }),
-  };
+  return reconcileDatasetWithRealtime(dataset, realtimeById, options).dataset;
 }
 
 export function formatMinutesShort(mins: number): string {
@@ -204,6 +523,7 @@ export function evaluateRealtimeEventAlerts(params: {
   alerts: PendingRealtimeAlert[];
   nextAlertedShortLiveIds: string[];
   nextAlertedNearTierKeys: string[];
+  reconciliation: RealtimeReconciliationMeta;
   stats: {
     matchedCreatorsCount: number;
     liveNowCount: number;
@@ -225,8 +545,12 @@ export function evaluateRealtimeEventAlerts(params: {
   }
 
   const baseSummary = evaluateMonth(dataset);
-  const adjustedDataset = buildRealtimeAdjustedDataset(dataset, byId);
-  const adjustedSummary = evaluateMonth(adjustedDataset);
+  const reconciled = reconcileDatasetWithRealtime(dataset, byId, {
+    nowDate: new Date(nowMs),
+    dailyLedger: state.dailyLedger,
+    fetchedAtVn: snapshot.fetchedAtVn,
+  });
+  const adjustedSummary = evaluateMonth(reconciled.dataset);
   const adjustedEvalById = new Map<string, CreatorKpiEvaluation>();
   for (const ev of adjustedSummary.creatorEvaluations) {
     adjustedEvalById.set(normalizeIdolHandle(ev.creator.id), ev);
@@ -242,54 +566,56 @@ export function evaluateRealtimeEventAlerts(params: {
     const key = normalizeIdolHandle(baseEv.creator.id);
     const rec = byId.get(key);
     if (!rec) continue;
+    const netToday = reconciled.netTodayById.get(key);
+    const effectiveTodayMins = netToday ? netToday.netMinutes : rec.todayLiveMinutes;
+    const adjEv = adjustedEvalById.get(key) ?? baseEv;
 
     matchedCreatorsCount += 1;
     if (rec.isLive) liveNowCount += 1;
-    if (rec.todayLiveMinutes >= 60) doneTodayCount += 1;
-    if (!rec.isLive && rec.todayLiveMinutes >= config.shortLiveMinMinutes && rec.todayLiveMinutes < 60) {
+    if (effectiveTodayMins >= 60) doneTodayCount += 1;
+    if (!rec.isLive && effectiveTodayMins >= config.shortLiveMinMinutes && effectiveTodayMins < 60) {
       shortLiveRiskCount += 1;
     }
 
-    // 1. Alert A — Short-LIVE Drop Rescue (20..59 mins, offline for >= graceSeconds & <= 2 hours)
+    // 1. Alert A — Short-LIVE Drop Rescue (20..59 net mins today, offline >= graceSeconds & <= 2 hours)
     if (
       config.alertShortLiveDrop &&
       !rec.isLive &&
-      rec.todayLiveMinutes >= Math.max(10, config.shortLiveMinMinutes) &&
-      rec.todayLiveMinutes < 60 &&
+      effectiveTodayMins >= Math.max(10, config.shortLiveMinMinutes) &&
+      effectiveTodayMins < 60 &&
       !alertedShortSet.has(key)
     ) {
       const endedAgoSec = rec.lastLiveEndTs ? nowSec - rec.lastLiveEndTs : config.shortLiveGraceSeconds + 1;
       const withinRescueWindow =
         endedAgoSec >= Math.max(60, config.shortLiveGraceSeconds) && endedAgoSec <= 2 * 3600;
 
-      // Only alert idols who actually have an active KPI goal (tier, activity level, star, or active >= 500 KC / prev >= 5K KC)
       const hasKpiStake =
-        baseEv.nextActivityLevel !== null ||
-        baseEv.creator.starMaintainEligible ||
-        baseEv.creator.starBreakthroughEligible ||
-        baseEv.creator.diamonds >= 500 ||
-        baseEv.creator.prevMonthDiamonds >= 5_000;
+        adjEv.nextActivityLevel !== null ||
+        adjEv.creator.starMaintainEligible ||
+        adjEv.creator.starBreakthroughEligible ||
+        adjEv.creator.diamonds >= 500 ||
+        adjEv.creator.prevMonthDiamonds >= 5_000;
 
       if (withinRescueWindow && hasKpiStake) {
-        const missingMins = 60 - rec.todayLiveMinutes;
+        const missingMins = 60 - effectiveTodayMins;
         const contextParts: string[] = [];
-        if (baseEv.nextActivityLevel !== null) {
+        if (adjEv.nextActivityLevel !== null) {
           contextParts.push(
-            `${baseEv.creator.validLiveDays}d → cần +${baseEv.daysToNextActivity}d lên Cấp ${baseEv.nextActivityLevel}`
+            `${adjEv.creator.validLiveDays}d → cần +${adjEv.daysToNextActivity}d lên Cấp ${adjEv.nextActivityLevel}`
           );
         }
-        if (baseEv.creator.starMaintainEligible || baseEv.creator.starBreakthroughEligible) {
-          contextParts.push(`Ngôi sao ${baseEv.creator.starDays}/20d`);
+        if (adjEv.creator.starMaintainEligible || adjEv.creator.starBreakthroughEligible) {
+          contextParts.push(`Ngôi sao ${adjEv.creator.starDays}/20d`);
         }
         const ctxLine =
           contextParts.length > 0
-            ? `• Mục tiêu KPI: ${contextParts.join(' · ')}`
-            : `• Đã tích lũy ${baseEv.creator.validLiveDays} ngày hợp lệ trong tháng`;
+            ? `• Mục tiêu KPI (đã đối chiếu): ${contextParts.join(' · ')}`
+            : `• Đã tích lũy ${adjEv.creator.validLiveDays} ngày hợp lệ trong tháng`;
 
         const msg = [
           `🚨 CỨU NGÀY HỢP LỆ (REALTIME — ${vnNow.timeStr})`,
           `━━━━━━━━━━━━━━━━━━━━`,
-          `• @${baseEv.creator.id} vừa tắt LIVE khi hôm nay mới đạt ${rec.todayLiveMinutes}/60 phút!`,
+          `• @${baseEv.creator.id} vừa tắt LIVE khi phiên hôm nay mới đạt ${effectiveTodayMins}/60 phút!`,
           `• Chỉ còn thiếu +${missingMins} phút nữa là chốt tròn 1 ngày hợp lệ (trước 06:59 sáng mai).`,
           ctxLine,
           `👉 Nhắc @${baseEv.creator.id} mở LIVE thêm ~${missingMins + 2} phút ngay kẻo mất oan 1 ngày nhé!`,
@@ -300,7 +626,7 @@ export function evaluateRealtimeEventAlerts(params: {
           kind: 'short_live_drop',
           creatorId: baseEv.creator.id,
           dedupKey: key,
-          summary: `@${baseEv.creator.id} tắt LIVE lúc ${rec.todayLiveMinutes}p (thiếu +${missingMins}p)`,
+          summary: `@${baseEv.creator.id} tắt LIVE lúc ${effectiveTodayMins}p (thiếu +${missingMins}p)`,
           message: msg,
         });
       }
@@ -308,30 +634,27 @@ export function evaluateRealtimeEventAlerts(params: {
 
     // 2. Alert B — Near Tier Breakthrough WHILE ON LIVE!
     if (config.alertNearTierInLive && rec.isLive) {
-      const adjEv = adjustedEvalById.get(key);
-      if (adjEv) {
-        const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
-        if (nextTierDef) {
-          const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
-          const nearKey = `${key}_B${nextTierDef.tier}`;
-          if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
-            const msg = [
-              `🔥 ĐẨY KÈO NGAY (REALTIME — ${vnNow.timeStr})`,
-              `━━━━━━━━━━━━━━━━━━━━`,
-              `• @${baseEv.creator.id} đang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` · ${rec.viewers} mắt xem` : ''}) — hôm nay đã +${formatDiamonds(rec.diamondsToday)} KC!`,
-              `• Lũy kế realtime: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC → CHỈ THIẾU ${formatDiamonds(gap)} KC là lên Bậc ${nextTierDef.tier}!`,
-              `👉 Quản lý vào hỗ trợ ghép kèo PK / bơm thẻ bùng nổ chốt mốc ngay trong phiên này nhé!`,
-            ].join('\n');
+      const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
+      if (nextTierDef) {
+        const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
+        const nearKey = `${key}_B${nextTierDef.tier}`;
+        if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
+          const msg = [
+            `🔥 ĐẨY KÈO NGAY (REALTIME — ${vnNow.timeStr})`,
+            `━━━━━━━━━━━━━━━━━━━━`,
+            `• @${baseEv.creator.id} đang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` · ${rec.viewers} mắt xem` : ''}) — hôm nay đã +${formatDiamonds(rec.diamondsToday)} KC!`,
+            `• Lũy kế đối chiếu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC → CHỈ THIẾU ${formatDiamonds(gap)} KC là lên Bậc ${nextTierDef.tier}!`,
+            `👉 Quản lý vào hỗ trợ ghép kèo PK / bơm thẻ bùng nổ chốt mốc ngay trong phiên này nhé!`,
+          ].join('\n');
 
-            alertedNearSet.add(nearKey);
-            alerts.push({
-              kind: 'near_tier_live',
-              creatorId: baseEv.creator.id,
-              dedupKey: nearKey,
-              summary: `@${baseEv.creator.id} đang LIVE, thiếu ${formatDiamonds(gap)} KC lên Bậc ${nextTierDef.tier}`,
-              message: msg,
-            });
-          }
+          alertedNearSet.add(nearKey);
+          alerts.push({
+            kind: 'near_tier_live',
+            creatorId: baseEv.creator.id,
+            dedupKey: nearKey,
+            summary: `@${baseEv.creator.id} đang LIVE, thiếu ${formatDiamonds(gap)} KC lên Bậc ${nextTierDef.tier}`,
+            message: msg,
+          });
         }
       }
     }
@@ -341,6 +664,7 @@ export function evaluateRealtimeEventAlerts(params: {
     alerts,
     nextAlertedShortLiveIds: Array.from(alertedShortSet),
     nextAlertedNearTierKeys: Array.from(alertedNearSet),
+    reconciliation: reconciled.meta,
     stats: {
       matchedCreatorsCount,
       liveNowCount,
@@ -352,7 +676,8 @@ export function evaluateRealtimeEventAlerts(params: {
 
 /**
  * Builds the 21:30 VN Prime-Time Realtime Check — ONLY flags priority idols who STILL have 0 mins today
- * and are NOT currently live (plus any idols currently stuck at 20-59 mins offline).
+ * and are NOT currently live (plus any idols currently stuck at 1..59 mins offline).
+ * Uses full reconciled KPI totals (auto-compensating any 1-2 day Backstage lag!).
  * Strictly USD-free and returns null if everyone priority is already LIVE or done >= 60p!
  */
 export function buildPrimeTimeRealtimeCheckMessage(params: {
@@ -360,8 +685,9 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
   snapshot: IdolRealtimeFeedSnapshot;
   vnNow: VnNowParts;
   nowDate?: Date;
+  dailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
 }): string | null {
-  const { dataset, snapshot, vnNow } = params;
+  const { dataset, snapshot, vnNow, dailyLedger } = params;
   const nowDate = params.nowDate ?? new Date();
   const remainingDays = getRemainingDaysUtc(dataset, nowDate);
   const byId = new Map<string, IdolRealtimeRecord>();
@@ -369,21 +695,30 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
     byId.set(normalizeIdolHandle(r.creatorId), r);
   }
 
-  const baseSummary = evaluateMonth(dataset);
+  const reconciled = reconcileDatasetWithRealtime(dataset, byId, {
+    nowDate,
+    dailyLedger,
+    fetchedAtVn: snapshot.fetchedAtVn,
+  });
+  const summary = evaluateMonth(reconciled.dataset);
+
   const liveNowList: Array<{ id: string; mins: number; kc: number }> = [];
   const doneTodayList: string[] = [];
   const shortOfflineList: Array<{ id: string; mins: number; goal: string }> = [];
   const zeroTodayPriority: Array<{ id: string; goal: string; priorityScore: number }> = [];
 
-  for (const ev of baseSummary.creatorEvaluations) {
-    const rec = byId.get(normalizeIdolHandle(ev.creator.id));
+  for (const ev of summary.creatorEvaluations) {
+    const cid = normalizeIdolHandle(ev.creator.id);
+    const rec = byId.get(cid);
     if (!rec) continue;
+    const netToday = reconciled.netTodayById.get(cid);
+    const effectiveTodayMins = netToday ? netToday.netMinutes : rec.todayLiveMinutes;
 
     if (rec.isLive) {
       liveNowList.push({ id: ev.creator.id, mins: rec.liveDurationMinutes, kc: rec.diamondsToday });
       continue;
     }
-    if (rec.todayLiveMinutes >= 60) {
+    if (effectiveTodayMins >= 60) {
       doneTodayList.push(ev.creator.id);
       continue;
     }
@@ -411,10 +746,14 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
     if (goalParts.length === 0) continue;
     const goalText = goalParts.join(' · ');
 
-    if (rec.todayLiveMinutes > 0 && rec.todayLiveMinutes < 60) {
-      shortOfflineList.push({ id: ev.creator.id, mins: rec.todayLiveMinutes, goal: goalText });
-    } else if (rec.todayLiveMinutes === 0) {
-      zeroTodayPriority.push({ id: ev.creator.id, goal: goalText, priorityScore: score + ev.creator.diamonds / 10_000 });
+    if (effectiveTodayMins > 0 && effectiveTodayMins < 60) {
+      shortOfflineList.push({ id: ev.creator.id, mins: effectiveTodayMins, goal: goalText });
+    } else if (effectiveTodayMins === 0) {
+      zeroTodayPriority.push({
+        id: ev.creator.id,
+        goal: goalText,
+        priorityScore: score + ev.creator.diamonds / 10_000,
+      });
     }
   }
 
@@ -427,7 +766,7 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
 
   const lines: string[] = [];
   lines.push(`⏰ ĐIỂM DANH GIỜ VÀNG REALTIME (${vnNow.timeStr} · ${vnNow.displayDate})`);
-  lines.push(`⚡ Cập nhật trực tiếp từ TikTok Idol Web (${snapshot.fetchedAtVn})`);
+  lines.push(`⚡ ${reconciled.meta.summaryLine}`);
   lines.push(
     `📊 Hiện tại: 🔴 ${liveNowList.length} đang LIVE · ✅ ${doneTodayList.length} đã xong ≥ 60p hôm nay`
   );
@@ -455,9 +794,14 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
     lines.push('');
     const livePreview = liveNowList
       .slice(0, 6)
-      .map((x) => `@${x.id} (${formatMinutesShort(x.mins)}${x.kc > 0 ? ` · +${formatDiamonds(x.kc)}` : ''})`)
+      .map(
+        (x) =>
+          `@${x.id} (${formatMinutesShort(x.mins)}${x.kc > 0 ? ` · +${formatDiamonds(x.kc)}` : ''})`
+      )
       .join(', ');
-    lines.push(`🔴 Đang ON LIVE (đã tự bỏ qua không nhắc): ${livePreview}${liveNowList.length > 6 ? ` (+${liveNowList.length - 6})` : ''}`);
+    lines.push(
+      `🔴 Đang ON LIVE (đã tự bỏ qua không nhắc): ${livePreview}${liveNowList.length > 6 ? ` (+${liveNowList.length - 6})` : ''}`
+    );
   }
 
   lines.push('');

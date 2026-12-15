@@ -1190,6 +1190,7 @@ function getInitialIdolWebRealtimeState() {
     alertedShortLiveIds: [],
     alertedNearTierKeys: [],
     lastPrimeTimeCheckDate: null,
+    dailyLedger: {},
     alertHistory: []
   };
 }
@@ -1231,6 +1232,8 @@ function parseIdolWebPayload(rawPayload) {
     const monthLiveDays = Math.max(0, Math.round(Number(r.month_live_days || 0) || 0));
     const rawEndTs = Number(r.last_live_end_ts);
     const lastLiveEndTs = Number.isFinite(rawEndTs) && rawEndTs > 0 ? Math.floor(rawEndTs) : null;
+    const rawBaseDate = String(r.backstage_baseline_date || "").trim();
+    const backstageBaselineDate = /^\d{4}-\d{2}-\d{2}$/.test(rawBaseDate) ? rawBaseDate : void 0;
     out.push({
       creatorId,
       displayId,
@@ -1244,6 +1247,7 @@ function parseIdolWebPayload(rawPayload) {
       diamondsMonth,
       monthLiveMinutes,
       monthLiveDays,
+      backstageBaselineDate,
       lastLiveEndTs,
       offlineText: String(r.offline_text || "").trim(),
       groupName: String(r.group_name || "").trim() || void 0
@@ -1263,27 +1267,234 @@ function indexRealtimeRecords(snapshot, maxAgeMs = 15 * 6e4, nowMs = Date.now())
   }
   return { fresh: true, byId };
 }
-function buildRealtimeAdjustedDataset(dataset, realtimeById, options) {
-  if (realtimeById.size === 0) return dataset;
-  const addDay = options?.addTodayValidDay !== false;
-  return {
-    ...dataset,
-    creators: dataset.creators.map((c) => {
-      const rec = realtimeById.get(normalizeIdolHandle(c.id));
-      if (!rec) return c;
-      const nextDiamonds = c.diamonds + Math.max(0, rec.diamondsToday);
-      const nextHours = Number((c.liveHours + Math.max(0, rec.todayLiveMinutes) / 60).toFixed(4));
-      const completedToday = rec.todayLiveMinutes >= 60;
-      const nextValidDays = addDay && completedToday ? Math.min(dataset.daysInMonth, c.validLiveDays + 1) : c.validLiveDays;
-      const nextStarDays = addDay && completedToday && (c.starMaintainEligible || c.starBreakthroughEligible) ? Math.min(dataset.daysInMonth, c.starDays + 1) : c.starDays;
+function parseBackstageCutoffUtc(dataset) {
+  const raw = String(dataset.lastUpdated || "").trim();
+  const dmyMatch = /(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+  if (dmyMatch && /utc\+00|utc\+0\b|\(utc\)/i.test(raw)) {
+    const [, dd, mm, yyyy, hh, min, ss = "00"] = dmyMatch;
+    const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}Z`;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) {
       return {
-        ...c,
-        diamonds: nextDiamonds,
-        liveHours: nextHours,
-        validLiveDays: nextValidDays,
-        starDays: nextStarDays
+        cutoffUtcMs: ms,
+        cutoffUtcDate: `${yyyy}-${mm}-${dd}`,
+        label: `${dd}/${mm} ${hh}:${min} UTC`
       };
-    })
+    }
+  }
+  const ymdMatch = /(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?/.exec(raw);
+  if (ymdMatch && /utc\+00|utc\+0\b|\(utc\)/i.test(raw)) {
+    const [, yyyy, mm, dd, hh, min, ss = "00"] = ymdMatch;
+    const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}Z`;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) {
+      return {
+        cutoffUtcMs: ms,
+        cutoffUtcDate: `${yyyy}-${mm}-${dd}`,
+        label: `${dd}/${mm} ${hh}:${min} UTC`
+      };
+    }
+  }
+  if (dataset.syncSnapshots && typeof dataset.syncSnapshots === "object") {
+    const dates = Object.keys(dataset.syncSnapshots).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+    if (dates.length > 0) {
+      const latest = dates[dates.length - 1];
+      const [, m, d] = latest.split("-");
+      return {
+        cutoffUtcMs: Date.parse(`${latest}T23:59:59Z`),
+        cutoffUtcDate: latest,
+        label: `h\u1EBFt ${d}/${m} UTC`
+      };
+    }
+  }
+  if (/^\d{4}-\d{2}$/.test(dataset.month) && dataset.currentDay >= 1) {
+    const dd = String(Math.min(31, dataset.currentDay)).padStart(2, "0");
+    const cutoffDate = `${dataset.month}-${dd}`;
+    const mm = dataset.month.split("-")[1];
+    return {
+      cutoffUtcMs: Date.parse(`${cutoffDate}T23:59:59Z`),
+      cutoffUtcDate: cutoffDate,
+      label: `h\u1EBFt ${dd}/${mm} UTC`
+    };
+  }
+  return { cutoffUtcMs: null, cutoffUtcDate: null, label: "ch\u01B0a r\xF5 m\u1ED1c" };
+}
+function getUtcDateStr(date) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function diffIsoDays(fromYmd, toYmd) {
+  const a = Date.parse(`${fromYmd}T00:00:00Z`);
+  const b = Date.parse(`${toYmd}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  return Math.round((b - a) / 864e5);
+}
+function updateDailyRealtimeLedger(prevLedger, snapshot, vnNow) {
+  const next = {};
+  const todayKey = vnNow.dateStr;
+  if (prevLedger && typeof prevLedger === "object") {
+    const keptDates = Object.keys(prevLedger).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).sort().slice(-4);
+    for (const d of keptDates) {
+      next[d] = { ...prevLedger[d] };
+    }
+  }
+  if (!next[todayKey]) next[todayKey] = {};
+  const isBeforeTikTokUtcRollover = vnNow.minutesSinceMidnight < 7 * 60;
+  for (const rec of snapshot.records) {
+    const cid = normalizeIdolHandle(rec.creatorId);
+    const prev = next[todayKey][cid];
+    const maxTodayMinutes = Math.max(prev?.maxTodayMinutes ?? 0, rec.todayLiveMinutes);
+    const maxTodayDiamonds = Math.max(prev?.maxTodayDiamonds ?? 0, rec.diamondsToday);
+    const preUtcCutoffMinutes = isBeforeTikTokUtcRollover ? Math.max(prev?.preUtcCutoffMinutes ?? 0, rec.todayLiveMinutes) : prev?.preUtcCutoffMinutes ?? 0;
+    const preUtcCutoffDiamonds = isBeforeTikTokUtcRollover ? Math.max(prev?.preUtcCutoffDiamonds ?? 0, rec.diamondsToday) : prev?.preUtcCutoffDiamonds ?? 0;
+    const netPostUtcMins = Math.max(0, maxTodayMinutes - preUtcCutoffMinutes);
+    next[todayKey][cid] = {
+      maxTodayMinutes,
+      maxTodayDiamonds,
+      preUtcCutoffMinutes,
+      preUtcCutoffDiamonds,
+      completedValidDay: netPostUtcMins >= 60,
+      updatedAtIso: snapshot.fetchedAtIso
+    };
+  }
+  const finalDates = Object.keys(next).sort().slice(-4);
+  const pruned = {};
+  for (const d of finalDates) pruned[d] = next[d];
+  return pruned;
+}
+function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
+  const nowDate = options?.nowDate ?? /* @__PURE__ */ new Date();
+  const vnNow = getVnTimeParts(nowDate);
+  const nowUtcDate = getUtcDateStr(nowDate);
+  const cutoff = parseBackstageCutoffUtc(dataset);
+  const rawLag = cutoff.cutoffUtcDate ? diffIsoDays(cutoff.cutoffUtcDate, nowUtcDate) : 1;
+  const lagDays = Math.max(0, Math.min(5, rawLag));
+  const ledger = options?.dailyLedger || {};
+  const netTodayById = /* @__PURE__ */ new Map();
+  if (realtimeById.size === 0) {
+    return {
+      dataset,
+      meta: {
+        backstageCutoffUtcDate: cutoff.cutoffUtcDate,
+        backstageCutoffLabel: cutoff.label,
+        nowUtcDate,
+        lagDays,
+        reconciledDaysAdded: [],
+        usedMonthCrossCheck: false,
+        summaryLine: `Ch\u01B0a c\xF3 d\u1EEF li\u1EC7u Realtime 8080 (\u0111ang d\xF9ng m\u1ED1c Backstage ${cutoff.label})`
+      },
+      netTodayById
+    };
+  }
+  const missingPastLedgerDates = [];
+  if (lagDays >= 2 && cutoff.cutoffUtcDate) {
+    for (const d of Object.keys(ledger).sort()) {
+      if (d > cutoff.cutoffUtcDate && d < vnNow.dateStr && d.startsWith(dataset.month)) {
+        missingPastLedgerDates.push(d);
+      }
+    }
+  }
+  const reconciledDaysAdded = [...missingPastLedgerDates];
+  if (lagDays >= 1) reconciledDaysAdded.push(vnNow.dateStr);
+  let usedMonthCrossCheck = false;
+  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
+  const todayLedgerMap = ledger[vnNow.dateStr] || {};
+  const adjustedCreators = dataset.creators.map((c) => {
+    const cid = normalizeIdolHandle(c.id);
+    const rec = realtimeById.get(cid);
+    if (!rec) return c;
+    const todayEntry = todayLedgerMap[cid];
+    const preOverlapMins = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
+    const preOverlapDias = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
+    const netTodayMins = Math.max(0, rec.todayLiveMinutes - preOverlapMins);
+    const netTodayDias = Math.max(0, rec.diamondsToday - preOverlapDias);
+    const doneToday = netTodayMins >= 60;
+    netTodayById.set(cid, {
+      netMinutes: netTodayMins,
+      netDiamonds: netTodayDias,
+      preUtcOverlapMinutes: preOverlapMins,
+      doneToday
+    });
+    let extraMins = 0;
+    let extraDias = 0;
+    let extraValidDays = 0;
+    if (lagDays >= 1) {
+      extraMins += netTodayMins;
+      extraDias += netTodayDias;
+      if (doneToday) extraValidDays += 1;
+      for (const pastDate of missingPastLedgerDates) {
+        const pastEntry = ledger[pastDate]?.[cid];
+        if (!pastEntry) continue;
+        const pastNetMins = Math.max(
+          0,
+          pastEntry.maxTodayMinutes - (pastEntry.preUtcCutoffMinutes ?? 0)
+        );
+        const pastNetDias = Math.max(
+          0,
+          pastEntry.maxTodayDiamonds - (pastEntry.preUtcCutoffDiamonds ?? 0)
+        );
+        extraMins += pastNetMins;
+        extraDias += pastNetDias;
+        if (pastNetMins >= 60 || pastEntry.completedValidDay) extraValidDays += 1;
+      }
+    }
+    let nextDiamonds = c.diamonds + extraDias;
+    let nextHours = Number((c.liveHours + extraMins / 60).toFixed(4));
+    let nextValidDays = Math.min(dataset.daysInMonth, c.validLiveDays + extraValidDays);
+    const hasSameMonth8080Baseline = Boolean(
+      rec.backstageBaselineDate && rec.backstageBaselineDate.startsWith(dataset.month)
+    );
+    if (hasSameMonth8080Baseline) {
+      if (rec.diamondsMonth > nextDiamonds) {
+        nextDiamonds = rec.diamondsMonth;
+        usedMonthCrossCheck = true;
+      }
+      if (rec.monthLiveMinutes > 0 && rec.monthLiveMinutes / 60 > nextHours) {
+        nextHours = Number((rec.monthLiveMinutes / 60).toFixed(4));
+        usedMonthCrossCheck = true;
+      }
+      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= dataset.daysInMonth) {
+        nextValidDays = rec.monthLiveDays;
+        usedMonthCrossCheck = true;
+      }
+    }
+    const addedDaysActual = Math.max(0, nextValidDays - c.validLiveDays);
+    const nextStarDays = addedDaysActual > 0 && (c.starMaintainEligible || c.starBreakthroughEligible) ? Math.min(dataset.daysInMonth, c.starDays + addedDaysActual) : c.starDays;
+    return {
+      ...c,
+      diamonds: nextDiamonds,
+      liveHours: nextHours,
+      validLiveDays: nextValidDays,
+      starDays: nextStarDays
+    };
+  });
+  const liveClock = options?.fetchedAtVn || `${vnNow.timeStr} ${vnNow.displayDate}`;
+  let summaryLine;
+  if (lagDays === 0) {
+    summaryLine = `\u0110\u1ED1i chi\u1EBFu chu\u1EA9n: Backstage \u0111\xE3 c\u1EADp nh\u1EADt h\xF4m nay (${cutoff.label}) + Realtime 8080 l\xFAc ${liveClock} (0% c\u1ED9ng tr\xF9ng)`;
+  } else if (lagDays === 1) {
+    summaryLine = `\u0110\u1ED1i chi\u1EBFu chu\u1EA9n: Backstage ch\u1ED1t ${cutoff.label} + Realtime 8080 h\xF4m nay l\xFAc ${liveClock}`;
+  } else {
+    const shortDays = reconciledDaysAdded.map((d) => d.slice(5).split("-").reverse().join("/")).join(", ");
+    summaryLine = `\u0110\u1ED1i chi\u1EBFu b\xF9 tr\u1EC5 ${lagDays} ng\xE0y: Backstage m\u1EDBi ch\u1ED1t ${cutoff.label} \u2192 \u0111\xE3 t\u1EF1 b\xF9 ${shortDays || "d\u1EEF li\u1EC7u m\u1EDBi"}${usedMonthCrossCheck ? " + l\u0169y k\u1EBF th\xE1ng 8080" : ""} l\xFAc ${liveClock}`;
+  }
+  return {
+    dataset: {
+      ...dataset,
+      creators: adjustedCreators
+    },
+    meta: {
+      backstageCutoffUtcDate: cutoff.cutoffUtcDate,
+      backstageCutoffLabel: cutoff.label,
+      nowUtcDate,
+      lagDays,
+      reconciledDaysAdded,
+      usedMonthCrossCheck,
+      summaryLine
+    },
+    netTodayById
   };
 }
 function formatMinutesShort(mins) {
@@ -1305,8 +1516,12 @@ function evaluateRealtimeEventAlerts(params) {
     byId.set(normalizeIdolHandle(r.creatorId), r);
   }
   const baseSummary = evaluateMonth(dataset);
-  const adjustedDataset = buildRealtimeAdjustedDataset(dataset, byId);
-  const adjustedSummary = evaluateMonth(adjustedDataset);
+  const reconciled = reconcileDatasetWithRealtime(dataset, byId, {
+    nowDate: new Date(nowMs),
+    dailyLedger: state.dailyLedger,
+    fetchedAtVn: snapshot.fetchedAtVn
+  });
+  const adjustedSummary = evaluateMonth(reconciled.dataset);
   const adjustedEvalById = /* @__PURE__ */ new Map();
   for (const ev of adjustedSummary.creatorEvaluations) {
     adjustedEvalById.set(normalizeIdolHandle(ev.creator.id), ev);
@@ -1320,32 +1535,35 @@ function evaluateRealtimeEventAlerts(params) {
     const key = normalizeIdolHandle(baseEv.creator.id);
     const rec = byId.get(key);
     if (!rec) continue;
+    const netToday = reconciled.netTodayById.get(key);
+    const effectiveTodayMins = netToday ? netToday.netMinutes : rec.todayLiveMinutes;
+    const adjEv = adjustedEvalById.get(key) ?? baseEv;
     matchedCreatorsCount += 1;
     if (rec.isLive) liveNowCount += 1;
-    if (rec.todayLiveMinutes >= 60) doneTodayCount += 1;
-    if (!rec.isLive && rec.todayLiveMinutes >= config.shortLiveMinMinutes && rec.todayLiveMinutes < 60) {
+    if (effectiveTodayMins >= 60) doneTodayCount += 1;
+    if (!rec.isLive && effectiveTodayMins >= config.shortLiveMinMinutes && effectiveTodayMins < 60) {
       shortLiveRiskCount += 1;
     }
-    if (config.alertShortLiveDrop && !rec.isLive && rec.todayLiveMinutes >= Math.max(10, config.shortLiveMinMinutes) && rec.todayLiveMinutes < 60 && !alertedShortSet.has(key)) {
+    if (config.alertShortLiveDrop && !rec.isLive && effectiveTodayMins >= Math.max(10, config.shortLiveMinMinutes) && effectiveTodayMins < 60 && !alertedShortSet.has(key)) {
       const endedAgoSec = rec.lastLiveEndTs ? nowSec - rec.lastLiveEndTs : config.shortLiveGraceSeconds + 1;
       const withinRescueWindow = endedAgoSec >= Math.max(60, config.shortLiveGraceSeconds) && endedAgoSec <= 2 * 3600;
-      const hasKpiStake = baseEv.nextActivityLevel !== null || baseEv.creator.starMaintainEligible || baseEv.creator.starBreakthroughEligible || baseEv.creator.diamonds >= 500 || baseEv.creator.prevMonthDiamonds >= 5e3;
+      const hasKpiStake = adjEv.nextActivityLevel !== null || adjEv.creator.starMaintainEligible || adjEv.creator.starBreakthroughEligible || adjEv.creator.diamonds >= 500 || adjEv.creator.prevMonthDiamonds >= 5e3;
       if (withinRescueWindow && hasKpiStake) {
-        const missingMins = 60 - rec.todayLiveMinutes;
+        const missingMins = 60 - effectiveTodayMins;
         const contextParts = [];
-        if (baseEv.nextActivityLevel !== null) {
+        if (adjEv.nextActivityLevel !== null) {
           contextParts.push(
-            `${baseEv.creator.validLiveDays}d \u2192 c\u1EA7n +${baseEv.daysToNextActivity}d l\xEAn C\u1EA5p ${baseEv.nextActivityLevel}`
+            `${adjEv.creator.validLiveDays}d \u2192 c\u1EA7n +${adjEv.daysToNextActivity}d l\xEAn C\u1EA5p ${adjEv.nextActivityLevel}`
           );
         }
-        if (baseEv.creator.starMaintainEligible || baseEv.creator.starBreakthroughEligible) {
-          contextParts.push(`Ng\xF4i sao ${baseEv.creator.starDays}/20d`);
+        if (adjEv.creator.starMaintainEligible || adjEv.creator.starBreakthroughEligible) {
+          contextParts.push(`Ng\xF4i sao ${adjEv.creator.starDays}/20d`);
         }
-        const ctxLine = contextParts.length > 0 ? `\u2022 M\u1EE5c ti\xEAu KPI: ${contextParts.join(" \xB7 ")}` : `\u2022 \u0110\xE3 t\xEDch l\u0169y ${baseEv.creator.validLiveDays} ng\xE0y h\u1EE3p l\u1EC7 trong th\xE1ng`;
+        const ctxLine = contextParts.length > 0 ? `\u2022 M\u1EE5c ti\xEAu KPI (\u0111\xE3 \u0111\u1ED1i chi\u1EBFu): ${contextParts.join(" \xB7 ")}` : `\u2022 \u0110\xE3 t\xEDch l\u0169y ${adjEv.creator.validLiveDays} ng\xE0y h\u1EE3p l\u1EC7 trong th\xE1ng`;
         const msg = [
           `\u{1F6A8} C\u1EE8U NG\xC0Y H\u1EE2P L\u1EC6 (REALTIME \u2014 ${vnNow.timeStr})`,
           `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
-          `\u2022 @${baseEv.creator.id} v\u1EEBa t\u1EAFt LIVE khi h\xF4m nay m\u1EDBi \u0111\u1EA1t ${rec.todayLiveMinutes}/60 ph\xFAt!`,
+          `\u2022 @${baseEv.creator.id} v\u1EEBa t\u1EAFt LIVE khi phi\xEAn h\xF4m nay m\u1EDBi \u0111\u1EA1t ${effectiveTodayMins}/60 ph\xFAt!`,
           `\u2022 Ch\u1EC9 c\xF2n thi\u1EBFu +${missingMins} ph\xFAt n\u1EEFa l\xE0 ch\u1ED1t tr\xF2n 1 ng\xE0y h\u1EE3p l\u1EC7 (tr\u01B0\u1EDBc 06:59 s\xE1ng mai).`,
           ctxLine,
           `\u{1F449} Nh\u1EAFc @${baseEv.creator.id} m\u1EDF LIVE th\xEAm ~${missingMins + 2} ph\xFAt ngay k\u1EBBo m\u1EA5t oan 1 ng\xE0y nh\xE9!`
@@ -1355,35 +1573,32 @@ function evaluateRealtimeEventAlerts(params) {
           kind: "short_live_drop",
           creatorId: baseEv.creator.id,
           dedupKey: key,
-          summary: `@${baseEv.creator.id} t\u1EAFt LIVE l\xFAc ${rec.todayLiveMinutes}p (thi\u1EBFu +${missingMins}p)`,
+          summary: `@${baseEv.creator.id} t\u1EAFt LIVE l\xFAc ${effectiveTodayMins}p (thi\u1EBFu +${missingMins}p)`,
           message: msg
         });
       }
     }
     if (config.alertNearTierInLive && rec.isLive) {
-      const adjEv = adjustedEvalById.get(key);
-      if (adjEv) {
-        const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
-        if (nextTierDef) {
-          const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
-          const nearKey = `${key}_B${nextTierDef.tier}`;
-          if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
-            const msg = [
-              `\u{1F525} \u0110\u1EA8Y K\xC8O NGAY (REALTIME \u2014 ${vnNow.timeStr})`,
-              `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
-              `\u2022 @${baseEv.creator.id} \u0111ang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` \xB7 ${rec.viewers} m\u1EAFt xem` : ""}) \u2014 h\xF4m nay \u0111\xE3 +${formatDiamonds(rec.diamondsToday)} KC!`,
-              `\u2022 L\u0169y k\u1EBF realtime: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC \u2192 CH\u1EC8 THI\u1EBEU ${formatDiamonds(gap)} KC l\xE0 l\xEAn B\u1EADc ${nextTierDef.tier}!`,
-              `\u{1F449} Qu\u1EA3n l\xFD v\xE0o h\u1ED7 tr\u1EE3 gh\xE9p k\xE8o PK / b\u01A1m th\u1EBB b\xF9ng n\u1ED5 ch\u1ED1t m\u1ED1c ngay trong phi\xEAn n\xE0y nh\xE9!`
-            ].join("\n");
-            alertedNearSet.add(nearKey);
-            alerts.push({
-              kind: "near_tier_live",
-              creatorId: baseEv.creator.id,
-              dedupKey: nearKey,
-              summary: `@${baseEv.creator.id} \u0111ang LIVE, thi\u1EBFu ${formatDiamonds(gap)} KC l\xEAn B\u1EADc ${nextTierDef.tier}`,
-              message: msg
-            });
-          }
+      const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
+      if (nextTierDef) {
+        const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
+        const nearKey = `${key}_B${nextTierDef.tier}`;
+        if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
+          const msg = [
+            `\u{1F525} \u0110\u1EA8Y K\xC8O NGAY (REALTIME \u2014 ${vnNow.timeStr})`,
+            `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+            `\u2022 @${baseEv.creator.id} \u0111ang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` \xB7 ${rec.viewers} m\u1EAFt xem` : ""}) \u2014 h\xF4m nay \u0111\xE3 +${formatDiamonds(rec.diamondsToday)} KC!`,
+            `\u2022 L\u0169y k\u1EBF \u0111\u1ED1i chi\u1EBFu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC \u2192 CH\u1EC8 THI\u1EBEU ${formatDiamonds(gap)} KC l\xE0 l\xEAn B\u1EADc ${nextTierDef.tier}!`,
+            `\u{1F449} Qu\u1EA3n l\xFD v\xE0o h\u1ED7 tr\u1EE3 gh\xE9p k\xE8o PK / b\u01A1m th\u1EBB b\xF9ng n\u1ED5 ch\u1ED1t m\u1ED1c ngay trong phi\xEAn n\xE0y nh\xE9!`
+          ].join("\n");
+          alertedNearSet.add(nearKey);
+          alerts.push({
+            kind: "near_tier_live",
+            creatorId: baseEv.creator.id,
+            dedupKey: nearKey,
+            summary: `@${baseEv.creator.id} \u0111ang LIVE, thi\u1EBFu ${formatDiamonds(gap)} KC l\xEAn B\u1EADc ${nextTierDef.tier}`,
+            message: msg
+          });
         }
       }
     }
@@ -1392,6 +1607,7 @@ function evaluateRealtimeEventAlerts(params) {
     alerts,
     nextAlertedShortLiveIds: Array.from(alertedShortSet),
     nextAlertedNearTierKeys: Array.from(alertedNearSet),
+    reconciliation: reconciled.meta,
     stats: {
       matchedCreatorsCount,
       liveNowCount,
@@ -1401,26 +1617,34 @@ function evaluateRealtimeEventAlerts(params) {
   };
 }
 function buildPrimeTimeRealtimeCheckMessage(params) {
-  const { dataset, snapshot, vnNow } = params;
+  const { dataset, snapshot, vnNow, dailyLedger } = params;
   const nowDate = params.nowDate ?? /* @__PURE__ */ new Date();
   const remainingDays = getRemainingDaysUtc(dataset, nowDate);
   const byId = /* @__PURE__ */ new Map();
   for (const r of snapshot.records) {
     byId.set(normalizeIdolHandle(r.creatorId), r);
   }
-  const baseSummary = evaluateMonth(dataset);
+  const reconciled = reconcileDatasetWithRealtime(dataset, byId, {
+    nowDate,
+    dailyLedger,
+    fetchedAtVn: snapshot.fetchedAtVn
+  });
+  const summary = evaluateMonth(reconciled.dataset);
   const liveNowList = [];
   const doneTodayList = [];
   const shortOfflineList = [];
   const zeroTodayPriority = [];
-  for (const ev of baseSummary.creatorEvaluations) {
-    const rec = byId.get(normalizeIdolHandle(ev.creator.id));
+  for (const ev of summary.creatorEvaluations) {
+    const cid = normalizeIdolHandle(ev.creator.id);
+    const rec = byId.get(cid);
     if (!rec) continue;
+    const netToday = reconciled.netTodayById.get(cid);
+    const effectiveTodayMins = netToday ? netToday.netMinutes : rec.todayLiveMinutes;
     if (rec.isLive) {
       liveNowList.push({ id: ev.creator.id, mins: rec.liveDurationMinutes, kc: rec.diamondsToday });
       continue;
     }
-    if (rec.todayLiveMinutes >= 60) {
+    if (effectiveTodayMins >= 60) {
       doneTodayList.push(ev.creator.id);
       continue;
     }
@@ -1441,10 +1665,14 @@ function buildPrimeTimeRealtimeCheckMessage(params) {
     }
     if (goalParts.length === 0) continue;
     const goalText = goalParts.join(" \xB7 ");
-    if (rec.todayLiveMinutes > 0 && rec.todayLiveMinutes < 60) {
-      shortOfflineList.push({ id: ev.creator.id, mins: rec.todayLiveMinutes, goal: goalText });
-    } else if (rec.todayLiveMinutes === 0) {
-      zeroTodayPriority.push({ id: ev.creator.id, goal: goalText, priorityScore: score + ev.creator.diamonds / 1e4 });
+    if (effectiveTodayMins > 0 && effectiveTodayMins < 60) {
+      shortOfflineList.push({ id: ev.creator.id, mins: effectiveTodayMins, goal: goalText });
+    } else if (effectiveTodayMins === 0) {
+      zeroTodayPriority.push({
+        id: ev.creator.id,
+        goal: goalText,
+        priorityScore: score + ev.creator.diamonds / 1e4
+      });
     }
   }
   if (shortOfflineList.length === 0 && zeroTodayPriority.length === 0) {
@@ -1454,7 +1682,7 @@ function buildPrimeTimeRealtimeCheckMessage(params) {
   shortOfflineList.sort((a, b) => b.mins - a.mins);
   const lines = [];
   lines.push(`\u23F0 \u0110I\u1EC2M DANH GI\u1EDC V\xC0NG REALTIME (${vnNow.timeStr} \xB7 ${vnNow.displayDate})`);
-  lines.push(`\u26A1 C\u1EADp nh\u1EADt tr\u1EF1c ti\u1EBFp t\u1EEB TikTok Idol Web (${snapshot.fetchedAtVn})`);
+  lines.push(`\u26A1 ${reconciled.meta.summaryLine}`);
   lines.push(
     `\u{1F4CA} Hi\u1EC7n t\u1EA1i: \u{1F534} ${liveNowList.length} \u0111ang LIVE \xB7 \u2705 ${doneTodayList.length} \u0111\xE3 xong \u2265 60p h\xF4m nay`
   );
@@ -1477,8 +1705,12 @@ function buildPrimeTimeRealtimeCheckMessage(params) {
   }
   if (liveNowList.length > 0) {
     lines.push("");
-    const livePreview = liveNowList.slice(0, 6).map((x) => `@${x.id} (${formatMinutesShort(x.mins)}${x.kc > 0 ? ` \xB7 +${formatDiamonds(x.kc)}` : ""})`).join(", ");
-    lines.push(`\u{1F534} \u0110ang ON LIVE (\u0111\xE3 t\u1EF1 b\u1ECF qua kh\xF4ng nh\u1EAFc): ${livePreview}${liveNowList.length > 6 ? ` (+${liveNowList.length - 6})` : ""}`);
+    const livePreview = liveNowList.slice(0, 6).map(
+      (x) => `@${x.id} (${formatMinutesShort(x.mins)}${x.kc > 0 ? ` \xB7 +${formatDiamonds(x.kc)}` : ""})`
+    ).join(", ");
+    lines.push(
+      `\u{1F534} \u0110ang ON LIVE (\u0111\xE3 t\u1EF1 b\u1ECF qua kh\xF4ng nh\u1EAFc): ${livePreview}${liveNowList.length > 6 ? ` (+${liveNowList.length - 6})` : ""}`
+    );
   }
   lines.push("");
   lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
@@ -1832,7 +2064,8 @@ function buildZaloReportMessage(datasets, config, options) {
       config,
       vnNow,
       nowDate,
-      options?.realtimeSnapshot
+      options?.realtimeSnapshot,
+      options?.realtimeDailyLedger
     );
     return {
       reportType: "evening_live",
@@ -2331,9 +2564,14 @@ function buildMonthlyWrapMessage(dataset, prevDataset, config, vnNow) {
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
 }
-function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realtimeSnapshot) {
+function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realtimeSnapshot, realtimeDailyLedger) {
   const rtIndex = indexRealtimeRecords(realtimeSnapshot, 15 * 6e4, nowDate.getTime());
-  const effectiveDataset = rtIndex.fresh ? buildRealtimeAdjustedDataset(dataset, rtIndex.byId) : dataset;
+  const reconciled = rtIndex.fresh ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
+    nowDate,
+    dailyLedger: realtimeDailyLedger,
+    fetchedAtVn: realtimeSnapshot?.fetchedAtVn
+  }) : null;
+  const effectiveDataset = reconciled ? reconciled.dataset : dataset;
   const summary = evaluateMonth(effectiveDataset);
   const remainingDays = getRemainingDaysUtc(effectiveDataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
@@ -2343,8 +2581,8 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     rtIndex.fresh ? `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY (\u26A1 REALTIME)` : `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY`
   );
   lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate}  |  \u23F0 ${config.eveningLiveReminderTime || "19:00"} (Tr\u01B0\u1EDBc khung gi\u1EDD v\xE0ng 20h\u201323h30)`);
-  if (rtIndex.fresh && realtimeSnapshot) {
-    lines.push(`\u26A1 Ngu\u1ED3n realtime: Ch\u1ED1t s\xE1ng Backstage + LIVE h\xF4m nay l\xFAc ${realtimeSnapshot.fetchedAtVn} (Port 8080)`);
+  if (reconciled) {
+    lines.push(`\u26A1 ${reconciled.meta.summaryLine}`);
   }
   lines.push(`\u23F3 C\xF2n ${remainingDays} ng\xE0y ch\u1ED1t th\xE1ng (ch\u1ED1t ng\xE0y l\xFAc 06:59 s\xE1ng mai)`);
   lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
@@ -2377,8 +2615,11 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
   }
   const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).filter((ev) => {
     if (!rtIndex.fresh) return true;
-    const rt = rtIndex.byId.get(normalizeIdolHandle(ev.creator.id));
-    if (rt && rt.todayLiveMinutes >= 60) {
+    const cid = normalizeIdolHandle(ev.creator.id);
+    const net = reconciled?.netTodayById.get(cid);
+    const rt = rtIndex.byId.get(cid);
+    const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
+    if (effectiveMins >= 60) {
       doneTodaySkippedIds.push(ev.creator.id);
       return false;
     }
@@ -2396,14 +2637,17 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     lines.push(`\u23F1\uFE0F 2. IDOL C\u1EA6N M\u1EDE LIVE \u0110\u1EE6 GI\u1EDC (T\u0102NG C\u1EA4P N\u0102NG \u0110\u1ED8NG):`);
     hourNeedList.slice(0, 8).forEach(({ ev, rec }) => {
       const totalStr = ev.daysToNextActivity > 0 ? `+${ev.daysToNextActivity}d & +${formatHoursCeil(ev.hoursToNextActivity)}` : `+${formatHoursCeil(ev.hoursToNextActivity)}`;
-      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(ev.creator.id)) : void 0;
+      const cid = normalizeIdolHandle(ev.creator.id);
+      const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : void 0;
+      const net = reconciled?.netTodayById.get(cid);
+      const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
       let rtTag = "";
       if (rt) {
         if (rt.isLive) {
-          const left = Math.max(0, 60 - rt.todayLiveMinutes);
-          rtTag = left > 0 ? ` \xB7 \u{1F534} \u0110ang LIVE ${rt.todayLiveMinutes}p (gi\u1EEF th\xEAm +${left}p ch\u1ED1t ng\xE0y)` : ` \xB7 \u{1F534} \u0110ang LIVE (${formatMinutesShort(rt.todayLiveMinutes)})`;
-        } else if (rt.todayLiveMinutes > 0 && rt.todayLiveMinutes < 60) {
-          rtTag = ` \xB7 \u26A0\uFE0F \u0110\xE3 live ${rt.todayLiveMinutes}p (ch\u1EC9 c\u1EA7n th\xEAm +${60 - rt.todayLiveMinutes}p!)`;
+          const left = Math.max(0, 60 - effectiveMins);
+          rtTag = left > 0 ? ` \xB7 \u{1F534} \u0110ang LIVE ${effectiveMins}p (gi\u1EEF th\xEAm +${left}p ch\u1ED1t ng\xE0y)` : ` \xB7 \u{1F534} \u0110ang LIVE (${formatMinutesShort(effectiveMins)})`;
+        } else if (effectiveMins > 0 && effectiveMins < 60) {
+          rtTag = ` \xB7 \u26A0\uFE0F \u0110\xE3 live ${effectiveMins}p (ch\u1EC9 c\u1EA7n th\xEAm +${60 - effectiveMins}p!)`;
         }
       }
       lines.push(
@@ -2415,8 +2659,11 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     const eligible = (ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20 && 20 - ev.creator.starDays <= remainingDays + 2;
     if (!eligible) return false;
     if (rtIndex.fresh) {
-      const rt = rtIndex.byId.get(normalizeIdolHandle(ev.creator.id));
-      if (rt && rt.todayLiveMinutes >= 60) {
+      const cid = normalizeIdolHandle(ev.creator.id);
+      const net = reconciled?.netTodayById.get(cid);
+      const rt = rtIndex.byId.get(cid);
+      const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
+      if (effectiveMins >= 60) {
         if (!doneTodaySkippedIds.includes(ev.creator.id)) doneTodaySkippedIds.push(ev.creator.id);
         return false;
       }
@@ -2427,8 +2674,11 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     lines.push("");
     lines.push(`\u2B50 3. NH\xD3M NG\xD4I SAO C\u1EA6N DUY TR\xCC NG\xC0Y LIVE (${starNeedLive.length} Idol):`);
     starNeedLive.slice(0, 6).forEach((ev) => {
-      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(ev.creator.id)) : void 0;
-      const rtTag = rt?.isLive ? ` \xB7 \u{1F534} \u0110ang LIVE ${rt.todayLiveMinutes}p` : rt && rt.todayLiveMinutes > 0 ? ` \xB7 \u0111\xE3 ${rt.todayLiveMinutes}p (thi\u1EBFu +${60 - rt.todayLiveMinutes}p)` : "";
+      const cid = normalizeIdolHandle(ev.creator.id);
+      const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : void 0;
+      const net = reconciled?.netTodayById.get(cid);
+      const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
+      const rtTag = rt?.isLive ? ` \xB7 \u{1F534} \u0110ang LIVE ${effectiveMins}p` : rt && effectiveMins > 0 ? ` \xB7 \u0111\xE3 ${effectiveMins}p (thi\u1EBFu +${60 - effectiveMins}p)` : "";
       lines.push(
         `  \u25B8 @${ev.creator.id} (${ev.creator.starDays}/20d) \u2192 C\u1EA7n \u2265 1h/ng\xE0y & phi\xEAn \u2265 25p${rtTag}`
       );
@@ -5787,6 +6037,7 @@ function loadRealtimeState() {
           alertDate: isNewDay ? vnToday : parsed.alertDate ?? vnToday,
           alertedShortLiveIds: isNewDay ? [] : Array.isArray(parsed.alertedShortLiveIds) ? parsed.alertedShortLiveIds : [],
           alertedNearTierKeys: isNewDay ? [] : Array.isArray(parsed.alertedNearTierKeys) ? parsed.alertedNearTierKeys : [],
+          dailyLedger: parsed.dailyLedger && typeof parsed.dailyLedger === "object" ? parsed.dailyLedger : {},
           alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : []
         };
       }
@@ -5822,10 +6073,18 @@ function selectCurrentDatasetForRealtime(datasets) {
   const exact = sorted.find((d) => d.month === vnNow.monthKey);
   return exact ?? sorted[sorted.length - 1];
 }
-function buildRealtimeUiSummary(dataset, snapshot) {
+function buildRealtimeUiSummary(dataset, snapshot, dailyLedger) {
+  const indexed = indexRealtimeRecords(snapshot, 60 * 6e4);
+  const reconciled = reconcileDatasetWithRealtime(dataset, indexed.byId, {
+    dailyLedger,
+    fetchedAtVn: snapshot?.fetchedAtVn
+  });
+  const ledgerDays = Object.keys(dailyLedger || {}).sort();
   if (!snapshot || snapshot.records.length === 0) {
     return {
       fetchedAtVn: null,
+      reconciliation: reconciled.meta,
+      ledgerDays,
       liveNow: [],
       shortLiveRisk: [],
       doneToday: []
@@ -5833,8 +6092,11 @@ function buildRealtimeUiSummary(dataset, snapshot) {
   }
   const agencySet = new Set(dataset.creators.map((c) => normalizeIdolHandle(c.id)));
   const matched = snapshot.records.filter((r) => agencySet.has(r.creatorId));
+  const netMinsOf = (r) => reconciled.netTodayById.get(r.creatorId)?.netMinutes ?? r.todayLiveMinutes;
   return {
     fetchedAtVn: snapshot.fetchedAtVn,
+    reconciliation: reconciled.meta,
+    ledgerDays,
     liveNow: matched.filter((r) => r.isLive).sort((a, b) => b.diamondsToday - a.diamondsToday).map((r) => ({
       id: r.displayId,
       nickname: r.nickname,
@@ -5842,14 +6104,14 @@ function buildRealtimeUiSummary(dataset, snapshot) {
       viewers: r.viewers,
       diamondsToday: r.diamondsToday
     })),
-    shortLiveRisk: matched.filter((r) => !r.isLive && r.todayLiveMinutes >= 15 && r.todayLiveMinutes < 60).sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes).map((r) => ({
+    shortLiveRisk: matched.filter((r) => !r.isLive && netMinsOf(r) >= 15 && netMinsOf(r) < 60).sort((a, b) => netMinsOf(b) - netMinsOf(a)).map((r) => ({
       id: r.displayId,
-      mins: r.todayLiveMinutes,
-      missingMins: 60 - r.todayLiveMinutes
+      mins: netMinsOf(r),
+      missingMins: 60 - netMinsOf(r)
     })),
-    doneToday: matched.filter((r) => r.todayLiveMinutes >= 60).sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes).map((r) => ({
+    doneToday: matched.filter((r) => netMinsOf(r) >= 60).sort((a, b) => netMinsOf(b) - netMinsOf(a)).map((r) => ({
       id: r.displayId,
-      mins: r.todayLiveMinutes,
+      mins: netMinsOf(r),
       diamondsToday: r.diamondsToday
     }))
   };
@@ -6059,10 +6321,12 @@ async function dispatchZaloReport(config, trigger, options) {
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
   const realtimeSnapshot = options?.forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
+  const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : void 0;
   const built = buildZaloReportMessage(datasets, config, {
     forceReportType: options?.forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
-    realtimeSnapshot
+    realtimeSnapshot,
+    realtimeDailyLedger
   });
   const messagesToSend = options?.customMessage?.trim() ? [options.customMessage.trim().replace(/^#+/, "\u{1F4CA} ")] : built.messages.map((m) => m.replace(/^#+/, "\u{1F4CA} "));
   let sentCount = 0;
@@ -6725,6 +6989,7 @@ async function executeRealtimePoll(trigger, options) {
     };
   }
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  rtState.dailyLedger = updateDailyRealtimeLedger(rtState.dailyLedger, fetched.snapshot, vnNow);
   const evaluated = evaluateRealtimeEventAlerts({
     dataset,
     snapshot: fetched.snapshot,
@@ -6806,12 +7071,13 @@ async function runRealtimeSchedulerTick() {
         });
         if (pollRes.ok && pollRes.snapshot) {
           const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const latestState = loadRealtimeState();
           const msg = buildPrimeTimeRealtimeCheckMessage({
             dataset,
             snapshot: pollRes.snapshot,
-            vnNow
+            vnNow,
+            dailyLedger: latestState.dailyLedger
           });
-          const latestState = loadRealtimeState();
           if (msg) {
             const sendRes = await sendRawZaloMessage(zCfg, msg);
             latestState.alertHistory.unshift({
@@ -7154,10 +7420,12 @@ app.post("/api/zalo/preview", async (req, res) => {
   };
   const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
   const realtimeSnapshot = forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
+  const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : void 0;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,
     watchdogSummary: buildWatchdogDailySummary(),
-    realtimeSnapshot
+    realtimeSnapshot,
+    realtimeDailyLedger
   });
   res.json({ ok: true, ...built });
 });
@@ -7166,12 +7434,12 @@ app.get("/api/realtime/status", (_req, res) => {
   const sanitized = sanitizeRealtimeConfigForClient(cfg);
   const state = loadRealtimeState();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
-  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot());
+  const liveSummary = buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot(), state.dailyLedger);
   res.json({
     ok: true,
     config: sanitized.config,
     authMeta: sanitized.authMeta,
-    state,
+    state: { ...state, dailyLedger: void 0 },
     liveSummary,
     vnTime: getVnTimeParts()
   });
@@ -7219,14 +7487,15 @@ app.put("/api/realtime/config", async (req, res) => {
     pollMsg = pollRes.msg;
   }
   const sanitized = sanitizeRealtimeConfigForClient(next);
+  const latestSt = loadRealtimeState();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
   res.json({
     ok: pollOk,
     msg: pollMsg || "\u0110\xE3 l\u01B0u c\u1EA5u h\xECnh Realtime TikTok Idol Web.",
     config: sanitized.config,
     authMeta: sanitized.authMeta,
-    state: loadRealtimeState(),
-    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot())
+    state: { ...latestSt, dailyLedger: void 0 },
+    liveSummary: buildRealtimeUiSummary(dataset, getCachedIdolWebSnapshot(), latestSt.dailyLedger)
   });
 });
 app.post("/api/realtime/poll-now", async (req, res) => {
@@ -7244,8 +7513,8 @@ app.post("/api/realtime/poll-now", async (req, res) => {
     msg: result.msg,
     alertsSent: result.alertsSent,
     authMeta: sanitized.authMeta,
-    state: result.state,
-    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot)
+    state: { ...result.state, dailyLedger: void 0 },
+    liveSummary: buildRealtimeUiSummary(dataset, result.snapshot, result.state.dailyLedger)
   });
 });
 app.post("/api/realtime/send-prime-check", async (_req, res) => {
@@ -7263,10 +7532,12 @@ app.post("/api/realtime/send-prime-check", async (_req, res) => {
   }
   const vnNow = getVnTimeParts();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const stNow = loadRealtimeState();
   const msg = buildPrimeTimeRealtimeCheckMessage({
     dataset,
     snapshot: pollRes.snapshot,
-    vnNow
+    vnNow,
+    dailyLedger: stNow.dailyLedger
   });
   if (!msg) {
     return res.json({

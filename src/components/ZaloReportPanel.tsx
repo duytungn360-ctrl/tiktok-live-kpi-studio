@@ -88,6 +88,12 @@ export const ZaloReportPanel: React.FC<Props> = ({
   const [loadingGroups, setLoadingGroups] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
   const [previewMode, setPreviewMode] = useState<'daily' | 'evening_live' | 'monthly_wrap'>('daily');
+  const [serverEveningPreview, setServerEveningPreview] = useState<{
+    reportType: 'daily' | 'monthly_wrap' | 'evening_live';
+    datasetMonth: string;
+    message: string;
+    messages: string[];
+  } | null>(null);
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sending, setSending] = useState(false);
@@ -332,13 +338,52 @@ export const ZaloReportPanel: React.FC<Props> = ({
     }
   };
 
+  // Fetch live server-side reconciled preview for 19:00 Evening LIVE Reminder (includes Port 8080 realtime overlay!)
+  useEffect(() => {
+    if (!serverConnected || previewMode !== 'evening_live') {
+      setServerEveningPreview(null);
+      return;
+    }
+    let cancelled = false;
+    fetch('/api/zalo/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: {
+          ...config,
+          zaloGatewayToken: '',
+          reportMonth: config.reportMonth === 'auto' ? activeMonth : config.reportMonth,
+        },
+        reportType: 'evening_live',
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!cancelled && d && d.ok && Array.isArray(d.messages)) {
+          setServerEveningPreview({
+            reportType: d.reportType,
+            datasetMonth: d.datasetMonth,
+            message: d.message,
+            messages: d.messages,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [serverConnected, previewMode, activeMonth, config.eveningLiveReminderTime, config.reportMonth]);
+
   const previewReport = useMemo(() => {
+    if (previewMode === 'evening_live' && serverEveningPreview) {
+      return serverEveningPreview;
+    }
     const effectiveCfg: ZaloReportConfig = {
       ...config,
       reportMonth: config.reportMonth === 'auto' ? activeMonth : config.reportMonth,
     };
     return buildZaloReportMessage(datasets, effectiveCfg, { forceReportType: previewMode });
-  }, [datasets, config, activeMonth, previewMode]);
+  }, [datasets, config, activeMonth, previewMode, serverEveningPreview]);
 
   const filteredGroups = useMemo(() => {
     const q = groupSearch.trim().toLowerCase();

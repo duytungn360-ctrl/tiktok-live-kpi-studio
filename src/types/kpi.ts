@@ -567,9 +567,30 @@ export interface IdolRealtimeRecord {
   diamondsMonth: number;
   monthLiveMinutes: number;
   monthLiveDays: number;
+  backstageBaselineDate?: string; // YYYY-MM-DD from port 8080 if set
   lastLiveEndTs: number | null; // Unix epoch seconds
   offlineText: string;
   groupName?: string;
+}
+
+export interface DailyRealtimeCreatorLedger {
+  maxTodayMinutes: number;
+  maxTodayDiamonds: number;
+  /** Snapshot of today_live_minutes & diamonds_today right before 07:00 VN (TikTok UTC rollover) to avoid double-counting late-night sessions! */
+  preUtcCutoffMinutes?: number;
+  preUtcCutoffDiamonds?: number;
+  completedValidDay: boolean;
+  updatedAtIso: string;
+}
+
+export interface RealtimeReconciliationMeta {
+  backstageCutoffUtcDate: string | null; // YYYY-MM-DD UTC
+  backstageCutoffLabel: string;
+  nowUtcDate: string; // YYYY-MM-DD UTC
+  lagDays: number; // 0 = synced today UTC, 1 = normal yesterday close, >=2 = Backstage delayed extra days!
+  reconciledDaysAdded: string[]; // e.g. ["2026-12-14", "2026-12-15"]
+  usedMonthCrossCheck: boolean;
+  summaryLine: string;
 }
 
 export interface IdolRealtimeFeedSnapshot {
@@ -630,6 +651,8 @@ export interface IdolWebRealtimeState {
   alertedShortLiveIds: string[];
   alertedNearTierKeys: string[];
   lastPrimeTimeCheckDate: string | null;
+  /** Rolling 4-day VN calendar ledger (YYYY-MM-DD -> creatorId -> daily max minutes/diamonds & pre-07:00 overlap) */
+  dailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
   alertHistory: RealtimeAlertLog[];
 }
 

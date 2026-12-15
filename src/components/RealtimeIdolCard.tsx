@@ -23,6 +23,7 @@ import type {
   IdolWebRealtimeAuthMeta,
   IdolWebRealtimeConfig,
   IdolWebRealtimeState,
+  RealtimeReconciliationMeta,
 } from '../types/kpi';
 
 interface Props {
@@ -31,6 +32,8 @@ interface Props {
 
 interface LiveSummaryUi {
   fetchedAtVn: string | null;
+  reconciliation?: RealtimeReconciliationMeta;
+  ledgerDays?: string[];
   liveNow: Array<{ id: string; nickname: string; mins: number; viewers: number; diamondsToday: number }>;
   shortLiveRisk: Array<{ id: string; mins: number; missingMins: number }>;
   doneToday: Array<{ id: string; mins: number; diamondsToday: number }>;
@@ -237,8 +240,19 @@ export const RealtimeIdolCard: React.FC<Props> = ({ serverConnected }) => {
               : state.lastMessage}
           </div>
           {isHealthy && (
-            <div className="text-[11px] text-emerald-300/85">
-              {state.lastMessage}
+            <div className="text-[11px] text-emerald-300/85 space-y-0.5">
+              <div>{state.lastMessage}</div>
+              {liveSummary.reconciliation && (
+                <div className="text-cyan-200/90">
+                  ⚡ {liveSummary.reconciliation.summaryLine}
+                  {liveSummary.ledgerDays && liveSummary.ledgerDays.length > 0 && (
+                    <span className="text-slate-400">
+                      {' '}
+                      · Sổ đối chiếu lưu {liveSummary.ledgerDays.length} ngày ({liveSummary.ledgerDays.map((d) => d.slice(5).split('-').reverse().join('/')).join(', ')})
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

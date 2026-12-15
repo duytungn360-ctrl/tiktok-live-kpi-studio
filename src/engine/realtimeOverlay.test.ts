@@ -6,7 +6,11 @@ import {
   evaluateRealtimeEventAlerts,
   getDefaultIdolWebRealtimeConfig,
   getInitialIdolWebRealtimeState,
+  indexRealtimeRecords,
+  parseBackstageCutoffUtc,
   parseIdolWebPayload,
+  reconcileDatasetWithRealtime,
+  updateDailyRealtimeLedger,
 } from './realtimeOverlay';
 import { buildZaloReportMessage, getDefaultZaloConfig, getVnTimeParts } from './reportBuilder';
 
@@ -298,5 +302,136 @@ describe('Realtime Idol Overlay Engine (KPI Studio × TikTok Idol Web Port 8080)
     expect(msg!).toContain('ĐIỂM DANH GIỜ VÀNG REALTIME');
     expect(msg!).toContain('@miu6868__');
     expect(msg!).toContain('Đang ON LIVE (đã tự bỏ qua không nhắc): @ceeeee07');
+  });
+
+  it('reconciles 2-day Backstage lag via rolling ledger + same-month cross-check, prevents 00:00-06:59 overlap, and never double-counts lagDays=0', () => {
+    const datasets = getInitialDatasets();
+    const novBase = datasets.find((d) => d.month === '2026-11')!;
+    const miuBase = novBase.creators.find((c) => c.id === 'miu6868__')!;
+
+    // 1. Exact T_backstage parser
+    const parsedCutoff = parseBackstageCutoffUtc({
+      ...novBase,
+      lastUpdated: '14/12/2026 21:58:38(UTC+00:00)',
+    });
+    expect(parsedCutoff.cutoffUtcDate).toBe('2026-12-14');
+    expect(parsedCutoff.label).toBe('14/12 21:58 UTC');
+
+    // 2. Scenario A: Backstage delayed 2 days (stuck at 27/11 UTC while today is 29/11 19:00 VN = 12:00 UTC)
+    const novLag2 = {
+      ...novBase,
+      lastUpdated: '27/11/2026 22:00:00(UTC+00:00)',
+    };
+    const now29 = new Date('2026-11-29T12:00:00Z'); // 19:00 VN
+    const snap29: IdolRealtimeFeedSnapshot = {
+      fetchedAtIso: now29.toISOString(),
+      fetchedAtVn: '19:00 29/11/2026',
+      fetchedAtTs: now29.getTime(),
+      sourceUrl: 'http://127.0.0.1:8080',
+      totalFromSource: 1,
+      records: [
+        {
+          creatorId: 'miu6868__',
+          displayId: 'miu6868__',
+          nickname: 'Miu',
+          isLive: false,
+          liveDurationMinutes: 0,
+          viewers: 0,
+          todayLiveMinutes: 70, // +1 valid day on 29/11
+          requiredLiveMinutes: 60,
+          diamondsToday: 2_000,
+          diamondsMonth: miuBase.diamonds + 5_000,
+          monthLiveMinutes: Math.round(miuBase.liveHours * 60) + 150,
+          monthLiveDays: miuBase.validLiveDays + 2,
+          backstageBaselineDate: '2026-11-27',
+          lastLiveEndTs: Math.floor(now29.getTime() / 1000) - 1800,
+          offlineText: 'Off',
+        },
+      ],
+    };
+    const ledgerWith28 = {
+      '2026-11-28': {
+        miu6868__: {
+          maxTodayMinutes: 80, // +1 valid day on 28/11
+          maxTodayDiamonds: 3_000,
+          preUtcCutoffMinutes: 0,
+          preUtcCutoffDiamonds: 0,
+          completedValidDay: true,
+          updatedAtIso: '2026-11-28T16:00:00Z',
+        },
+      },
+    };
+    const recLag2 = reconcileDatasetWithRealtime(
+      novLag2,
+      indexRealtimeRecords(snap29, 15 * 60_000, now29.getTime()).byId,
+      { nowDate: now29, dailyLedger: ledgerWith28, fetchedAtVn: snap29.fetchedAtVn }
+    );
+    const miuLag2 = recLag2.dataset.creators.find((c) => c.id === 'miu6868__')!;
+    expect(recLag2.meta.lagDays).toBe(2);
+    expect(recLag2.meta.reconciledDaysAdded).toEqual(['2026-11-28', '2026-11-29']);
+    expect(miuLag2.validLiveDays).toBe(miuBase.validLiveDays + 2);
+    expect(miuLag2.diamonds).toBe(miuBase.diamonds + 5_000);
+
+    // 3. Scenario B: Late-night 01:30 VN session (90m, 4000 KC) captured before 07:00 VN rollover MUST NOT double-count at 19:00 VN!
+    const earlyMorning29 = new Date('2026-11-28T18:30:00Z'); // 01:30 VN on 29/11
+    const snapEarly: IdolRealtimeFeedSnapshot = {
+      fetchedAtIso: earlyMorning29.toISOString(),
+      fetchedAtVn: '01:30 29/11/2026',
+      fetchedAtTs: earlyMorning29.getTime(),
+      sourceUrl: 'http://127.0.0.1:8080',
+      totalFromSource: 1,
+      records: [
+        {
+          ...snap29.records[0],
+          todayLiveMinutes: 90,
+          diamondsToday: 4_000,
+          backstageBaselineDate: undefined,
+        },
+      ],
+    };
+    const ledgerAfterLateNight = updateDailyRealtimeLedger(
+      {},
+      snapEarly,
+      getVnTimeParts(earlyMorning29)
+    );
+    expect(ledgerAfterLateNight['2026-11-29'].miu6868__.preUtcCutoffMinutes).toBe(90);
+
+    // Later at 19:00 VN on 29/11, idol streamed only 20 extra daytime mins (total VN today = 110m, 5000 KC)
+    const novNormalLag1 = { ...novBase, lastUpdated: '28/11/2026 22:00:00(UTC+00:00)' };
+    const snapEvening29: IdolRealtimeFeedSnapshot = {
+      ...snap29,
+      records: [
+        {
+          ...snap29.records[0],
+          todayLiveMinutes: 110,
+          diamondsToday: 5_000,
+          backstageBaselineDate: undefined,
+        },
+      ],
+    };
+    const recOverlap = reconcileDatasetWithRealtime(
+      novNormalLag1,
+      indexRealtimeRecords(snapEvening29, 15 * 60_000, now29.getTime()).byId,
+      { nowDate: now29, dailyLedger: ledgerAfterLateNight, fetchedAtVn: snapEvening29.fetchedAtVn }
+    );
+    const netMiu = recOverlap.netTodayById.get('miu6868__')!;
+    const miuOverlap = recOverlap.dataset.creators.find((c) => c.id === 'miu6868__')!;
+    expect(netMiu.netMinutes).toBe(20); // 110 - 90 late-night overlap!
+    expect(netMiu.netDiamonds).toBe(1_000); // 5000 - 4000!
+    expect(netMiu.doneToday).toBe(false); // Only 20 daytime mins, NOT 60!
+    expect(miuOverlap.validLiveDays).toBe(miuBase.validLiveDays); // NOT double-added!
+    expect(miuOverlap.diamonds).toBe(miuBase.diamonds + 1_000);
+
+    // 4. Scenario C: Backstage ALREADY updated today UTC (lagDays = 0) -> zero double-count!
+    const novSameDay = { ...novBase, lastUpdated: '29/11/2026 11:00:00(UTC+00:00)' };
+    const recLag0 = reconcileDatasetWithRealtime(
+      novSameDay,
+      indexRealtimeRecords(snapEvening29, 15 * 60_000, now29.getTime()).byId,
+      { nowDate: now29, fetchedAtVn: snapEvening29.fetchedAtVn }
+    );
+    const miuLag0 = recLag0.dataset.creators.find((c) => c.id === 'miu6868__')!;
+    expect(recLag0.meta.lagDays).toBe(0);
+    expect(miuLag0.diamonds).toBe(miuBase.diamonds);
+    expect(miuLag0.validLiveDays).toBe(miuBase.validLiveDays);
   });
 });
