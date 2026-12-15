@@ -371,6 +371,22 @@ export function reconcileDatasetWithRealtime(
   }
   let usedMonthCrossCheck = false;
 
+  // Find the most recent clean Backstage snapshot strictly BEFORE today's active UTC date (e.g. yesterday 07:45 sync)
+  // so even if Backstage partially updated mid-day today (lagDays === 0), we compute EXACT unreflected delta:
+  //   missingToday = max(0, realtimeToday - alreadyInBackstageToday)
+  // -> Catches delayed validLiveDays (e.g. @emvixinh99 9d -> 10d) & delayed KC (e.g. @ubb3008 +438 KC) with ZERO double-counting!
+  let prevDayBackstageSnap:
+    | Record<string, { diamonds: number; validLiveDays: number; liveHours: number }>
+    | null = null;
+  if (lagDays === 0 && dataset.syncSnapshots && typeof dataset.syncSnapshots === 'object') {
+    const earlierSnapDates = Object.keys(dataset.syncSnapshots)
+      .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k) && k < nowUtcDate && k.startsWith(dataset.month))
+      .sort();
+    if (earlierSnapDates.length > 0) {
+      prevDayBackstageSnap = dataset.syncSnapshots[earlierSnapDates[earlierSnapDates.length - 1]] || null;
+    }
+  }
+
   const adjustedCreators = dataset.creators.map((c) => {
     const cid = normalizeIdolHandle(c.id);
     const rec = realtimeById.get(cid);
@@ -381,11 +397,11 @@ export function reconcileDatasetWithRealtime(
     //    - Late night (00:00–06:59 VN): merge yesterday VN's post-07:00 ledger + tonight's 00:00–06:59 live into ONE active UTC day!
     const todayEntry = todayLedgerMap[cid];
     const preOverlapMins =
-      lagDays === 1 && isAfterTikTokUtcRollover
+      lagDays <= 1 && isAfterTikTokUtcRollover
         ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0)
         : 0;
     const preOverlapDias =
-      lagDays === 1 && isAfterTikTokUtcRollover
+      lagDays <= 1 && isAfterTikTokUtcRollover
         ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0)
         : 0;
 
@@ -416,13 +432,13 @@ export function reconcileDatasetWithRealtime(
       doneToday,
     });
 
-    // 2. Compute extra minutes, diamonds & valid days strictly AFTER Backstage cutoff
+    // 2. Compute extra minutes, diamonds & valid days strictly NOT YET reflected in Backstage
     let extraMins = 0;
     let extraDias = 0;
     let extraValidDays = 0;
 
     if (lagDays >= 1) {
-      // Active TikTok UTC day (contributes at most +1 valid day even when spanning 23:00 + 00:30!)
+      // Backstage hasn't updated for today's UTC date at all -> add full net active UTC day!
       extraMins += netTodayMins;
       extraDias += netTodayDias;
       if (doneToday) extraValidDays += 1;
@@ -443,18 +459,36 @@ export function reconcileDatasetWithRealtime(
         extraDias += pastNetDias;
         if (pastNetMins >= 60 || pastEntry.completedValidDay) extraValidDays += 1;
       }
+    } else if (prevDayBackstageSnap) {
+      // Backstage updated mid-day today (lagDays === 0), BUT TikTok Backstage still lags on validLiveDays,
+      // in-progress session minutes, and recent gifts -> subtract what Backstage already credited since yesterday's snapshot!
+      const prevRec =
+        prevDayBackstageSnap[cid] ||
+        prevDayBackstageSnap[c.id] ||
+        Object.entries(prevDayBackstageSnap).find(([k]) => normalizeIdolHandle(k) === cid)?.[1];
+      if (prevRec) {
+        const bsAlreadyDias = Math.max(0, c.diamonds - prevRec.diamonds);
+        const bsAlreadyMins = Math.max(0, Math.round((c.liveHours - prevRec.liveHours) * 60));
+        const bsAlreadyDays = Math.max(0, c.validLiveDays - prevRec.validLiveDays);
+
+        extraDias += Math.max(0, netTodayDias - bsAlreadyDias);
+        extraMins += Math.max(0, netTodayMins - bsAlreadyMins);
+        if (doneToday && bsAlreadyDays === 0) {
+          extraValidDays += 1;
+        }
+      }
     }
 
     let nextDiamonds = c.diamonds + extraDias;
     let nextHours = Number((c.liveHours + extraMins / 60).toFixed(4));
     let nextValidDays = Math.min(dataset.daysInMonth, c.validLiveDays + extraValidDays);
 
-    // 3. Cross-check against Port 8080's own same-month cumulative totals!
-    //    Safeguard: ONLY apply when Port 8080's baseline date is in the SAME calendar month (prevents last-month leakage!)
-    //    AND when Port 8080 actually tracked higher cumulative numbers (e.g. Day 1 before yesterday's ledger existed, or lagDays === 0 delta!).
+    // 3. Cross-check against Port 8080's calendar-month cumulative totals (catches 1-2 day Backstage lag even on Day 1!):
+    //    Safeguard: ONLY apply when Port 8080's baseline date is strictly in the SAME calendar month (prevents last-month leakage!)
     const hasSameMonth8080Baseline = Boolean(
       rec.backstageBaselineDate && rec.backstageBaselineDate.startsWith(dataset.month)
     );
+    const maxPlausibleMonthDays = Math.min(dataset.daysInMonth, Math.max(dataset.currentDay, vnNow.dayOfMonth));
     if (hasSameMonth8080Baseline) {
       if (rec.diamondsMonth > nextDiamonds) {
         nextDiamonds = rec.diamondsMonth;
@@ -464,7 +498,7 @@ export function reconcileDatasetWithRealtime(
         nextHours = Number((rec.monthLiveMinutes / 60).toFixed(4));
         usedMonthCrossCheck = true;
       }
-      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= dataset.daysInMonth) {
+      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= maxPlausibleMonthDays) {
         nextValidDays = rec.monthLiveDays;
         usedMonthCrossCheck = true;
       }
@@ -488,12 +522,14 @@ export function reconcileDatasetWithRealtime(
   const liveClock = options?.fetchedAtVn || `${vnNow.timeStr} ${vnNow.displayDate}`;
   let summaryLine: string;
   if (lagDays === 0) {
-    summaryLine = `Đối chiếu chuẩn: Backstage đã cập nhật hôm nay (${cutoff.label}) + Realtime 8080 lúc ${liveClock} (0% cộng trùng)`;
+    summaryLine = prevDayBackstageSnap
+      ? `Đối chiếu bù trễ thời gian thực: Backstage ${cutoff.label} + bù phần chênh chưa cập nhật từ 8080 lúc ${liveClock}`
+      : `Đối chiếu chuẩn: Backstage ${cutoff.label} + kiểm chéo Realtime 8080 lúc ${liveClock}`;
   } else if (lagDays === 1) {
-    summaryLine = `Đối chiếu chuẩn: Backstage chốt ${cutoff.label} + Realtime 8080 hôm nay lúc ${liveClock}`;
+    summaryLine = `Đối chiếu bù trễ 1 ngày: Backstage chốt ${cutoff.label} + Realtime 8080 hôm nay lúc ${liveClock}`;
   } else {
     const shortDays = reconciledDaysAdded.map((d) => d.slice(5).split('-').reverse().join('/')).join(', ');
-    summaryLine = `Đối chiếu bù trễ ${lagDays} ngày: Backstage mới chốt ${cutoff.label} → đã tự bù ${shortDays || 'dữ liệu mới'}${usedMonthCrossCheck ? ' + lũy kế tháng 8080' : ''} lúc ${liveClock}`;
+    summaryLine = `Đối chiếu bù trễ ${lagDays} ngày: Backstage mới chốt ${cutoff.label} → tự bù ${shortDays || 'dữ liệu mới'}${usedMonthCrossCheck ? ' + lũy kế tháng 8080' : ''} lúc ${liveClock}`;
   }
 
   return {
@@ -763,10 +799,18 @@ export function buildPrimeTimeRealtimeCheckMessage(params: {
 
     const goalParts: string[] = [];
     let score = 0;
-    if (ev.nextActivityLevel !== null && ev.daysToNextActivity <= Math.max(remainingDays, 1)) {
+    if (
+      ev.nextActivityLevel !== null &&
+      (ev.daysToNextActivity > 0 || ev.hoursToNextActivity > 0) &&
+      ev.daysToNextActivity <= Math.max(remainingDays, 1)
+    ) {
       const extraHours =
         ev.hoursToNextActivity > 0 ? ` & +${formatHoursCeil(ev.hoursToNextActivity)}` : '';
-      goalParts.push(`thiếu +${ev.daysToNextActivity}d${extraHours} lên Cấp ${ev.nextActivityLevel}`);
+      const dayPart =
+        ev.daysToNextActivity > 0
+          ? `thiếu +${ev.daysToNextActivity}d${extraHours}`
+          : `thiếu +${formatHoursCeil(ev.hoursToNextActivity)}`;
+      goalParts.push(`${dayPart} lên Cấp ${ev.nextActivityLevel}`);
       score += ev.daysToNextActivity <= 2 ? 100 : 60;
     }
     if (

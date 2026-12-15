@@ -1044,7 +1044,12 @@ export function buildEveningLiveReminderMessage(
   };
 
   const hourNeedList = summary.creatorEvaluations
-    .filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1_000 || ev.creator.prevMonthDiamonds >= 20_000))
+    .filter(
+      (ev) =>
+        ev.nextActivityLevel !== null &&
+        (ev.daysToNextActivity > 0 || ev.hoursToNextActivity > 0) &&
+        (ev.creator.diamonds >= 1_000 || ev.creator.prevMonthDiamonds >= 20_000)
+    )
     .filter((ev) => {
       if (!rtIndex.fresh) return true;
       const cid = normalizeIdolHandle(ev.creator.id);

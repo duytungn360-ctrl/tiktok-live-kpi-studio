@@ -422,17 +422,121 @@ describe('Realtime Idol Overlay Engine (KPI Studio × TikTok Idol Web Port 8080)
     expect(miuOverlap.validLiveDays).toBe(miuBase.validLiveDays); // NOT double-added!
     expect(miuOverlap.diamonds).toBe(miuBase.diamonds + 1_000);
 
-    // 4. Scenario C: Backstage ALREADY updated today UTC (lagDays = 0) -> zero double-count!
-    const novSameDay = { ...novBase, lastUpdated: '29/11/2026 11:00:00(UTC+00:00)' };
+    // 4. Scenario C: Backstage mid-day partial update (lagDays = 0) WITH yesterday syncSnapshot!
+    //    Reproduces exact live 15/12 22:34 scenario:
+    //    - @emvixinh99: Backstage credited +938 KC & +0d (+50m), while Port 8080 tracked +939 KC & 113m (+1d) -> MUST add +1d & +63m!
+    //    - @ubb3008: Backstage credited +1,083 KC & +1d, while Port 8080 tracked +1,521 KC & 91m (+1d) -> MUST add +438 KC & +0d (zero double-count)!
+    //    - @nii_yeuuu: Backstage credited +5,768 KC & +1d, while Port 8080 tracked +5,762 KC -> MUST add +0 KC & +0d (zero double-count)!
+    const emviBase = novBase.creators.find((c) => c.id === 'emvixinh99')!;
+    const ubbBase = novBase.creators.find((c) => c.id === 'ubb3008')!;
+    const niiBase = novBase.creators.find((c) => c.id === 'nii_yeuuu')!;
+    const novMidDaySync = {
+      ...novBase,
+      lastUpdated: '29/11/2026 15:12:35(UTC+00:00)',
+      syncSnapshots: {
+        '2026-11-28': {
+          emvixinh99: {
+            diamonds: emviBase.diamonds - 938,
+            battleDiamonds: 0,
+            validLiveDays: emviBase.validLiveDays, // Backstage added +0d today
+            liveHours: emviBase.liveHours - 50 / 60,
+            starDays: 0,
+            activeInteractionDays: 0,
+            consistentPresenceDays: 0,
+          },
+          ubb3008: {
+            diamonds: ubbBase.diamonds - 1083,
+            battleDiamonds: 0,
+            validLiveDays: ubbBase.validLiveDays - 1, // Backstage already added +1d today
+            liveHours: ubbBase.liveHours - 63 / 60,
+            starDays: 0,
+            activeInteractionDays: 0,
+            consistentPresenceDays: 0,
+          },
+          nii_yeuuu: {
+            diamonds: niiBase.diamonds - 5768,
+            battleDiamonds: 0,
+            validLiveDays: niiBase.validLiveDays - 1, // Backstage already added +1d today
+            liveHours: niiBase.liveHours - 264 / 60,
+            starDays: 0,
+            activeInteractionDays: 0,
+            consistentPresenceDays: 0,
+          },
+        },
+      },
+    };
+    const snapMidDayLive: IdolRealtimeFeedSnapshot = {
+      fetchedAtIso: now29.toISOString(),
+      fetchedAtVn: '22:34 29/11/2026',
+      fetchedAtTs: now29.getTime(),
+      sourceUrl: 'http://127.0.0.1:8080',
+      totalFromSource: 3,
+      records: [
+        {
+          creatorId: 'emvixinh99',
+          displayId: 'emvixinh99',
+          nickname: 'Ha Vi',
+          isLive: true,
+          liveDurationMinutes: 75,
+          viewers: 2,
+          todayLiveMinutes: 113,
+          requiredLiveMinutes: 60,
+          diamondsToday: 939,
+          diamondsMonth: emviBase.diamonds + 1,
+          monthLiveMinutes: 0,
+          monthLiveDays: 0,
+          lastLiveEndTs: null,
+          offlineText: '',
+        },
+        {
+          creatorId: 'ubb3008',
+          displayId: 'ubb3008',
+          nickname: 'Ubb',
+          isLive: false,
+          liveDurationMinutes: 0,
+          viewers: 0,
+          todayLiveMinutes: 91,
+          requiredLiveMinutes: 60,
+          diamondsToday: 1521,
+          diamondsMonth: ubbBase.diamonds + 438,
+          monthLiveMinutes: 0,
+          monthLiveDays: 0,
+          lastLiveEndTs: Math.floor(now29.getTime() / 1000) - 900,
+          offlineText: 'Off',
+        },
+        {
+          creatorId: 'nii_yeuuu',
+          displayId: 'nii_yeuuu',
+          nickname: 'Nii',
+          isLive: true,
+          liveDurationMinutes: 95,
+          viewers: 4,
+          todayLiveMinutes: 260,
+          requiredLiveMinutes: 60,
+          diamondsToday: 5762,
+          diamondsMonth: niiBase.diamonds,
+          monthLiveMinutes: 0,
+          monthLiveDays: 0,
+          lastLiveEndTs: null,
+          offlineText: '',
+        },
+      ],
+    };
     const recLag0 = reconcileDatasetWithRealtime(
-      novSameDay,
-      indexRealtimeRecords(snapEvening29, 15 * 60_000, now29.getTime()).byId,
-      { nowDate: now29, fetchedAtVn: snapEvening29.fetchedAtVn }
+      novMidDaySync,
+      indexRealtimeRecords(snapMidDayLive, 15 * 60_000, now29.getTime()).byId,
+      { nowDate: now29, fetchedAtVn: snapMidDayLive.fetchedAtVn }
     );
-    const miuLag0 = recLag0.dataset.creators.find((c) => c.id === 'miu6868__')!;
+    const emviLag0 = recLag0.dataset.creators.find((c) => c.id === 'emvixinh99')!;
+    const ubbLag0 = recLag0.dataset.creators.find((c) => c.id === 'ubb3008')!;
+    const niiLag0 = recLag0.dataset.creators.find((c) => c.id === 'nii_yeuuu')!;
     expect(recLag0.meta.lagDays).toBe(0);
-    expect(miuLag0.diamonds).toBe(miuBase.diamonds);
-    expect(miuLag0.validLiveDays).toBe(miuBase.validLiveDays);
+    expect(emviLag0.validLiveDays).toBe(emviBase.validLiveDays + 1); // Caught Backstage's delayed +1d!
+    expect(emviLag0.diamonds).toBe(emviBase.diamonds + 1); // 939 - 938 = +1 (zero double-count!)
+    expect(ubbLag0.validLiveDays).toBe(ubbBase.validLiveDays); // Already +1d in Backstage (zero double-count!)
+    expect(ubbLag0.diamonds).toBe(ubbBase.diamonds + 438); // Caught exact missing +438 KC!
+    expect(niiLag0.validLiveDays).toBe(niiBase.validLiveDays); // Zero double-count!
+    expect(niiLag0.diamonds).toBe(niiBase.diamonds); // Zero double-count!
 
     // 5. Scenario D: Cross-midnight active UTC day (23:00 VN 40p on 29/11 + 00:30 VN 25p on 30/11 = 65p = EXACTLY +1 valid day!)
     const lateNight30 = new Date('2026-11-29T17:30:00Z'); // 00:30 VN on 30/11 (= still 29/11 UTC!)

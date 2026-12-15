@@ -1412,13 +1412,20 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
     reconciledDaysAdded.push(vnNow.dateStr);
   }
   let usedMonthCrossCheck = false;
+  let prevDayBackstageSnap = null;
+  if (lagDays === 0 && dataset.syncSnapshots && typeof dataset.syncSnapshots === "object") {
+    const earlierSnapDates = Object.keys(dataset.syncSnapshots).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k) && k < nowUtcDate && k.startsWith(dataset.month)).sort();
+    if (earlierSnapDates.length > 0) {
+      prevDayBackstageSnap = dataset.syncSnapshots[earlierSnapDates[earlierSnapDates.length - 1]] || null;
+    }
+  }
   const adjustedCreators = dataset.creators.map((c) => {
     const cid = normalizeIdolHandle(c.id);
     const rec = realtimeById.get(cid);
     if (!rec) return c;
     const todayEntry = todayLedgerMap[cid];
-    const preOverlapMins = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
-    const preOverlapDias = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
+    const preOverlapMins = lagDays <= 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
+    const preOverlapDias = lagDays <= 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
     let activeDayBaseMins = 0;
     let activeDayBaseDias = 0;
     if (activeUtcPrevVnDate) {
@@ -1465,6 +1472,18 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
         extraDias += pastNetDias;
         if (pastNetMins >= 60 || pastEntry.completedValidDay) extraValidDays += 1;
       }
+    } else if (prevDayBackstageSnap) {
+      const prevRec = prevDayBackstageSnap[cid] || prevDayBackstageSnap[c.id] || Object.entries(prevDayBackstageSnap).find(([k]) => normalizeIdolHandle(k) === cid)?.[1];
+      if (prevRec) {
+        const bsAlreadyDias = Math.max(0, c.diamonds - prevRec.diamonds);
+        const bsAlreadyMins = Math.max(0, Math.round((c.liveHours - prevRec.liveHours) * 60));
+        const bsAlreadyDays = Math.max(0, c.validLiveDays - prevRec.validLiveDays);
+        extraDias += Math.max(0, netTodayDias - bsAlreadyDias);
+        extraMins += Math.max(0, netTodayMins - bsAlreadyMins);
+        if (doneToday && bsAlreadyDays === 0) {
+          extraValidDays += 1;
+        }
+      }
     }
     let nextDiamonds = c.diamonds + extraDias;
     let nextHours = Number((c.liveHours + extraMins / 60).toFixed(4));
@@ -1472,6 +1491,7 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
     const hasSameMonth8080Baseline = Boolean(
       rec.backstageBaselineDate && rec.backstageBaselineDate.startsWith(dataset.month)
     );
+    const maxPlausibleMonthDays = Math.min(dataset.daysInMonth, Math.max(dataset.currentDay, vnNow.dayOfMonth));
     if (hasSameMonth8080Baseline) {
       if (rec.diamondsMonth > nextDiamonds) {
         nextDiamonds = rec.diamondsMonth;
@@ -1481,7 +1501,7 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
         nextHours = Number((rec.monthLiveMinutes / 60).toFixed(4));
         usedMonthCrossCheck = true;
       }
-      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= dataset.daysInMonth) {
+      if (rec.monthLiveDays > nextValidDays && rec.monthLiveDays <= maxPlausibleMonthDays) {
         nextValidDays = rec.monthLiveDays;
         usedMonthCrossCheck = true;
       }
@@ -1499,12 +1519,12 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
   const liveClock = options?.fetchedAtVn || `${vnNow.timeStr} ${vnNow.displayDate}`;
   let summaryLine;
   if (lagDays === 0) {
-    summaryLine = `\u0110\u1ED1i chi\u1EBFu chu\u1EA9n: Backstage \u0111\xE3 c\u1EADp nh\u1EADt h\xF4m nay (${cutoff.label}) + Realtime 8080 l\xFAc ${liveClock} (0% c\u1ED9ng tr\xF9ng)`;
+    summaryLine = prevDayBackstageSnap ? `\u0110\u1ED1i chi\u1EBFu b\xF9 tr\u1EC5 th\u1EDDi gian th\u1EF1c: Backstage ${cutoff.label} + b\xF9 ph\u1EA7n ch\xEAnh ch\u01B0a c\u1EADp nh\u1EADt t\u1EEB 8080 l\xFAc ${liveClock}` : `\u0110\u1ED1i chi\u1EBFu chu\u1EA9n: Backstage ${cutoff.label} + ki\u1EC3m ch\xE9o Realtime 8080 l\xFAc ${liveClock}`;
   } else if (lagDays === 1) {
-    summaryLine = `\u0110\u1ED1i chi\u1EBFu chu\u1EA9n: Backstage ch\u1ED1t ${cutoff.label} + Realtime 8080 h\xF4m nay l\xFAc ${liveClock}`;
+    summaryLine = `\u0110\u1ED1i chi\u1EBFu b\xF9 tr\u1EC5 1 ng\xE0y: Backstage ch\u1ED1t ${cutoff.label} + Realtime 8080 h\xF4m nay l\xFAc ${liveClock}`;
   } else {
     const shortDays = reconciledDaysAdded.map((d) => d.slice(5).split("-").reverse().join("/")).join(", ");
-    summaryLine = `\u0110\u1ED1i chi\u1EBFu b\xF9 tr\u1EC5 ${lagDays} ng\xE0y: Backstage m\u1EDBi ch\u1ED1t ${cutoff.label} \u2192 \u0111\xE3 t\u1EF1 b\xF9 ${shortDays || "d\u1EEF li\u1EC7u m\u1EDBi"}${usedMonthCrossCheck ? " + l\u0169y k\u1EBF th\xE1ng 8080" : ""} l\xFAc ${liveClock}`;
+    summaryLine = `\u0110\u1ED1i chi\u1EBFu b\xF9 tr\u1EC5 ${lagDays} ng\xE0y: Backstage m\u1EDBi ch\u1ED1t ${cutoff.label} \u2192 t\u1EF1 b\xF9 ${shortDays || "d\u1EEF li\u1EC7u m\u1EDBi"}${usedMonthCrossCheck ? " + l\u0169y k\u1EBF th\xE1ng 8080" : ""} l\xFAc ${liveClock}`;
   }
   return {
     dataset: {
@@ -1676,9 +1696,10 @@ function buildPrimeTimeRealtimeCheckMessage(params) {
     }
     const goalParts = [];
     let score = 0;
-    if (ev.nextActivityLevel !== null && ev.daysToNextActivity <= Math.max(remainingDays, 1)) {
+    if (ev.nextActivityLevel !== null && (ev.daysToNextActivity > 0 || ev.hoursToNextActivity > 0) && ev.daysToNextActivity <= Math.max(remainingDays, 1)) {
       const extraHours = ev.hoursToNextActivity > 0 ? ` & +${formatHoursCeil(ev.hoursToNextActivity)}` : "";
-      goalParts.push(`thi\u1EBFu +${ev.daysToNextActivity}d${extraHours} l\xEAn C\u1EA5p ${ev.nextActivityLevel}`);
+      const dayPart = ev.daysToNextActivity > 0 ? `thi\u1EBFu +${ev.daysToNextActivity}d${extraHours}` : `thi\u1EBFu +${formatHoursCeil(ev.hoursToNextActivity)}`;
+      goalParts.push(`${dayPart} l\xEAn C\u1EA5p ${ev.nextActivityLevel}`);
       score += ev.daysToNextActivity <= 2 ? 100 : 60;
     }
     if ((ev.creator.starMaintainEligible || ev.creator.starBreakthroughEligible) && ev.creator.starDays < 20) {
@@ -2678,7 +2699,9 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
       leveledUp ? `@${creatorId} (\u{1F389} l\xEAn C\u1EA5p ${ev.activityLevel}!)` : `@${creatorId}`
     );
   };
-  const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).filter((ev) => {
+  const hourNeedList = summary.creatorEvaluations.filter(
+    (ev) => ev.nextActivityLevel !== null && (ev.daysToNextActivity > 0 || ev.hoursToNextActivity > 0) && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)
+  ).filter((ev) => {
     if (!rtIndex.fresh) return true;
     const cid = normalizeIdolHandle(ev.creator.id);
     const net = reconciled?.netTodayById.get(cid);
