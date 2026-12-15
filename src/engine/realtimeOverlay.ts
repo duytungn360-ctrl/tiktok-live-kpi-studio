@@ -340,37 +340,73 @@ export function reconcileDatasetWithRealtime(
     };
   }
 
-  // Identify missing historical ledger dates strictly between cutoffUtcDate and today (exclusive of today, which comes live from rec)
-  const missingPastLedgerDates: string[] = [];
-  if (lagDays >= 2 && cutoff.cutoffUtcDate) {
+  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
+  const todayLedgerMap = ledger[vnNow.dateStr] || {};
+
+  // Collect historical ledger dates strictly after Backstage cutoff and before VN today:
+  // - Strictly earlier completed days (< nowUtcDate): each adds its own independent valid day.
+  // - If currently 00:00–06:59 VN (!isAfterTikTokUtcRollover), ledger[nowUtcDate] is the daytime half
+  //   of the SAME active TikTok UTC day as live rec (00:00–06:59 VN) -> merged into ONE single active UTC day!
+  const completedPastLedgerDates: string[] = [];
+  let activeUtcPrevVnDate: string | null = null;
+  if (lagDays >= 1 && cutoff.cutoffUtcDate) {
     for (const d of Object.keys(ledger).sort()) {
-      if (d > cutoff.cutoffUtcDate && d < vnNow.dateStr && d.startsWith(dataset.month)) {
-        missingPastLedgerDates.push(d);
+      if (d <= cutoff.cutoffUtcDate || d >= vnNow.dateStr || !d.startsWith(dataset.month)) {
+        continue;
+      }
+      if (!isAfterTikTokUtcRollover && d === nowUtcDate) {
+        activeUtcPrevVnDate = d;
+      } else {
+        completedPastLedgerDates.push(d);
       }
     }
   }
 
-  const reconciledDaysAdded: string[] = [...missingPastLedgerDates];
-  if (lagDays >= 1) reconciledDaysAdded.push(vnNow.dateStr);
+  const reconciledDaysAdded: string[] = [...completedPastLedgerDates];
+  if (activeUtcPrevVnDate && !reconciledDaysAdded.includes(activeUtcPrevVnDate)) {
+    reconciledDaysAdded.push(activeUtcPrevVnDate);
+  }
+  if (lagDays >= 1 && !reconciledDaysAdded.includes(vnNow.dateStr)) {
+    reconciledDaysAdded.push(vnNow.dateStr);
+  }
   let usedMonthCrossCheck = false;
-
-  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
-  const todayLedgerMap = ledger[vnNow.dateStr] || {};
 
   const adjustedCreators = dataset.creators.map((c) => {
     const cid = normalizeIdolHandle(c.id);
     const rec = realtimeById.get(cid);
     if (!rec) return c;
 
-    // 1. Compute net today activity (subtracting 00:00-06:59 pre-cutoff overlap when >= 07:00 VN & Backstage already closed yesterday)
+    // 1. Compute net active TikTok UTC day activity:
+    //    - Daytime/evening (07:00–23:59 VN): subtract 00:00–06:59 pre-cutoff overlap already inside Backstage 07:45!
+    //    - Late night (00:00–06:59 VN): merge yesterday VN's post-07:00 ledger + tonight's 00:00–06:59 live into ONE active UTC day!
     const todayEntry = todayLedgerMap[cid];
     const preOverlapMins =
-      lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
+      lagDays === 1 && isAfterTikTokUtcRollover
+        ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0)
+        : 0;
     const preOverlapDias =
-      lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
+      lagDays === 1 && isAfterTikTokUtcRollover
+        ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0)
+        : 0;
 
-    const netTodayMins = Math.max(0, rec.todayLiveMinutes - preOverlapMins);
-    const netTodayDias = Math.max(0, rec.diamondsToday - preOverlapDias);
+    let activeDayBaseMins = 0;
+    let activeDayBaseDias = 0;
+    if (activeUtcPrevVnDate) {
+      const prevHalf = ledger[activeUtcPrevVnDate]?.[cid];
+      if (prevHalf) {
+        activeDayBaseMins = Math.max(
+          0,
+          prevHalf.maxTodayMinutes - (prevHalf.preUtcCutoffMinutes ?? 0)
+        );
+        activeDayBaseDias = Math.max(
+          0,
+          prevHalf.maxTodayDiamonds - (prevHalf.preUtcCutoffDiamonds ?? 0)
+        );
+      }
+    }
+
+    const netTodayMins = activeDayBaseMins + Math.max(0, rec.todayLiveMinutes - preOverlapMins);
+    const netTodayDias = activeDayBaseDias + Math.max(0, rec.diamondsToday - preOverlapDias);
     const doneToday = netTodayMins >= 60;
 
     netTodayById.set(cid, {
@@ -386,13 +422,13 @@ export function reconcileDatasetWithRealtime(
     let extraValidDays = 0;
 
     if (lagDays >= 1) {
-      // Add live today's net post-cutoff activity
+      // Active TikTok UTC day (contributes at most +1 valid day even when spanning 23:00 + 00:30!)
       extraMins += netTodayMins;
       extraDias += netTodayDias;
       if (doneToday) extraValidDays += 1;
 
-      // If Backstage lagged >= 2 days, also add missed intermediate days from rolling ledger!
-      for (const pastDate of missingPastLedgerDates) {
+      // Strictly earlier missed completed UTC days (when Backstage lagged >= 2 days)
+      for (const pastDate of completedPastLedgerDates) {
         const pastEntry = ledger[pastDate]?.[cid];
         if (!pastEntry) continue;
         const pastNetMins = Math.max(
@@ -578,14 +614,16 @@ export function evaluateRealtimeEventAlerts(params: {
     }
 
     // 1. Alert A — Short-LIVE Drop Rescue (20..59 net mins today, offline >= graceSeconds & <= 2 hours)
+    // Require valid lastLiveEndTs so stale/unknown-end sessions never trigger a false "vừa tắt LIVE" alert!
     if (
       config.alertShortLiveDrop &&
       !rec.isLive &&
+      rec.lastLiveEndTs !== null &&
       effectiveTodayMins >= Math.max(10, config.shortLiveMinMinutes) &&
       effectiveTodayMins < 60 &&
       !alertedShortSet.has(key)
     ) {
-      const endedAgoSec = rec.lastLiveEndTs ? nowSec - rec.lastLiveEndTs : config.shortLiveGraceSeconds + 1;
+      const endedAgoSec = nowSec - rec.lastLiveEndTs;
       const withinRescueWindow =
         endedAgoSec >= Math.max(60, config.shortLiveGraceSeconds) && endedAgoSec <= 2 * 3600;
 

@@ -433,5 +433,68 @@ describe('Realtime Idol Overlay Engine (KPI Studio × TikTok Idol Web Port 8080)
     expect(recLag0.meta.lagDays).toBe(0);
     expect(miuLag0.diamonds).toBe(miuBase.diamonds);
     expect(miuLag0.validLiveDays).toBe(miuBase.validLiveDays);
+
+    // 5. Scenario D: Cross-midnight active UTC day (23:00 VN 40p on 29/11 + 00:30 VN 25p on 30/11 = 65p = EXACTLY +1 valid day!)
+    const lateNight30 = new Date('2026-11-29T17:30:00Z'); // 00:30 VN on 30/11 (= still 29/11 UTC!)
+    const ledgerNight29 = {
+      '2026-11-29': {
+        miu6868__: {
+          maxTodayMinutes: 40,
+          maxTodayDiamonds: 1_200,
+          preUtcCutoffMinutes: 0,
+          preUtcCutoffDiamonds: 0,
+          completedValidDay: false,
+          updatedAtIso: '2026-11-29T16:10:00Z',
+        },
+      },
+    };
+    const snapAfterMidnight30: IdolRealtimeFeedSnapshot = {
+      fetchedAtIso: lateNight30.toISOString(),
+      fetchedAtVn: '00:30 30/11/2026',
+      fetchedAtTs: lateNight30.getTime(),
+      sourceUrl: 'http://127.0.0.1:8080',
+      totalFromSource: 1,
+      records: [
+        {
+          ...snap29.records[0],
+          todayLiveMinutes: 25,
+          diamondsToday: 800,
+          backstageBaselineDate: undefined,
+        },
+      ],
+    };
+    const recCrossMidnight = reconcileDatasetWithRealtime(
+      novNormalLag1, // Backstage closed 28/11 UTC
+      indexRealtimeRecords(snapAfterMidnight30, 15 * 60_000, lateNight30.getTime()).byId,
+      { nowDate: lateNight30, dailyLedger: ledgerNight29, fetchedAtVn: snapAfterMidnight30.fetchedAtVn }
+    );
+    const miuCross = recCrossMidnight.dataset.creators.find((c) => c.id === 'miu6868__')!;
+    const netCross = recCrossMidnight.netTodayById.get('miu6868__')!;
+    expect(netCross.netMinutes).toBe(65); // 40p before midnight + 25p after midnight
+    expect(netCross.doneToday).toBe(true);
+    expect(miuCross.validLiveDays).toBe(miuBase.validLiveDays + 1); // EXACTLY +1 valid day, NOT 0 and NOT +2!
+    expect(miuCross.diamonds).toBe(miuBase.diamonds + 2_000); // 1200 + 800
+
+    // 6. Scenario E: Short-LIVE drop alert MUST NOT fire if lastLiveEndTs is null (prevents stale false positives)
+    const snapNullEnd: IdolRealtimeFeedSnapshot = {
+      ...snap29,
+      records: [
+        {
+          ...snap29.records[0],
+          isLive: false,
+          todayLiveMinutes: 42,
+          lastLiveEndTs: null,
+        },
+      ],
+    };
+    const evalNullEnd = evaluateRealtimeEventAlerts({
+      dataset: novNormalLag1,
+      snapshot: snapNullEnd,
+      config: { ...getDefaultIdolWebRealtimeConfig(), enabled: true, alertShortLiveDrop: true },
+      state: getInitialIdolWebRealtimeState(),
+      vnNow: getVnTimeParts(now29),
+      nowMs: now29.getTime(),
+    });
+    expect(evalNullEnd.alerts.filter((a) => a.kind === 'short_live_drop')).toHaveLength(0);
   });
 });

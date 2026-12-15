@@ -831,8 +831,8 @@ async function getFreshRealtimeSnapshotIfEnabled(): Promise<IdolRealtimeFeedSnap
   if (cached && Date.now() - cached.fetchedAtTs <= 2 * 60_000) {
     return cached;
   }
-  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg);
-  return fetched.snapshot;
+  const res = await executeRealtimePoll('auto', { dispatchAlerts: false });
+  return res.snapshot;
 }
 
 async function dispatchZaloReport(
@@ -1635,6 +1635,10 @@ async function runChromeSchedulerTick() {
 }
 
 let realtimeSchedulerBusy = false;
+let lastRealtimeZaloFailTs = 0;
+let primeTimeAttemptDate = '';
+let primeTimeFailCountToday = 0;
+let lastPrimeTimeAttemptTs = 0;
 
 async function executeRealtimePoll(
   trigger: 'auto' | 'manual',
@@ -1702,9 +1706,11 @@ async function executeRealtimePoll(
 
   let alertsSent = 0;
   const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
+  const zaloBackoffReady = Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000;
   if (
     options?.dispatchAlerts &&
     !inQuiet &&
+    zaloBackoffReady &&
     zCfg.targetGroupId.trim() &&
     evaluated.alerts.length > 0
   ) {
@@ -1716,6 +1722,8 @@ async function executeRealtimePoll(
         alertsSent += 1;
         if (alert.kind === 'short_live_drop') shortSet.add(alert.dedupKey);
         if (alert.kind === 'near_tier_live') nearSet.add(alert.dedupKey);
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
       }
       rtState.alertHistory.unshift({
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1726,6 +1734,7 @@ async function executeRealtimePoll(
         ok: sendRes.ok,
         statusMessage: sendRes.statusMessage,
       });
+      if (!sendRes.ok) break;
       await new Promise((r) => setTimeout(r, 1000));
     }
     rtState.alertedShortLiveIds = Array.from(shortSet);
@@ -1759,23 +1768,44 @@ async function runRealtimeSchedulerTick() {
     const zCfg = loadZaloConfig();
     const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
 
-    // 1. Periodic lightweight ETag-304 poll during active hours
-    const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1000;
-    if (!inQuiet && Date.now() - (rtState.lastFetchTs || 0) >= intervalMs) {
-      await executeRealtimePoll('auto', { dispatchAlerts: true });
+    // 1. Periodic lightweight ETag-304 poll:
+    //    - Active hours: every pollIntervalSeconds (default 2m) with real-time alerts enabled.
+    //    - Quiet hours (00:30–07:00 VN): SILENT read-only ledger poll every 10m (and guaranteed at 06:53–06:59 VN)
+    //      with dispatchAlerts=false so late-night 00:00–06:59 overlap is ALWAYS captured with ZERO night Zalo spam!
+    const elapsedMs = Date.now() - (rtState.lastFetchTs || 0);
+    if (!inQuiet) {
+      const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1000;
+      if (elapsedMs >= intervalMs) {
+        await executeRealtimePoll('auto', { dispatchAlerts: true });
+      }
+    } else {
+      const isPreUtcBoundaryWindow =
+        vnNow.minutesSinceMidnight >= 6 * 60 + 53 && vnNow.minutesSinceMidnight < 7 * 60;
+      const silentIntervalMs = isPreUtcBoundaryWindow ? 2 * 60_000 : 10 * 60_000;
+      if (elapsedMs >= silentIntervalMs) {
+        await executeRealtimePoll('auto', { dispatchAlerts: false });
+      }
     }
 
-    // 2. Daily Prime-Time Realtime Check (default 21:30 VN — 45-min window, once per day)
+    // 2. Daily Prime-Time Realtime Check (default 21:30 VN — 45-min window, max 3 retries with 3-min backoff!)
+    if (primeTimeAttemptDate !== vnNow.dateStr) {
+      primeTimeAttemptDate = vnNow.dateStr;
+      primeTimeFailCountToday = 0;
+    }
     const freshState = loadRealtimeState();
     if (
       rtCfg.primeTimeCheckEnabled &&
       zCfg.targetGroupId.trim() &&
-      freshState.lastPrimeTimeCheckDate !== vnNow.dateStr
+      freshState.lastPrimeTimeCheckDate !== vnNow.dateStr &&
+      primeTimeFailCountToday < 3
     ) {
       const targetMin = parseTimeToMinutes(rtCfg.primeTimeCheckTime || '21:30');
       const inPrimeWindow =
         vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 45;
-      if (inPrimeWindow) {
+      const primeCooldownReady =
+        primeTimeFailCountToday === 0 || Date.now() - lastPrimeTimeAttemptTs >= 3 * 60_000;
+      if (inPrimeWindow && primeCooldownReady) {
+        lastPrimeTimeAttemptTs = Date.now();
         const pollRes = await executeRealtimePoll('auto', {
           forceFresh: true,
           dispatchAlerts: false,
@@ -1801,13 +1831,21 @@ async function runRealtimeSchedulerTick() {
             });
             if (sendRes.ok) {
               latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+              primeTimeFailCountToday = 0;
               console.log(`[REALTIME 8080] ⏰ Đã gửi Điểm danh giờ vàng ${rtCfg.primeTimeCheckTime} vào Zalo!`);
+            } else {
+              primeTimeFailCountToday += 1;
+              console.warn(
+                `[REALTIME 8080] ⚠️ Điểm danh giờ vàng lần ${primeTimeFailCountToday}/3 thất bại: ${sendRes.statusMessage}`
+              );
             }
             saveRealtimeState(latestState);
           } else {
             latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
             saveRealtimeState(latestState);
           }
+        } else {
+          primeTimeFailCountToday += 1;
         }
       }
     }

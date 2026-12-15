@@ -930,6 +930,13 @@ export function buildEveningLiveReminderMessage(
   realtimeDailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>
 ): string {
   const rtIndex = indexRealtimeRecords(realtimeSnapshot, 15 * 60_000, nowDate.getTime());
+  const baseSummary = rtIndex.fresh ? evaluateMonth(dataset) : null;
+  const baseEvalById = new Map<string, ReturnType<typeof evaluateMonth>['creatorEvaluations'][number]>();
+  if (baseSummary) {
+    for (const ev of baseSummary.creatorEvaluations) {
+      baseEvalById.set(normalizeIdolHandle(ev.creator.id), ev);
+    }
+  }
   const reconciled = rtIndex.fresh
     ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
         nowDate,
@@ -942,6 +949,11 @@ export function buildEveningLiveReminderMessage(
   const remainingDays = getRemainingDaysUtc(effectiveDataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
   const roadmaps = buildAgencyBonusRoadmaps(effectiveDataset, summary, nowDate);
+  const baseRoadmaps = baseSummary ? buildAgencyBonusRoadmaps(dataset, baseSummary, nowDate) : null;
+  const baseTaskDailyById = new Map<string, number>();
+  for (const bt of baseRoadmaps?.milestone1Safe?.tasks ?? []) {
+    baseTaskDailyById.set(normalizeIdolHandle(bt.creatorId), bt.dailyDiamonds);
+  }
 
   const lines: string[] = [];
   // NEVER start with '#' (safe for shared zalo-gateway selfListen!)
@@ -990,22 +1002,47 @@ export function buildEveningLiveReminderMessage(
         .trim()
         .replace(/\s*\([^)]*\)/g, '')
         .replace(/\$[\d.,]+/g, '');
-      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(t.creatorId)) : undefined;
-      const rtSuffix = rt
-        ? rt.isLive
-          ? ` [🔴 Đang LIVE ${formatMinutesShort(rt.liveDurationMinutes)}${rt.diamondsToday > 0 ? ` · đã +${formatDiamonds(rt.diamondsToday)} KC` : ''}]`
-          : rt.diamondsToday > 0
-          ? ` [hôm nay đã +${formatDiamonds(rt.diamondsToday)} KC]`
-          : ''
+      const cid = normalizeIdolHandle(t.creatorId);
+      const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : undefined;
+      const net = reconciled?.netTodayById.get(cid);
+      const netTodayKc = net ? net.netDiamonds : rt?.diamondsToday ?? 0;
+      const liveBadge = rt?.isLive
+        ? ` [🔴 Đang LIVE ${formatMinutesShort(rt.liveDurationMinutes)}]`
         : '';
-      lines.push(
-        `  ${idx + 1}. @${t.creatorId} → Mục tiêu +${formatDiamonds(t.dailyDiamonds)} KC tối nay (${shortGoal})${rtSuffix}`
-      );
+
+      if (rtIndex.fresh && netTodayKc > 0) {
+        const morningDailyQuota = baseTaskDailyById.get(cid) ?? t.dailyDiamonds;
+        const remainingTonight = Math.max(0, morningDailyQuota - netTodayKc);
+        if (remainingTonight === 0) {
+          lines.push(
+            `  ${idx + 1}. @${t.creatorId} → ✅ Đã vượt chỉ tiêu ngày (+${formatDiamonds(netTodayKc)} KC hôm nay · ${shortGoal})${liveBadge}`
+          );
+        } else {
+          lines.push(
+            `  ${idx + 1}. @${t.creatorId} → Còn +${formatDiamonds(remainingTonight)} KC tối nay (đã +${formatDiamonds(netTodayKc)} KC hôm nay · ${shortGoal})${liveBadge}`
+          );
+        }
+      } else {
+        lines.push(
+          `  ${idx + 1}. @${t.creatorId} → Mục tiêu +${formatDiamonds(t.dailyDiamonds)} KC tối nay (${shortGoal})${liveBadge}`
+        );
+      }
     });
   }
 
   // 2. Idols needing LIVE hours/days to unlock Activity Level Up (ZERO extra diamonds needed!)
   // When Realtime is connected: automatically skip idols who already completed >= 60 net mins today!
+  const doneTodayLabels: string[] = [];
+  const markDoneToday = (creatorId: string, ev: (typeof summary.creatorEvaluations)[number]) => {
+    if (doneTodaySkippedIds.includes(creatorId)) return;
+    doneTodaySkippedIds.push(creatorId);
+    const baseEv = baseEvalById.get(normalizeIdolHandle(creatorId));
+    const leveledUp = baseEv && ev.activityLevel > baseEv.activityLevel;
+    doneTodayLabels.push(
+      leveledUp ? `@${creatorId} (🎉 lên Cấp ${ev.activityLevel}!)` : `@${creatorId}`
+    );
+  };
+
   const hourNeedList = summary.creatorEvaluations
     .filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1_000 || ev.creator.prevMonthDiamonds >= 20_000))
     .filter((ev) => {
@@ -1015,7 +1052,7 @@ export function buildEveningLiveReminderMessage(
       const rt = rtIndex.byId.get(cid);
       const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
       if (effectiveMins >= 60) {
-        doneTodaySkippedIds.push(ev.creator.id);
+        markDoneToday(ev.creator.id, ev);
         return false;
       }
       return true;
@@ -1043,21 +1080,24 @@ export function buildEveningLiveReminderMessage(
       const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : undefined;
       const net = reconciled?.netTodayById.get(cid);
       const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
-      let rtTag = '';
-      if (rt) {
-        if (rt.isLive) {
-          const left = Math.max(0, 60 - effectiveMins);
-          rtTag =
-            left > 0
-              ? ` · 🔴 Đang LIVE ${effectiveMins}p (giữ thêm +${left}p chốt ngày)`
-              : ` · 🔴 Đang LIVE (${formatMinutesShort(effectiveMins)})`;
-        } else if (effectiveMins > 0 && effectiveMins < 60) {
-          rtTag = ` · ⚠️ Đã live ${effectiveMins}p (chỉ cần thêm +${60 - effectiveMins}p!)`;
-        }
+      if (rt && rt.isLive) {
+        const left = Math.max(0, 60 - effectiveMins);
+        const liveStr =
+          left > 0
+            ? `🔴 Đang LIVE ${effectiveMins}p — giữ thêm +${left}p chốt ngày`
+            : `🔴 Đang LIVE (${formatMinutesShort(effectiveMins)})`;
+        lines.push(
+          `  ▸ @${ev.creator.id}: ${liveStr} (còn thiếu ${totalStr} → lên Cấp ${ev.nextActivityLevel})`
+        );
+      } else if (rt && effectiveMins > 0 && effectiveMins < 60) {
+        lines.push(
+          `  ▸ @${ev.creator.id}: ⚠️ Cần thêm +${60 - effectiveMins}p hôm nay (đã ${effectiveMins}/60p · còn thiếu ${totalStr} → lên Cấp ${ev.nextActivityLevel})`
+        );
+      } else {
+        lines.push(
+          `  ▸ @${ev.creator.id}: ${rec.label} (còn thiếu ${totalStr} → lên Cấp ${ev.nextActivityLevel})`
+        );
       }
-      lines.push(
-        `  ▸ @${ev.creator.id}: ${rec.label} (còn thiếu ${totalStr} → lên Cấp ${ev.nextActivityLevel})${rtTag}`
-      );
     });
   }
 
@@ -1074,7 +1114,7 @@ export function buildEveningLiveReminderMessage(
       const rt = rtIndex.byId.get(cid);
       const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
       if (effectiveMins >= 60) {
-        if (!doneTodaySkippedIds.includes(ev.creator.id)) doneTodaySkippedIds.push(ev.creator.id);
+        markDoneToday(ev.creator.id, ev);
         return false;
       }
     }
@@ -1099,10 +1139,10 @@ export function buildEveningLiveReminderMessage(
     });
   }
 
-  if (rtIndex.fresh && doneTodaySkippedIds.length > 0) {
+  if (rtIndex.fresh && doneTodayLabels.length > 0) {
     lines.push('');
     lines.push(
-      `✅ ĐÃ CHỐT ≥ 60p HÔM NAY (tự ẩn khỏi danh sách nhắc): ${doneTodaySkippedIds.slice(0, 8).map((id) => `@${id}`).join(', ')}${doneTodaySkippedIds.length > 8 ? ` (+${doneTodaySkippedIds.length - 8})` : ''}`
+      `✅ ĐÃ CHỐT ≥ 60p HÔM NAY (tự ẩn khỏi danh sách nhắc): ${doneTodayLabels.slice(0, 8).join(', ')}${doneTodayLabels.length > 8 ? ` (+${doneTodayLabels.length - 8})` : ''}`
     );
   }
 

@@ -1388,19 +1388,30 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
       netTodayById
     };
   }
-  const missingPastLedgerDates = [];
-  if (lagDays >= 2 && cutoff.cutoffUtcDate) {
+  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
+  const todayLedgerMap = ledger[vnNow.dateStr] || {};
+  const completedPastLedgerDates = [];
+  let activeUtcPrevVnDate = null;
+  if (lagDays >= 1 && cutoff.cutoffUtcDate) {
     for (const d of Object.keys(ledger).sort()) {
-      if (d > cutoff.cutoffUtcDate && d < vnNow.dateStr && d.startsWith(dataset.month)) {
-        missingPastLedgerDates.push(d);
+      if (d <= cutoff.cutoffUtcDate || d >= vnNow.dateStr || !d.startsWith(dataset.month)) {
+        continue;
+      }
+      if (!isAfterTikTokUtcRollover && d === nowUtcDate) {
+        activeUtcPrevVnDate = d;
+      } else {
+        completedPastLedgerDates.push(d);
       }
     }
   }
-  const reconciledDaysAdded = [...missingPastLedgerDates];
-  if (lagDays >= 1) reconciledDaysAdded.push(vnNow.dateStr);
+  const reconciledDaysAdded = [...completedPastLedgerDates];
+  if (activeUtcPrevVnDate && !reconciledDaysAdded.includes(activeUtcPrevVnDate)) {
+    reconciledDaysAdded.push(activeUtcPrevVnDate);
+  }
+  if (lagDays >= 1 && !reconciledDaysAdded.includes(vnNow.dateStr)) {
+    reconciledDaysAdded.push(vnNow.dateStr);
+  }
   let usedMonthCrossCheck = false;
-  const isAfterTikTokUtcRollover = vnNow.minutesSinceMidnight >= 7 * 60;
-  const todayLedgerMap = ledger[vnNow.dateStr] || {};
   const adjustedCreators = dataset.creators.map((c) => {
     const cid = normalizeIdolHandle(c.id);
     const rec = realtimeById.get(cid);
@@ -1408,8 +1419,23 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
     const todayEntry = todayLedgerMap[cid];
     const preOverlapMins = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffMinutes ?? 0) : 0;
     const preOverlapDias = lagDays === 1 && isAfterTikTokUtcRollover ? Math.max(0, todayEntry?.preUtcCutoffDiamonds ?? 0) : 0;
-    const netTodayMins = Math.max(0, rec.todayLiveMinutes - preOverlapMins);
-    const netTodayDias = Math.max(0, rec.diamondsToday - preOverlapDias);
+    let activeDayBaseMins = 0;
+    let activeDayBaseDias = 0;
+    if (activeUtcPrevVnDate) {
+      const prevHalf = ledger[activeUtcPrevVnDate]?.[cid];
+      if (prevHalf) {
+        activeDayBaseMins = Math.max(
+          0,
+          prevHalf.maxTodayMinutes - (prevHalf.preUtcCutoffMinutes ?? 0)
+        );
+        activeDayBaseDias = Math.max(
+          0,
+          prevHalf.maxTodayDiamonds - (prevHalf.preUtcCutoffDiamonds ?? 0)
+        );
+      }
+    }
+    const netTodayMins = activeDayBaseMins + Math.max(0, rec.todayLiveMinutes - preOverlapMins);
+    const netTodayDias = activeDayBaseDias + Math.max(0, rec.diamondsToday - preOverlapDias);
     const doneToday = netTodayMins >= 60;
     netTodayById.set(cid, {
       netMinutes: netTodayMins,
@@ -1424,7 +1450,7 @@ function reconcileDatasetWithRealtime(dataset, realtimeById, options) {
       extraMins += netTodayMins;
       extraDias += netTodayDias;
       if (doneToday) extraValidDays += 1;
-      for (const pastDate of missingPastLedgerDates) {
+      for (const pastDate of completedPastLedgerDates) {
         const pastEntry = ledger[pastDate]?.[cid];
         if (!pastEntry) continue;
         const pastNetMins = Math.max(
@@ -1544,8 +1570,8 @@ function evaluateRealtimeEventAlerts(params) {
     if (!rec.isLive && effectiveTodayMins >= config.shortLiveMinMinutes && effectiveTodayMins < 60) {
       shortLiveRiskCount += 1;
     }
-    if (config.alertShortLiveDrop && !rec.isLive && effectiveTodayMins >= Math.max(10, config.shortLiveMinMinutes) && effectiveTodayMins < 60 && !alertedShortSet.has(key)) {
-      const endedAgoSec = rec.lastLiveEndTs ? nowSec - rec.lastLiveEndTs : config.shortLiveGraceSeconds + 1;
+    if (config.alertShortLiveDrop && !rec.isLive && rec.lastLiveEndTs !== null && effectiveTodayMins >= Math.max(10, config.shortLiveMinMinutes) && effectiveTodayMins < 60 && !alertedShortSet.has(key)) {
+      const endedAgoSec = nowSec - rec.lastLiveEndTs;
       const withinRescueWindow = endedAgoSec >= Math.max(60, config.shortLiveGraceSeconds) && endedAgoSec <= 2 * 3600;
       const hasKpiStake = adjEv.nextActivityLevel !== null || adjEv.creator.starMaintainEligible || adjEv.creator.starBreakthroughEligible || adjEv.creator.diamonds >= 500 || adjEv.creator.prevMonthDiamonds >= 5e3;
       if (withinRescueWindow && hasKpiStake) {
@@ -2566,6 +2592,13 @@ function buildMonthlyWrapMessage(dataset, prevDataset, config, vnNow) {
 }
 function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realtimeSnapshot, realtimeDailyLedger) {
   const rtIndex = indexRealtimeRecords(realtimeSnapshot, 15 * 6e4, nowDate.getTime());
+  const baseSummary = rtIndex.fresh ? evaluateMonth(dataset) : null;
+  const baseEvalById = /* @__PURE__ */ new Map();
+  if (baseSummary) {
+    for (const ev of baseSummary.creatorEvaluations) {
+      baseEvalById.set(normalizeIdolHandle(ev.creator.id), ev);
+    }
+  }
   const reconciled = rtIndex.fresh ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
     nowDate,
     dailyLedger: realtimeDailyLedger,
@@ -2576,6 +2609,11 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
   const remainingDays = getRemainingDaysUtc(effectiveDataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
   const roadmaps = buildAgencyBonusRoadmaps(effectiveDataset, summary, nowDate);
+  const baseRoadmaps = baseSummary ? buildAgencyBonusRoadmaps(dataset, baseSummary, nowDate) : null;
+  const baseTaskDailyById = /* @__PURE__ */ new Map();
+  for (const bt of baseRoadmaps?.milestone1Safe?.tasks ?? []) {
+    baseTaskDailyById.set(normalizeIdolHandle(bt.creatorId), bt.dailyDiamonds);
+  }
   const lines = [];
   lines.push(
     rtIndex.fresh ? `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY (\u26A1 REALTIME)` : `\u{1F4FA} NH\u1EAEC IDOL C\u1EA6N L\xCAN LIVE T\u1ED0I NAY`
@@ -2606,13 +2644,40 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     lines.push(`\u{1F525} 1. IDOL C\u1EA6N L\xCAN S\xD3NG PK CH\u1ED0T B\u1EACC T\u1ED0I NAY:`);
     pkTasks.slice(0, 3).forEach((t, idx) => {
       const shortGoal = t.reason.split("+")[0].trim().replace(/\s*\([^)]*\)/g, "").replace(/\$[\d.,]+/g, "");
-      const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(t.creatorId)) : void 0;
-      const rtSuffix = rt ? rt.isLive ? ` [\u{1F534} \u0110ang LIVE ${formatMinutesShort(rt.liveDurationMinutes)}${rt.diamondsToday > 0 ? ` \xB7 \u0111\xE3 +${formatDiamonds(rt.diamondsToday)} KC` : ""}]` : rt.diamondsToday > 0 ? ` [h\xF4m nay \u0111\xE3 +${formatDiamonds(rt.diamondsToday)} KC]` : "" : "";
-      lines.push(
-        `  ${idx + 1}. @${t.creatorId} \u2192 M\u1EE5c ti\xEAu +${formatDiamonds(t.dailyDiamonds)} KC t\u1ED1i nay (${shortGoal})${rtSuffix}`
-      );
+      const cid = normalizeIdolHandle(t.creatorId);
+      const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : void 0;
+      const net = reconciled?.netTodayById.get(cid);
+      const netTodayKc = net ? net.netDiamonds : rt?.diamondsToday ?? 0;
+      const liveBadge = rt?.isLive ? ` [\u{1F534} \u0110ang LIVE ${formatMinutesShort(rt.liveDurationMinutes)}]` : "";
+      if (rtIndex.fresh && netTodayKc > 0) {
+        const morningDailyQuota = baseTaskDailyById.get(cid) ?? t.dailyDiamonds;
+        const remainingTonight = Math.max(0, morningDailyQuota - netTodayKc);
+        if (remainingTonight === 0) {
+          lines.push(
+            `  ${idx + 1}. @${t.creatorId} \u2192 \u2705 \u0110\xE3 v\u01B0\u1EE3t ch\u1EC9 ti\xEAu ng\xE0y (+${formatDiamonds(netTodayKc)} KC h\xF4m nay \xB7 ${shortGoal})${liveBadge}`
+          );
+        } else {
+          lines.push(
+            `  ${idx + 1}. @${t.creatorId} \u2192 C\xF2n +${formatDiamonds(remainingTonight)} KC t\u1ED1i nay (\u0111\xE3 +${formatDiamonds(netTodayKc)} KC h\xF4m nay \xB7 ${shortGoal})${liveBadge}`
+          );
+        }
+      } else {
+        lines.push(
+          `  ${idx + 1}. @${t.creatorId} \u2192 M\u1EE5c ti\xEAu +${formatDiamonds(t.dailyDiamonds)} KC t\u1ED1i nay (${shortGoal})${liveBadge}`
+        );
+      }
     });
   }
+  const doneTodayLabels = [];
+  const markDoneToday = (creatorId, ev) => {
+    if (doneTodaySkippedIds.includes(creatorId)) return;
+    doneTodaySkippedIds.push(creatorId);
+    const baseEv = baseEvalById.get(normalizeIdolHandle(creatorId));
+    const leveledUp = baseEv && ev.activityLevel > baseEv.activityLevel;
+    doneTodayLabels.push(
+      leveledUp ? `@${creatorId} (\u{1F389} l\xEAn C\u1EA5p ${ev.activityLevel}!)` : `@${creatorId}`
+    );
+  };
   const hourNeedList = summary.creatorEvaluations.filter((ev) => ev.nextActivityLevel !== null && (ev.creator.diamonds >= 1e3 || ev.creator.prevMonthDiamonds >= 2e4)).filter((ev) => {
     if (!rtIndex.fresh) return true;
     const cid = normalizeIdolHandle(ev.creator.id);
@@ -2620,7 +2685,7 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
     const rt = rtIndex.byId.get(cid);
     const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
     if (effectiveMins >= 60) {
-      doneTodaySkippedIds.push(ev.creator.id);
+      markDoneToday(ev.creator.id, ev);
       return false;
     }
     return true;
@@ -2641,18 +2706,21 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
       const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : void 0;
       const net = reconciled?.netTodayById.get(cid);
       const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
-      let rtTag = "";
-      if (rt) {
-        if (rt.isLive) {
-          const left = Math.max(0, 60 - effectiveMins);
-          rtTag = left > 0 ? ` \xB7 \u{1F534} \u0110ang LIVE ${effectiveMins}p (gi\u1EEF th\xEAm +${left}p ch\u1ED1t ng\xE0y)` : ` \xB7 \u{1F534} \u0110ang LIVE (${formatMinutesShort(effectiveMins)})`;
-        } else if (effectiveMins > 0 && effectiveMins < 60) {
-          rtTag = ` \xB7 \u26A0\uFE0F \u0110\xE3 live ${effectiveMins}p (ch\u1EC9 c\u1EA7n th\xEAm +${60 - effectiveMins}p!)`;
-        }
+      if (rt && rt.isLive) {
+        const left = Math.max(0, 60 - effectiveMins);
+        const liveStr = left > 0 ? `\u{1F534} \u0110ang LIVE ${effectiveMins}p \u2014 gi\u1EEF th\xEAm +${left}p ch\u1ED1t ng\xE0y` : `\u{1F534} \u0110ang LIVE (${formatMinutesShort(effectiveMins)})`;
+        lines.push(
+          `  \u25B8 @${ev.creator.id}: ${liveStr} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})`
+        );
+      } else if (rt && effectiveMins > 0 && effectiveMins < 60) {
+        lines.push(
+          `  \u25B8 @${ev.creator.id}: \u26A0\uFE0F C\u1EA7n th\xEAm +${60 - effectiveMins}p h\xF4m nay (\u0111\xE3 ${effectiveMins}/60p \xB7 c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})`
+        );
+      } else {
+        lines.push(
+          `  \u25B8 @${ev.creator.id}: ${rec.label} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})`
+        );
       }
-      lines.push(
-        `  \u25B8 @${ev.creator.id}: ${rec.label} (c\xF2n thi\u1EBFu ${totalStr} \u2192 l\xEAn C\u1EA5p ${ev.nextActivityLevel})${rtTag}`
-      );
     });
   }
   const starNeedLive = summary.creatorEvaluations.filter((ev) => {
@@ -2664,7 +2732,7 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
       const rt = rtIndex.byId.get(cid);
       const effectiveMins = net ? net.netMinutes : rt?.todayLiveMinutes ?? 0;
       if (effectiveMins >= 60) {
-        if (!doneTodaySkippedIds.includes(ev.creator.id)) doneTodaySkippedIds.push(ev.creator.id);
+        markDoneToday(ev.creator.id, ev);
         return false;
       }
     }
@@ -2684,10 +2752,10 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
       );
     });
   }
-  if (rtIndex.fresh && doneTodaySkippedIds.length > 0) {
+  if (rtIndex.fresh && doneTodayLabels.length > 0) {
     lines.push("");
     lines.push(
-      `\u2705 \u0110\xC3 CH\u1ED0T \u2265 60p H\xD4M NAY (t\u1EF1 \u1EA9n kh\u1ECFi danh s\xE1ch nh\u1EAFc): ${doneTodaySkippedIds.slice(0, 8).map((id) => `@${id}`).join(", ")}${doneTodaySkippedIds.length > 8 ? ` (+${doneTodaySkippedIds.length - 8})` : ""}`
+      `\u2705 \u0110\xC3 CH\u1ED0T \u2265 60p H\xD4M NAY (t\u1EF1 \u1EA9n kh\u1ECFi danh s\xE1ch nh\u1EAFc): ${doneTodayLabels.slice(0, 8).join(", ")}${doneTodayLabels.length > 8 ? ` (+${doneTodayLabels.length - 8})` : ""}`
     );
   }
   if (pkTasks.length === 0 && hourNeedList.length === 0 && starNeedLive.length === 0 && doneTodaySkippedIds.length === 0) {
@@ -6314,8 +6382,8 @@ async function getFreshRealtimeSnapshotIfEnabled() {
   if (cached && Date.now() - cached.fetchedAtTs <= 2 * 6e4) {
     return cached;
   }
-  const fetched = await fetchIdolWebRealtimeSnapshot(rtCfg);
-  return fetched.snapshot;
+  const res = await executeRealtimePoll("auto", { dispatchAlerts: false });
+  return res.snapshot;
 }
 async function dispatchZaloReport(config, trigger, options) {
   const vnNow = getVnTimeParts();
@@ -6958,6 +7026,10 @@ async function runChromeSchedulerTick() {
   }
 }
 var realtimeSchedulerBusy = false;
+var lastRealtimeZaloFailTs = 0;
+var primeTimeAttemptDate = "";
+var primeTimeFailCountToday = 0;
+var lastPrimeTimeAttemptTs = 0;
 async function executeRealtimePoll(trigger, options) {
   const rtCfg = loadRealtimeConfig();
   const rtState = loadRealtimeState();
@@ -7008,7 +7080,8 @@ async function executeRealtimePoll(trigger, options) {
   rtState.lastMessage = `\u0110\xE3 k\u1EBFt n\u1ED1i Realtime (${fetched.snapshot.fetchedAtVn}): ${evaluated.stats.liveNowCount} \u0111ang LIVE \xB7 ${evaluated.stats.doneTodayCount} \u0111\xE3 xong \u2265 60p \xB7 ${evaluated.stats.matchedCreatorsCount}/${dataset.creators.length} Idol kh\u1EDBp.`;
   let alertsSent = 0;
   const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
-  if (options?.dispatchAlerts && !inQuiet && zCfg.targetGroupId.trim() && evaluated.alerts.length > 0) {
+  const zaloBackoffReady = Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4;
+  if (options?.dispatchAlerts && !inQuiet && zaloBackoffReady && zCfg.targetGroupId.trim() && evaluated.alerts.length > 0) {
     const shortSet = new Set(rtState.alertedShortLiveIds);
     const nearSet = new Set(rtState.alertedNearTierKeys);
     for (const alert of evaluated.alerts.slice(0, 3)) {
@@ -7017,6 +7090,8 @@ async function executeRealtimePoll(trigger, options) {
         alertsSent += 1;
         if (alert.kind === "short_live_drop") shortSet.add(alert.dedupKey);
         if (alert.kind === "near_tier_live") nearSet.add(alert.dedupKey);
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
       }
       rtState.alertHistory.unshift({
         id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -7027,6 +7102,7 @@ async function executeRealtimePoll(trigger, options) {
         ok: sendRes.ok,
         statusMessage: sendRes.statusMessage
       });
+      if (!sendRes.ok) break;
       await new Promise((r) => setTimeout(r, 1e3));
     }
     rtState.alertedShortLiveIds = Array.from(shortSet);
@@ -7056,15 +7132,30 @@ async function runRealtimeSchedulerTick() {
     const rtState = loadRealtimeState();
     const zCfg = loadZaloConfig();
     const inQuiet = isWithinQuietHours(vnNow, rtCfg.quietHoursStart, rtCfg.quietHoursEnd);
-    const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1e3;
-    if (!inQuiet && Date.now() - (rtState.lastFetchTs || 0) >= intervalMs) {
-      await executeRealtimePoll("auto", { dispatchAlerts: true });
+    const elapsedMs = Date.now() - (rtState.lastFetchTs || 0);
+    if (!inQuiet) {
+      const intervalMs = Math.max(60, rtCfg.pollIntervalSeconds || 120) * 1e3;
+      if (elapsedMs >= intervalMs) {
+        await executeRealtimePoll("auto", { dispatchAlerts: true });
+      }
+    } else {
+      const isPreUtcBoundaryWindow = vnNow.minutesSinceMidnight >= 6 * 60 + 53 && vnNow.minutesSinceMidnight < 7 * 60;
+      const silentIntervalMs = isPreUtcBoundaryWindow ? 2 * 6e4 : 10 * 6e4;
+      if (elapsedMs >= silentIntervalMs) {
+        await executeRealtimePoll("auto", { dispatchAlerts: false });
+      }
+    }
+    if (primeTimeAttemptDate !== vnNow.dateStr) {
+      primeTimeAttemptDate = vnNow.dateStr;
+      primeTimeFailCountToday = 0;
     }
     const freshState = loadRealtimeState();
-    if (rtCfg.primeTimeCheckEnabled && zCfg.targetGroupId.trim() && freshState.lastPrimeTimeCheckDate !== vnNow.dateStr) {
+    if (rtCfg.primeTimeCheckEnabled && zCfg.targetGroupId.trim() && freshState.lastPrimeTimeCheckDate !== vnNow.dateStr && primeTimeFailCountToday < 3) {
       const targetMin = parseTimeToMinutes(rtCfg.primeTimeCheckTime || "21:30");
       const inPrimeWindow = vnNow.minutesSinceMidnight >= targetMin && vnNow.minutesSinceMidnight < targetMin + 45;
-      if (inPrimeWindow) {
+      const primeCooldownReady = primeTimeFailCountToday === 0 || Date.now() - lastPrimeTimeAttemptTs >= 3 * 6e4;
+      if (inPrimeWindow && primeCooldownReady) {
+        lastPrimeTimeAttemptTs = Date.now();
         const pollRes = await executeRealtimePoll("auto", {
           forceFresh: true,
           dispatchAlerts: false
@@ -7090,13 +7181,21 @@ async function runRealtimeSchedulerTick() {
             });
             if (sendRes.ok) {
               latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
+              primeTimeFailCountToday = 0;
               console.log(`[REALTIME 8080] \u23F0 \u0110\xE3 g\u1EEDi \u0110i\u1EC3m danh gi\u1EDD v\xE0ng ${rtCfg.primeTimeCheckTime} v\xE0o Zalo!`);
+            } else {
+              primeTimeFailCountToday += 1;
+              console.warn(
+                `[REALTIME 8080] \u26A0\uFE0F \u0110i\u1EC3m danh gi\u1EDD v\xE0ng l\u1EA7n ${primeTimeFailCountToday}/3 th\u1EA5t b\u1EA1i: ${sendRes.statusMessage}`
+              );
             }
             saveRealtimeState(latestState);
           } else {
             latestState.lastPrimeTimeCheckDate = vnNow.dateStr;
             saveRealtimeState(latestState);
           }
+        } else {
+          primeTimeFailCountToday += 1;
         }
       }
     }
