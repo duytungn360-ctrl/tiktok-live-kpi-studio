@@ -122,17 +122,20 @@ export function generateActionRecommendations(
       });
     }
 
-    // 2b. Close to Tier Up (4%)!
+    // 2b. Close to Tier Up (4%) — includes BOTH B1 -> B2 (0% -> 4% retroactive!) AND maintained -> nextTier (2.5% -> 4%)!
+    // STRICT Backstage rule: nextTier ONLY earns 4% if nextTier > prevMonthTier (NEVER when still dropped below prevMonthTier!)
+    const candidateNextTier = ev.currentTier + 1;
     if (
       ev.nextTierTargetDiamonds !== null &&
       ev.diamondsToNextTier > 0 &&
-      ev.diamondsToNextTier <= 110_000 &&
-      ev.currentTier >= 2 &&
-      ev.meetsActivityGate
+      candidateNextTier > c.prevMonthTier &&
+      ev.meetsActivityGate &&
+      ((ev.currentTier === 1 && c.diamonds >= 20_000 && ev.diamondsToNextTier <= 60_000) ||
+        (ev.currentTier >= 2 && ev.diamondsToNextTier <= 110_000))
     ) {
       const gap = ev.diamondsToNextTier;
       const targetDiamonds = ev.nextTierTargetDiamonds;
-      const nextTier = ev.currentTier + 1;
+      const nextTier = candidateNextTier;
       const newTierBonus = targetDiamonds * DIAMOND_TO_USD * TIER_UP_RATE;
       const card1Gain = floorCents(newTierBonus - ev.tierBonusExact);
       const extraOther = floorCents(
@@ -151,13 +154,19 @@ export function generateActionRecommendations(
       const totalGain = floorCents(simSummary.totalBonus - summary.totalBonus);
       const domino = Math.max(0, floorCents(totalGain - (card1Gain + extraOther)));
       const dailyReq = remainingDays > 0 ? Math.ceil(gap / remainingDays) : gap;
+      const rateJumpText =
+        ev.tierRate === 0
+          ? 'nhảy hồi tố 0% → 4%'
+          : ev.tierRate < TIER_UP_RATE
+          ? 'nhảy hồi tố 2.5% → 4%'
+          : 'giữ 4% & kéo Quỹ Doanh thu';
 
       recommendations.push({
         id: `tierup-${c.id}`,
         priority: gap <= 45_000 && ev.tierRate < TIER_UP_RATE ? 'critical' : 'high',
         category: 'tier_up',
         creatorId: c.id,
-        title: `Đẩy @${c.id} tăng lên Bậc ${nextTier} (${ev.tierRate < TIER_UP_RATE ? 'nhảy 2.5% -> 4%' : 'giữ 4% & kéo Quỹ Doanh thu'})`,
+        title: `Đẩy @${c.id} tăng lên Bậc ${nextTier} (${rateJumpText})`,
         subtitle: `Hiện ${formatDiamonds(c.diamonds)}/${formatDiamonds(targetDiamonds)} KC (thiếu ${formatDiamonds(gap)} KC). Quỹ Tăng bậc tăng +${formatUsd(card1Gain)}${domino > 0 ? ` + hiệu ứng Domino Quỹ 3 thêm +${formatUsd(domino)}` : ''}!`,
         diamondsNeeded: gap,
         daysNeeded: 0,
@@ -178,7 +187,7 @@ export function generateActionRecommendations(
           `Lên lịch 2 trận PK lớn khung giờ vàng (20:00–23:30) cho @${c.id}, mục tiêu ~${formatDiamonds(dailyReq)} KC/ngày.`,
           `Kết hợp dùng Thẻ bùng nổ / Quảng bá của đại lý để kéo lưu lượng vào phòng LIVE.`,
         ],
-        copyableMessage: `Chào @${c.id} nha! Hiện tại em đạt ${c.diamonds.toLocaleString('vi-VN')} KC, chỉ còn cách mốc Bậc ${nextTier} (${targetDiamonds.toLocaleString('vi-VN')} KC) đúng ${gap.toLocaleString('vi-VN')} KC thôi! Lên mốc này tỷ lệ thưởng tăng bậc vọt lên 4% luôn. Mình chốt lịch PK khung giờ vàng trong ${Math.max(1, remainingDays)} ngày cuối để bứt phá nha!`,
+        copyableMessage: `Chào @${c.id} nha! Hiện tại em đạt ${c.diamonds.toLocaleString('vi-VN')} KC, chỉ còn cách mốc Bậc ${nextTier} (${targetDiamonds.toLocaleString('vi-VN')} KC) đúng ${gap.toLocaleString('vi-VN')} KC thôi! Cố gắng đẩy PK khung giờ vàng trong ${Math.max(1, remainingDays)} ngày cuối để chốt bậc đẹp nha!`,
       });
     }
 

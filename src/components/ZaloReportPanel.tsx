@@ -23,6 +23,7 @@ import { BackstageSyncCard } from './BackstageSyncCard';
 import { ManagementCoachPanel } from './ManagementCoachPanel';
 import { RealtimeIdolCard } from './RealtimeIdolCard';
 import { RecruiterPanel } from './RecruiterPanel';
+import { RevenueAcceleratorPanel } from './RevenueAcceleratorPanel';
 import { WatchdogPanel } from './WatchdogPanel';
 import type {
   MonthDataset,
@@ -449,6 +450,12 @@ export const ZaloReportPanel: React.FC<Props> = ({
 
       {/* Automated Management Coach & Bonus Optimizer (Features ①②③④) */}
       <ManagementCoachPanel serverConnected={serverConnected} />
+
+      {/* Revenue Accelerator: Idol X-Ray, Live Struggle Rescue, Smart PK Pairing & USD-Free Leaderboard */}
+      <RevenueAcceleratorPanel
+        activeDataset={datasets.find((d) => d.month === activeMonth) ?? datasets[datasets.length - 1] ?? null}
+        serverConnected={serverConnected}
+      />
 
       {/* Automated Notifications & Violation Center Watchdog */}
       <WatchdogPanel serverConnected={serverConnected} />

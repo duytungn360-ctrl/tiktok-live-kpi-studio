@@ -1806,7 +1806,18 @@ function getDefaultManagementCoachConfig() {
     personalShortLiveRescue: true,
     personalDailyGoalReminder: true,
     personalReminderTime: "19:30",
-    personalMilestoneCongrats: true
+    personalMilestoneCongrats: true,
+    // Revenue Accelerator Features A/B/D
+    liveStruggleAlertEnabled: true,
+    liveStruggleMinMinutes: 45,
+    liveStruggleMaxKc: 100,
+    liveStruggleMinViewers: 5,
+    primeStageAlertEnabled: true,
+    primeStageTimes: ["20:30", "21:30"],
+    leaderboardEnabled: false,
+    leaderboardGroupId: "",
+    leaderboardGroupName: "",
+    leaderboardTime: "23:30"
   };
 }
 function getInitialManagementCoachState() {
@@ -1819,6 +1830,9 @@ function getInitialManagementCoachState() {
     personalDailyGoalSentToday: [],
     personalMilestoneSentKeys: [],
     knownCreatorMilestones: {},
+    liveStruggleSentToday: [],
+    completedPrimeStageSlotsToday: [],
+    lastLeaderboardSentDate: null,
     history: []
   };
 }
@@ -2000,8 +2014,9 @@ function buildFinalSprintCountdownMessage(params) {
     lines.push(`\u2022 \u{1F3C6} \u0110\xE3 ch\u1EA1m tr\u1EA7n Qu\u1EF9 3 cao nh\u1EA5t (${(curRev.currentRate * 100).toFixed(0)}%)!`);
   }
   const highRoiUps = summary.creatorEvaluations.map((ev) => {
+    if (ev.tierRate >= TIER_UP_RATE) return null;
     const nextTier = Math.max(ev.currentTier + 1, 2);
-    if (nextTier > 5) return null;
+    if (nextTier > 10) return null;
     if (nextTier <= ev.creator.prevMonthTier) return null;
     const targetKc = getMinDiamondsForTier(nextTier);
     const gap = Math.max(0, targetKc - ev.creator.diamonds);
@@ -2009,16 +2024,18 @@ function buildFinalSprintCountdownMessage(params) {
     const newBonus = floorCents(targetKc * DIAMOND_TO_USD * TIER_UP_RATE);
     const gainUsd = Math.max(0, floorCents(newBonus - ev.tierBonus));
     const roi = gainUsd / (gap / 1e3);
-    return { ev, nextTier, gap, gainUsd, roi };
+    const jumpLabel = ev.tierRate === 0 ? "0%\u21924%" : "2.5%\u21924%";
+    const gateNote = ev.meetsActivityGate ? "" : ` [c\u1EA7n \u0111\u1EE7 ${ev.requiredTierDays}d/${formatHoursCeil(ev.requiredTierHours)}]`;
+    return { ev, nextTier, gap, gainUsd, roi, jumpLabel, gateNote };
   }).filter((x) => x !== null).sort((a, b) => b.roi - a.roi).slice(0, 3);
   if (highRoiUps.length > 0) {
     lines.push("");
-    lines.push(`\u{1F680} 2. M\u1ECE V\xC0NG 4% (\u0110\u1EA8Y 1 K\xC8O PK \u0102N \u0110\xD4I QU\u1EF8 1 + QU\u1EF8 3):`);
+    lines.push(`\u{1F680} 2. M\u1ECE V\xC0NG H\u1ED2I T\u1ED0 4% (\u0110\u1EA8Y 1 K\xC8O PK \u0102N \u0110\xD4I QU\u1EF8 1 + QU\u1EF8 3):`);
     highRoiUps.forEach((x, idx) => {
       const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(x.ev.creator.id)) : void 0;
       const liveTag = rt?.isLive ? " [\u{1F534} \u0110ang LIVE]" : "";
       lines.push(
-        `  ${idx + 1}. @${x.ev.creator.id} \u2192 thi\u1EBFu ${formatDiamonds(x.gap)} KC l\xEAn B${x.nextTier} (+${formatUsd(x.gainUsd)} \xB7 ROI ${formatUsd(x.roi)}/1K KC)${liveTag}`
+        `  ${idx + 1}. @${x.ev.creator.id} \u2192 thi\u1EBFu ${formatDiamonds(x.gap)} KC l\xEAn B${x.nextTier} (${x.jumpLabel}, +${formatUsd(x.gainUsd)} \xB7 ROI ${formatUsd(x.roi)}/1K KC)${x.gateNote}${liveTag}`
       );
     });
   }
@@ -2362,18 +2379,32 @@ function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, r
       mult
     );
   }
-  const upgradeFromMaintain = baseSummary.creatorEvaluations.filter(
-    (ev) => ev.tierStatus === "maintained" && ev.meetsActivityGate && ev.nextTierTargetDiamonds !== null && ev.diamondsToNextTier > 0 && ev.diamondsToNextTier <= Math.max(6e4, minAgencyGap)
-  ).sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
+  const upgradeFromMaintain = baseSummary.creatorEvaluations.filter((ev) => {
+    if (!ev.meetsActivityGate || ev.nextTierTargetDiamonds === null || ev.diamondsToNextTier <= 0) {
+      return false;
+    }
+    const nextTier = ev.currentTier + 1;
+    if (nextTier <= ev.creator.prevMonthTier) return false;
+    if (ev.tierStatus === "maintained") {
+      return ev.diamondsToNextTier <= Math.max(6e4, minAgencyGap);
+    }
+    if (ev.tierStatus === "tier1_base" && ev.currentTier === 1 && ev.creator.diamonds >= 25e3) {
+      const dailyNeed = ev.diamondsToNextTier / remainingDays;
+      const realDailyPace = ev.creator.diamonds / elapsedDays;
+      return ev.diamondsToNextTier <= 55e3 && dailyNeed <= Math.max(12e3, realDailyPace * 4.5);
+    }
+    return false;
+  }).sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
   for (const ev of upgradeFromMaintain) {
     if (allocatedDiamonds >= minAgencyGap && ev.diamondsToNextTier > 45e3) continue;
     const mult = (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
+    const jumpDesc = ev.tierRate === 0 ? "0% \u2192 4%" : "2.5% \u2192 4%";
     addCreatorTask(
       ev.creator.id,
       ev.diamondsToNextTier,
       0,
       0,
-      `L\xEAn B\u1EADc ${ev.currentTier + 1} (2.5% \u2192 4%)`,
+      `L\xEAn B\u1EADc ${ev.currentTier + 1} (${jumpDesc})`,
       mult
     );
   }
@@ -4136,6 +4167,435 @@ function buildDailyRecruiterWrapMessage(config, state, vnNow) {
   lines.push(`\u{1F6E1}\uFE0F \u0110\xE3 kh\xF3a b\u1EA3o v\u1EC7 v\xE9 Cao c\u1EA5p \xB7 Kh\xF4ng m\u1EDDi tr\xF9ng`);
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
+}
+
+// src/engine/revenueAccelerator.ts
+function stripUsdStrict2(text) {
+  return text.replace(/\$[\d.,]+/g, "").replace(/\$/g, "").trim();
+}
+function computeAgencyPaceTrend(dataset) {
+  const snaps = dataset.syncSnapshots;
+  if (!snaps) return { earlyDailyAvgKc: null, recentDailyAvgKc: null, paceChangePct: null };
+  const dates = Object.keys(snaps).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d.startsWith(dataset.month)).sort();
+  if (dates.length < 4) {
+    return { earlyDailyAvgKc: null, recentDailyAvgKc: null, paceChangePct: null };
+  }
+  const totals = dates.map((d) => {
+    let sum = 0;
+    for (const rec of Object.values(snaps[d] || {})) {
+      sum += Number(rec.diamonds || 0);
+    }
+    const dayNum = parseInt(d.slice(8, 10), 10) || 1;
+    return { date: d, dayNum, sum };
+  });
+  const latestPoint = totals[totals.length - 1];
+  const recentAnchorIdx = Math.max(0, totals.length - 5);
+  const recentAnchor = totals[recentAnchorIdx];
+  const targetEarlyDay = Math.min(8, Math.max(3, Math.floor(latestPoint.dayNum / 2)));
+  const earlyCandidates = totals.slice(0, Math.max(1, recentAnchorIdx));
+  let earlyPoint = earlyCandidates[0];
+  let bestDist = Math.abs(earlyPoint.dayNum - targetEarlyDay);
+  for (const pt of earlyCandidates) {
+    const dist = Math.abs(pt.dayNum - targetEarlyDay);
+    if (dist < bestDist) {
+      bestDist = dist;
+      earlyPoint = pt;
+    }
+  }
+  const earlyDays = Math.max(1, earlyPoint.dayNum);
+  const earlyDailyAvgKc = Math.round(earlyPoint.sum / earlyDays);
+  const recentDays = Math.max(1, latestPoint.dayNum - recentAnchor.dayNum);
+  const recentDelta = Math.max(0, latestPoint.sum - recentAnchor.sum);
+  const recentDailyAvgKc = Math.round(recentDelta / recentDays);
+  const paceChangePct = earlyDailyAvgKc > 0 ? Math.round((recentDailyAvgKc - earlyDailyAvgKc) / earlyDailyAvgKc * 1e3) / 10 : null;
+  return { earlyDailyAvgKc, recentDailyAvgKc, paceChangePct };
+}
+function computeNextRetroactiveTierJump(ev) {
+  const c = ev.creator;
+  if (c.prevMonthTier >= 2 && ev.currentTier < c.prevMonthTier) {
+    const targetKc = getMinDiamondsForTier(c.prevMonthTier);
+    const gapKc = Math.max(0, targetKc - c.diamonds);
+    const gainUsd = floorCents(targetKc * DIAMOND_TO_USD * TIER_MAINTAIN_RATE);
+    return {
+      label: `Gi\u1EEF B${c.prevMonthTier} (0%\u21922.5%)`,
+      gapKc,
+      gainUsd
+    };
+  }
+  const nextTier = ev.currentTier + 1;
+  if (ev.tierRate < TIER_UP_RATE && nextTier <= 10 && nextTier > c.prevMonthTier) {
+    const targetKc = getMinDiamondsForTier(nextTier);
+    const gapKc = Math.max(0, targetKc - c.diamonds);
+    const newBonus = floorCents(targetKc * DIAMOND_TO_USD * TIER_UP_RATE);
+    const gainUsd = Math.max(0, floorCents(newBonus - ev.tierBonus));
+    const fromRate = ev.tierRate === 0 ? "0%" : "2.5%";
+    return {
+      label: `L\xEAn B${nextTier} (${fromRate}\u21924%)`,
+      gapKc,
+      gainUsd
+    };
+  }
+  return { label: null, gapKc: null, gainUsd: null };
+}
+function buildAgencyXRayReport(params) {
+  const { dataset, snapshot, dailyLedger, coachConfig } = params;
+  const nowDate = params.nowDate ?? /* @__PURE__ */ new Date();
+  const rtIndex = indexRealtimeRecords(snapshot, 20 * 6e4, nowDate.getTime());
+  const reconciled = rtIndex.fresh ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
+    nowDate,
+    dailyLedger,
+    fetchedAtVn: snapshot?.fetchedAtVn
+  }) : null;
+  const effDataset = reconciled ? reconciled.dataset : dataset;
+  const summary = evaluateMonth(effDataset);
+  const remainingDays = Math.max(1, getRemainingDaysUtc(effDataset, nowDate));
+  const elapsedDays = Math.max(1, effDataset.currentDay);
+  const paceFactor = effDataset.daysInMonth / Math.min(elapsedDays, effDataset.daysInMonth);
+  const records = [];
+  const counts = {
+    pillar_slump: 0,
+    pk_goldmine: 0,
+    low_efficiency: 0,
+    churned_from_prev: 0,
+    star_performer: 0,
+    inactive_zero: 0
+  };
+  for (const ev of summary.creatorEvaluations) {
+    const c = ev.creator;
+    const cid = normalizeIdolHandle(c.id);
+    const rt = rtIndex.fresh ? rtIndex.byId.get(cid) : void 0;
+    const pkSharePct = c.diamonds > 0 ? Math.round(c.battleDiamonds / c.diamonds * 100) : 0;
+    const kcPerHour = c.liveHours >= 0.25 ? Math.round(c.diamonds / c.liveHours) : 0;
+    const projectedKc = Math.round(c.diamonds * paceFactor);
+    const retro = computeNextRetroactiveTierJump(ev);
+    let category;
+    let categoryLabel;
+    let actionAdvice;
+    if (c.prevMonthDiamonds >= 8e3 && c.diamonds < 2e3) {
+      category = "churned_from_prev";
+      categoryLabel = "\u{1F6A8} R\u1EDBt t\u1EEB th\xE1ng tr\u01B0\u1EDBc";
+      counts.churned_from_prev += 1;
+      actionAdvice = `Th\xE1ng tr\u01B0\u1EDBc ${formatDiamonds(c.prevMonthDiamonds)} KC (B${c.prevMonthTier}) \u2192 th\xE1ng n\xE0y ${formatDiamonds(c.diamonds)} KC. G\u1ECDi 1-1 ngay \u0111\u1EC3 t\xECm l\xFD do ngh\u1EC9 & k\xE9o quay l\u1EA1i!`;
+    } else if (c.diamonds > 0 && (c.prevMonthTier >= 2 && ev.currentTier < c.prevMonthTier || c.prevMonthDiamonds >= 8e4 && projectedKc < c.prevMonthDiamonds * 0.8)) {
+      category = "pillar_slump";
+      categoryLabel = "\u{1F31F} Tr\u1EE5 c\u1ED9t gi\u1EA3m nh\u1ECBp";
+      counts.pillar_slump += 1;
+      const dailyNeed = retro.gapKc ? Math.ceil(retro.gapKc / remainingDays) : 0;
+      const midTrap = c.prevMonthTier - ev.currentTier >= 2 ? ` (L\u01B0u \xFD: l\xEAn B${ev.currentTier + 1} v\u1EABn 0% Qu\u1EF9 1 \u2014 ph\u1EA3i ch\u1EA1m h\u1EB3n B${c.prevMonthTier} m\u1EDBi \u0103n 2.5%!)` : "";
+      actionAdvice = retro.gapKc && retro.gainUsd ? `\u0110ang t\u1EE5t B${c.prevMonthTier}\u2192B${ev.currentTier} (0% Qu\u1EF9 1). C\u1EA7n ~${formatDiamonds(dailyNeed)}/ng\xE0y \u0111\u1EC3 gi\u1EEF B${c.prevMonthTier} (+${formatUsd(retro.gainUsd)}) \u2014 n\u1EBFu qu\xE1 s\u1EE9c th\xEC bu\xF4ng l\xE0m b\xE0n \u0111\u1EA1p 4% th\xE1ng sau${midTrap}.` : `Nh\u1ECBp th\xE1ng n\xE0y th\u1EA5p h\u01A1n th\xE1ng tr\u01B0\u1EDBc (${formatDiamonds(c.prevMonthDiamonds)} KC). Ch\u1ED1t 2 tr\u1EADn PK \u0110inh/tu\u1EA7n khung 21h30 & b\xE1o tr\u01B0\u1EDBc fan VIP 24h!`;
+    } else if (c.diamonds >= 15e3 && pkSharePct < 50 || ev.tierRate < TIER_UP_RATE && retro.gapKc !== null && retro.gapKc > 0 && retro.gapKc <= 55e3 && c.diamonds >= 25e3) {
+      category = "pk_goldmine";
+      categoryLabel = "\u{1F48E} M\u1ECF v\xE0ng PK / C\u1EADn 4%";
+      counts.pk_goldmine += 1;
+      if (pkSharePct < 45) {
+        actionAdvice = `Qu\xE0 t\u1EF1 nhi\xEAn c\u1EF1c m\u1EA1nh (${formatDiamonds(c.diamonds)} KC, ch\u1EC9 ${pkSharePct}% PK)! Gh\xE9p k\xE8o PK giao l\u01B0u \u0111\xFAng t\u1EC7p \u0111\u1EC3 \u0111\u1EA9y th\xEAm ${retro.gapKc ? formatDiamonds(retro.gapKc) : "30K"} KC ch\u1ED1t ${retro.label || "B\u1EADc m\u1EDBi 4%"}${retro.gainUsd ? ` (+${formatUsd(retro.gainUsd)})` : ""}!`;
+      } else {
+        actionAdvice = `C\u1EADn ng\u01B0\u1EE1ng h\u1ED3i t\u1ED1 4%! Ch\u1EC9 thi\u1EBFu ${formatDiamonds(retro.gapKc || 0)} KC l\xE0 ${retro.label} (+${formatUsd(retro.gainUsd || 0)} Qu\u1EF9 1). \u01AFu ti\xEAn 1\u20132 k\xE8o PK gi\u1EDD v\xE0ng ch\u1ED1t ngay!`;
+      }
+    } else if ((c.liveHours >= 5 || c.validLiveDays >= 3) && kcPerHour < 250 && c.diamonds < 1e4) {
+      category = "low_efficiency";
+      categoryLabel = "\u{1F6E0}\uFE0F Ch\u0103m nh\u01B0ng sai c\xE1ch";
+      counts.low_efficiency += 1;
+      actionAdvice = `R\u1EA5t ch\u0103m (${c.validLiveDays}d/${formatHoursCeil(c.liveHours)}) nh\u01B0ng ch\u1EC9 \u0111\u1EA1t ${kcPerHour} KC/gi\u1EDD (${pkSharePct}% PK). Ng\u1EEBng ng\u1ED3i solo \u2014 gom v\xE0o ph\xF2ng PK 2v2 t\u1EADp s\u1EF1 c\xF3 qu\u1EA3n l\xFD d\u1EABn nh\u1ECBp + \u0111\u0103ng video ng\u1EAFn tr\u01B0\u1EDBc khi m\u1EDF LIVE 30p!`;
+    } else if (c.diamonds > 0 || c.liveHours > 0) {
+      category = "star_performer";
+      categoryLabel = "\u{1F525} \u0110ang ch\u1EA1y t\u1ED1t";
+      counts.star_performer += 1;
+      if (ev.tierRate >= TIER_UP_RATE) {
+        actionAdvice = `\u0110ang \u0103n tr\u1ECDn 4% Qu\u1EF9 1 (${formatDiamonds(c.diamonds)} KC \xB7 ${kcPerHour} KC/h). Gi\u1EEF \u0111\u1EC1u l\u1ECBch gi\u1EDD v\xE0ng & gh\xE9p k\xE9o ch\xE9o \u0111\u1EC3 m\u1EDF Qu\u1EF9 3 to\xE0n \u0111\u1EA1i l\xFD!`;
+      } else if (retro.gapKc && retro.gainUsd) {
+        actionAdvice = `Phong \u0111\u1ED9 \u1ED5n (${kcPerHour} KC/h \xB7 ${pkSharePct}% PK). Thi\u1EBFu ${formatDiamonds(retro.gapKc)} KC l\xE0 ${retro.label} (+${formatUsd(retro.gainUsd)}) \u2014 l\xEAn k\xE8o PK \u0110inh cu\u1ED1i tu\u1EA7n!`;
+      } else {
+        actionAdvice = `Duy tr\xEC nh\u1ECBp LIVE \u0111\u1EC1u khung gi\u1EDD v\xE0ng 20h\u201323h30 (${kcPerHour} KC/h).`;
+      }
+    } else {
+      category = "inactive_zero";
+      categoryLabel = "\u{1F4A4} Ch\u01B0a m\u1EDF s\xF3ng";
+      counts.inactive_zero += 1;
+      actionAdvice = `0 KC / 0h th\xE1ng n\xE0y. Nh\u1EAFn ki\u1EC3m tra 1 l\u1EA7n: \u0111\u01B0a v\xE0o Bootcamp 7 ng\xE0y ho\u1EB7c l\u1ECDc kh\u1ECFi nh\xF3m \u01B0u ti\xEAn.`;
+    }
+    records.push({
+      creatorId: c.id,
+      category,
+      categoryLabel,
+      diamonds: c.diamonds,
+      battleDiamonds: c.battleDiamonds,
+      pkSharePct,
+      liveHours: Math.round(c.liveHours * 100) / 100,
+      validLiveDays: c.validLiveDays,
+      kcPerHour,
+      prevMonthTier: c.prevMonthTier,
+      currentTier: ev.currentTier,
+      prevMonthDiamonds: c.prevMonthDiamonds,
+      tierRatePct: Math.round(ev.tierRate * 1e3) / 10,
+      nextRetroJumpLabel: retro.label,
+      nextRetroJumpGapKc: retro.gapKc,
+      nextRetroJumpUsd: retro.gainUsd,
+      actionAdvice,
+      isLiveNow: Boolean(rt?.isLive),
+      viewersNow: rt?.viewers ?? 0,
+      todayMinutes: rt?.todayLiveMinutes ?? 0,
+      todayDiamonds: rt?.diamondsToday ?? 0
+    });
+  }
+  const catOrder = {
+    pk_goldmine: 1,
+    pillar_slump: 2,
+    churned_from_prev: 3,
+    low_efficiency: 4,
+    star_performer: 5,
+    inactive_zero: 6
+  };
+  records.sort(
+    (a, b) => catOrder[a.category] - catOrder[b.category] || b.diamonds - a.diamonds || b.prevMonthDiamonds - a.prevMonthDiamonds || b.liveHours - a.liveHours
+  );
+  const pkPairings = buildSmartPkPairings(records);
+  const liveStrugglesNow = findCurrentLiveStruggles({
+    records,
+    snapshot,
+    minMinutes: coachConfig?.liveStruggleMinMinutes ?? 45,
+    maxKc: coachConfig?.liveStruggleMaxKc ?? 100,
+    minViewers: coachConfig?.liveStruggleMinViewers ?? 5,
+    nowMs: nowDate.getTime()
+  });
+  const pace = computeAgencyPaceTrend(dataset);
+  const activeCreators = records.filter((r) => r.diamonds > 0 || r.liveHours > 0).length;
+  const zeroKcCreators = records.filter((r) => r.diamonds === 0).length;
+  const agencyPkSharePct = summary.totalDiamonds > 0 ? Math.round(summary.totalBattleDiamonds / summary.totalDiamonds * 1e3) / 10 : 0;
+  return {
+    month: dataset.month,
+    totalCreators: records.length,
+    activeCreators,
+    zeroKcCreators,
+    agencyPkSharePct,
+    earlyDailyAvgKc: pace.earlyDailyAvgKc,
+    recentDailyAvgKc: pace.recentDailyAvgKc,
+    paceChangePct: pace.paceChangePct,
+    counts,
+    records,
+    pkPairings,
+    liveStrugglesNow
+  };
+}
+function buildSmartPkPairings(records) {
+  const pairings = [];
+  const pkPillars = records.filter((r) => r.diamonds >= 6e4 && r.pkSharePct >= 65 && r.kcPerHour >= 900).sort((a, b) => Number(b.isLiveNow) - Number(a.isLiveNow) || b.kcPerHour - a.kcPerHour);
+  const goldmines = records.filter((r) => r.category === "pk_goldmine").sort((a, b) => Number(b.isLiveNow) - Number(a.isLiveNow) || b.diamonds - a.diamonds);
+  if (pkPillars.length > 0 && goldmines.length > 0) {
+    const pillar = pkPillars[0];
+    const gem = goldmines.find((g) => g.creatorId !== pillar.creatorId);
+    if (gem) {
+      const pair = [pillar, gem];
+      pairings.push({
+        type: "cross_pull",
+        typeLabel: "\u{1F91D} K\xE8o K\xE9o Ch\xE9o (Tr\u1EE5 c\u1ED9t k\xE9o M\u1ECF v\xE0ng 4%)",
+        idols: pair.map((p) => p.creatorId),
+        onlineCount: pair.filter((p) => p.isLiveNow).length,
+        reason: `@${pillar.creatorId} (${pillar.pkSharePct}% PK, ${pillar.kcPerHour} KC/h) k\xE9o k\xE8o giao l\u01B0u cho @${gem.creatorId} (${gem.pkSharePct}% PK${gem.nextRetroJumpLabel ? ` \xB7 ${gem.nextRetroJumpLabel}` : ""}) \u0111\u1EC3 k\xE9o fan VIP ch\xE9o & b\u1EADt 4%!`,
+        suggestedSlot: "21:00 \u2013 22:00"
+      });
+    }
+  }
+  const peerPool = records.filter((r) => r.diamonds >= 35e3 && r.kcPerHour >= 500).sort((a, b) => Number(b.isLiveNow) - Number(a.isLiveNow) || b.diamonds - a.diamonds);
+  const usedFirstPair = new Set(pairings[0]?.idols || []);
+  const peerCandidates = peerPool.filter((p) => !usedFirstPair.has(p.creatorId));
+  const finalPeers = peerCandidates.length >= 2 ? peerCandidates.slice(0, 2) : peerPool.slice(0, 2);
+  if (finalPeers.length >= 2) {
+    pairings.push({
+      type: "peer_pk",
+      typeLabel: "\u2694\uFE0F K\xE8o PK C\xE2n S\u1EE9c (\u0110\u1EA9y Qu\u1EF9 1 + Qu\u1EF9 3)",
+      idols: finalPeers.map((p) => p.creatorId),
+      onlineCount: finalPeers.filter((p) => p.isLiveNow).length,
+      reason: `@${finalPeers[0].creatorId} (${finalPeers[0].kcPerHour} KC/h) \u0111\u1EA5u @${finalPeers[1].creatorId} (${finalPeers[1].kcPerHour} KC/h) \u2014 ngang t\u1EA7m d\u1EC5 l\xEAn nhi\u1EC7t, h\u1EB9n tr\u01B0\u1EDBc fan 24h \u0111\u1EC3 b\xF9ng n\u1ED5 Qu\u1EF9 3!`,
+      suggestedSlot: "21:30 \u2013 22:30"
+    });
+  }
+  const rookies = records.filter((r) => r.category === "low_efficiency").sort((a, b) => Number(b.isLiveNow) - Number(a.isLiveNow) || b.liveHours - a.liveHours).slice(0, 4);
+  if (rookies.length >= 2) {
+    pairings.push({
+      type: "rookie_2v2",
+      typeLabel: "\u{1F393} Ph\xF2ng PK 2v2 T\u1EADp S\u1EF1 (C\u1EE9u nh\xF3m ch\u0103m \xEDt KC)",
+      idols: rookies.map((r) => r.creatorId),
+      onlineCount: rookies.filter((r) => r.isLiveNow).length,
+      reason: `Gom ${rookies.map((r) => `@${r.creatorId}`).join(", ")} \u0111\xE1nh 2v2 c\xF3 qu\u1EA3n l\xFD d\u1EABn nh\u1ECBp + qu\xE0 m\u1ED3i nh\u1ECF \u0111\u1EC3 k\xE9o m\u1EAFt xem, tr\xE1nh ng\u1ED3i solo 3 ti\u1EBFng tay tr\u1EAFng!`,
+      suggestedSlot: "20:30 \u2013 21:30"
+    });
+  }
+  return pairings;
+}
+function findCurrentLiveStruggles(params) {
+  const { records, snapshot, minMinutes, maxKc, minViewers, nowMs } = params;
+  const rtIndex = indexRealtimeRecords(snapshot, 15 * 6e4, nowMs);
+  if (!rtIndex.fresh) return [];
+  const byId = new Map(records.map((r) => [normalizeIdolHandle(r.creatorId), r]));
+  const struggles = [];
+  for (const [cid, rec] of rtIndex.byId.entries()) {
+    if (!rec.isLive) continue;
+    const xr = byId.get(cid);
+    if (!xr) continue;
+    const dur = Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
+    const isLowKc = dur >= minMinutes && rec.diamondsToday < maxKc;
+    const isLowViewers = dur >= 30 && rec.viewers < minViewers && rec.diamondsToday < 300;
+    if (!isLowKc && !isLowViewers) continue;
+    struggles.push({
+      creatorId: xr.creatorId,
+      liveDurationMinutes: rec.liveDurationMinutes || dur,
+      todayLiveMinutes: rec.todayLiveMinutes,
+      diamondsToday: rec.diamondsToday,
+      viewers: rec.viewers,
+      reason: isLowKc && isLowViewers ? "both" : isLowKc ? "low_kc" : "low_viewers",
+      kcPerHourHistorical: xr.kcPerHour,
+      pkSharePct: xr.pkSharePct
+    });
+  }
+  return struggles.sort((a, b) => b.liveDurationMinutes - a.liveDurationMinutes);
+}
+function detectLiveStruggleAlerts(params) {
+  const { dataset, snapshot, dailyLedger, config, state, vnNow } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const report = buildAgencyXRayReport({
+    dataset,
+    snapshot,
+    dailyLedger,
+    coachConfig: config,
+    nowDate: new Date(nowMs)
+  });
+  const allStruggles = report.liveStrugglesNow;
+  if (!config.liveStruggleAlertEnabled || allStruggles.length === 0) {
+    return { allStruggles, alertsToSend: [] };
+  }
+  const isSameDay = state.lastRunDate === vnNow.dateStr;
+  const sentToday = new Set(isSameDay ? state.liveStruggleSentToday || [] : []);
+  const alertsToSend = [];
+  for (const s of allStruggles) {
+    const cid = normalizeIdolHandle(s.creatorId);
+    if (sentToday.has(cid)) continue;
+    const issueLabel = s.reason === "both" ? `m\u1EDBi ${s.diamondsToday} KC & ch\u1EC9 ${s.viewers} m\u1EAFt xem` : s.reason === "low_kc" ? `m\u1EDBi ${s.diamondsToday} KC (ch\u01B0a c\xF3 k\xE8o PK)` : `ch\u1EC9 ${s.viewers} m\u1EAFt xem`;
+    const advice = s.kcPerHourHistorical >= 700 ? `Tr\u1EE5 c\u1ED9t th\u01B0\u1EDDng \u0111\u1EA1t ${s.kcPerHourHistorical} KC/h (${s.pkSharePct}% PK) nh\u01B0ng \u0111ang ng\u1ED3i solo! V\xE0o gh\xE9p ngay 1 k\xE8o PK \u0111\u1EC3 ph\xE1 b\u0103ng!` : `V\xE0o ph\xF2ng h\u1ED7 tr\u1EE3 m\u1EDF k\xE8o PK 2v2, nh\u1EAFc ch\u1EC9nh g\xF3c m\xE1y/\xE1nh s\xE1ng & th\u1EA3 qu\xE0 m\u1ED3i nh\u1ECF k\xE9o \u0111\u1EC1 xu\u1EA5t ngay trong phi\xEAn nh\xE9!`;
+    const msg = [
+      `\u{1F6A8} C\u1EE8U PH\xD2NG \u0110ANG LIVE \u2014 \u0110\xD3I KC / \xCDT M\u1EAET (${vnNow.timeStr})`,
+      `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+      `\u2022 @${s.creatorId} \u0111ang LIVE \u0111\u01B0\u1EE3c ${s.liveDurationMinutes} ph\xFAt (t\u1ED5ng h\xF4m nay ${s.todayLiveMinutes}p) nh\u01B0ng ${issueLabel}.`,
+      `\u{1F449} ${advice}`
+    ].join("\n");
+    alertsToSend.push({
+      creatorId: s.creatorId,
+      summary: `@${s.creatorId} \u0111ang LIVE ${s.liveDurationMinutes}p (${issueLabel})`,
+      message: msg
+    });
+  }
+  return { allStruggles, alertsToSend };
+}
+function buildPrimeTimeStageAndPkMessage(params) {
+  const { dataset, snapshot, dailyLedger, vnNow } = params;
+  const nowDate = params.nowDate ?? /* @__PURE__ */ new Date();
+  const xray = buildAgencyXRayReport({ dataset, snapshot, dailyLedger, nowDate });
+  const pillars = xray.records.filter(
+    (r) => r.diamonds >= 2e4 || r.prevMonthTier >= 2 || r.prevMonthDiamonds >= 3e4
+  );
+  const livePillars = pillars.filter((r) => r.isLiveNow);
+  const offPillars = pillars.filter((r) => !r.isLiveNow && r.diamonds > 0);
+  const liveAll = xray.records.filter((r) => r.isLiveNow);
+  const isEmptyStage = pillars.length >= 2 && livePillars.length < Math.min(2, Math.ceil(pillars.length / 2));
+  const lines = [];
+  lines.push(
+    isEmptyStage ? `\u{1F6A8} B\xC1O \u0110\u1ED8NG TR\u1ED0NG S\xC2N GI\u1EDC V\xC0NG & G\u1EE2I \xDD GH\xC9P PK (${vnNow.timeStr})` : `\u{1F525} \u0110I\u1EC2M DANH GI\u1EDC V\xC0NG & G\u1EE2I \xDD GH\xC9P PK (${vnNow.timeStr})`
+  );
+  lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate} \xB7 \u0110ang LIVE: ${liveAll.length} Idol (${livePillars.length}/${pillars.length} tr\u1EE5 c\u1ED9t)`);
+  if (xray.recentDailyAvgKc !== null && xray.earlyDailyAvgKc !== null && xray.paceChangePct !== null) {
+    lines.push(
+      `\u{1F4C9} Nh\u1ECBp doanh thu: ${formatDiamonds(xray.recentDailyAvgKc)} KC/ng\xE0y (so v\u1EDBi \u0111\u1EA7u th\xE1ng ${formatDiamonds(xray.earlyDailyAvgKc)}/ng\xE0y: ${xray.paceChangePct >= 0 ? "+" : ""}${xray.paceChangePct}%)`
+    );
+  }
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  if (liveAll.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F7E2} \u0110ANG M\u1EDE S\xD3NG L\xDAC N\xC0Y (${liveAll.length}):`);
+    liveAll.slice(0, 6).forEach((r) => {
+      lines.push(
+        `  \u2022 @${r.creatorId} \u2014 ${r.todayMinutes}p \xB7 ${r.viewersNow} m\u1EAFt \xB7 ${formatDiamonds(r.todayDiamonds)} KC h\xF4m nay`
+      );
+    });
+  } else {
+    lines.push("");
+    lines.push(`\u26A0\uFE0F HI\u1EC6N CH\u01AFA C\xD3 IDOL N\xC0O M\u1EDE S\xD3NG V\xC0O KHUNG GI\u1EDC V\xC0NG!`);
+  }
+  if (offPillars.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F534} TR\u1EE4 C\u1ED8T CH\u01AFA L\xCAN S\xD3NG GI\u1EDC V\xC0NG (${offPillars.length}):`);
+    offPillars.slice(0, 6).forEach((r) => {
+      const doneTag = r.todayMinutes >= 60 ? `\u0111\xE3 live ${r.todayMinutes}p s\u1EDBm h\u01A1n` : r.todayMinutes > 0 ? `m\u1EDBi ${r.todayMinutes}/60p` : "ch\u01B0a live h\xF4m nay";
+      lines.push(`  \u25B8 @${r.creatorId} (${formatDiamonds(r.diamonds)} KC \xB7 ${doneTag})`);
+    });
+  }
+  if (xray.pkPairings.length > 0) {
+    lines.push("");
+    lines.push(`\u{1F94A} G\u1EE2I \xDD GH\xC9P K\xC8O PK T\u0102NG DOANH THU T\u1ED0I NAY:`);
+    xray.pkPairings.forEach((p, idx) => {
+      const onlineTag = p.onlineCount > 0 ? ` [${p.onlineCount}/${p.idols.length} \u0111ang LIVE]` : "";
+      lines.push(`  ${idx + 1}. ${p.typeLabel}${onlineTag} (${p.suggestedSlot})`);
+      lines.push(`     \u2192 ${p.reason}`);
+    });
+  }
+  lines.push("");
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  lines.push(`\u{1F916} Tr\u1EE3 L\xFD T\u0103ng Tr\u01B0\u1EDFng \xB7 TikTok LIVE KPI Studio`);
+  return lines.join("\n").trim();
+}
+function buildDailyKcLeaderboardMessage(params) {
+  const { dataset, snapshot, dailyLedger, vnNow } = params;
+  const nowDate = params.nowDate ?? /* @__PURE__ */ new Date();
+  const rtIndex = indexRealtimeRecords(snapshot, 60 * 6e4, nowDate.getTime());
+  const reconciled = rtIndex.fresh ? reconcileDatasetWithRealtime(dataset, rtIndex.byId, {
+    nowDate,
+    dailyLedger,
+    fetchedAtVn: snapshot?.fetchedAtVn
+  }) : null;
+  const effDataset = reconciled ? reconciled.dataset : dataset;
+  const summary = evaluateMonth(effDataset);
+  const remainingDays = Math.max(1, getRemainingDaysUtc(effDataset, nowDate));
+  const lines = [];
+  lines.push(`\u{1F3C6} B\u1EA2NG \u0110UA TOP KIM C\u01AF\u01A0NG & CH\u0102M CH\u1EC8 \u2014 TEAM SA MEDIA`);
+  lines.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate} (${vnNow.timeStr}) \xB7 \u23F3 C\xF2n ${remainingDays} ng\xE0y trong ${effDataset.label}`);
+  lines.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+  const agencyIds = new Set(effDataset.creators.map((c) => normalizeIdolHandle(c.id)));
+  const todayTop = rtIndex.fresh ? Array.from(rtIndex.byId.values()).filter((r) => agencyIds.has(normalizeIdolHandle(r.creatorId)) && r.diamondsToday > 0).sort((a, b) => b.diamondsToday - a.diamondsToday).slice(0, 5) : [];
+  if (todayTop.length > 0) {
+    const medals = ["\u{1F947}", "\u{1F948}", "\u{1F949}", "4\uFE0F\u20E3", "5\uFE0F\u20E3"];
+    lines.push("");
+    lines.push(`\u26A1 TOP B\u1EE8T PH\xC1 H\xD4M NAY:`);
+    todayTop.forEach((r, idx) => {
+      lines.push(
+        `  ${medals[idx] || "\u2022"} @${r.displayId}: +${formatDiamonds(r.diamondsToday)} KC (${r.todayLiveMinutes}p LIVE)`
+      );
+    });
+  }
+  const monthTop = [...summary.creatorEvaluations].filter((ev) => ev.creator.diamonds > 0).sort((a, b) => b.creator.diamonds - a.creator.diamonds).slice(0, 7);
+  if (monthTop.length > 0) {
+    const medals = ["\u{1F451}", "\u{1F948}", "\u{1F949}", "4\uFE0F\u20E3", "5\uFE0F\u20E3", "6\uFE0F\u20E3", "7\uFE0F\u20E3"];
+    lines.push("");
+    lines.push(`\u{1F48E} B\u1EA2NG V\xC0NG L\u0168Y K\u1EBE ${effDataset.label.toUpperCase()}:`);
+    monthTop.forEach((ev, idx) => {
+      const nextTarget = ev.nextTierTargetDiamonds;
+      const pctStr = nextTarget && nextTarget > 0 ? ` (${Math.min(99, Math.round(ev.creator.diamonds / nextTarget * 100))}% t\u1EDBi B${ev.currentTier + 1})` : "";
+      lines.push(
+        `  ${medals[idx] || "\u2022"} @${ev.creator.id} \u2014 ${formatDiamonds(ev.creator.diamonds)} KC \xB7 B\u1EADc ${ev.currentTier}${pctStr}`
+      );
+    });
+  }
+  const doneToday = rtIndex.fresh ? Array.from(rtIndex.byId.values()).filter((r) => agencyIds.has(normalizeIdolHandle(r.creatorId)) && r.todayLiveMinutes >= 60).sort((a, b) => b.todayLiveMinutes - a.todayLiveMinutes) : [];
+  if (doneToday.length > 0) {
+    lines.push("");
+    lines.push(
+      `\u2B50 VINH DANH CH\u1ED0T NG\xC0Y H\u1EE2P L\u1EC6 H\xD4M NAY (${doneToday.length} b\u1EA1n \u2265 60 ph\xFAt):`
+    );
+    lines.push(
+      `  ${doneToday.slice(0, 10).map((r) => `@${r.displayId} (${r.todayLiveMinutes}p)`).join(" \xB7 ")}`
+    );
+  }
+  lines.push("");
+  lines.push(`\u{1F525} C\u1EA3 nh\xE0 gi\u1EEF \u0111\u1EC1u khung gi\u1EDD v\xE0ng 20h\u201323h30 & nh\u1EAFn anh h\u1ED7 tr\u1EE3 gh\xE9p k\xE8o PK \u0111\u1EC3 c\xF9ng nhau l\xEAn b\u1EADc \u0111\u1EB9p th\xE1ng n\xE0y nh\xE9! \u{1F4AA}`);
+  return stripUsdStrict2(lines.join("\n").trim());
 }
 
 // src/engine/watchdogEngine.ts
@@ -6699,6 +7159,7 @@ function loadCoachConfig() {
           ...defaults,
           ...parsed,
           sprintCountdownTimes: Array.isArray(parsed.sprintCountdownTimes) && parsed.sprintCountdownTimes.length > 0 ? parsed.sprintCountdownTimes : defaults.sprintCountdownTimes,
+          primeStageTimes: Array.isArray(parsed.primeStageTimes) && parsed.primeStageTimes.length > 0 ? parsed.primeStageTimes : defaults.primeStageTimes,
           enabledIdolIds: Array.isArray(parsed.enabledIdolIds) ? parsed.enabledIdolIds : [],
           idolGroupOverrides: parsed.idolGroupOverrides && typeof parsed.idolGroupOverrides === "object" ? parsed.idolGroupOverrides : {}
         };
@@ -6729,6 +7190,9 @@ function loadCoachState() {
           personalDailyGoalSentToday: isNewDay ? [] : Array.isArray(parsed.personalDailyGoalSentToday) ? parsed.personalDailyGoalSentToday : [],
           personalMilestoneSentKeys: Array.isArray(parsed.personalMilestoneSentKeys) ? parsed.personalMilestoneSentKeys.slice(-300) : [],
           knownCreatorMilestones: parsed.knownCreatorMilestones && typeof parsed.knownCreatorMilestones === "object" ? parsed.knownCreatorMilestones : {},
+          liveStruggleSentToday: isNewDay ? [] : Array.isArray(parsed.liveStruggleSentToday) ? parsed.liveStruggleSentToday : [],
+          completedPrimeStageSlotsToday: isNewDay ? [] : Array.isArray(parsed.completedPrimeStageSlotsToday) ? parsed.completedPrimeStageSlotsToday : [],
+          lastLeaderboardSentDate: typeof parsed.lastLeaderboardSentDate === "string" ? parsed.lastLeaderboardSentDate : null,
           history: Array.isArray(parsed.history) ? parsed.history : []
         };
       }
@@ -7692,6 +8156,11 @@ var primeTimeFailCountToday = 0;
 var lastPrimeTimeAttemptTs = 0;
 var sprintAttemptDate = "";
 var sprintSlotAttempts = /* @__PURE__ */ new Map();
+var primeStageAttemptDate = "";
+var primeStageSlotAttempts = /* @__PURE__ */ new Map();
+var leaderboardAttemptDate = "";
+var leaderboardFailCountToday = 0;
+var lastLeaderboardAttemptTs = 0;
 async function runManagementCoachCycle(snapshot, vnNow) {
   const coachCfg = loadCoachConfig();
   const coachState = loadCoachState();
@@ -7832,6 +8301,121 @@ async function runManagementCoachCycle(snapshot, vnNow) {
         statusMessage: sendRes.statusMessage
       });
       stateDirty = true;
+    }
+  }
+  if (snapshot && mgmtGid && coachCfg.liveStruggleAlertEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
+    const strRes = detectLiveStruggleAlerts({
+      dataset,
+      snapshot,
+      dailyLedger: rtState.dailyLedger,
+      config: coachCfg,
+      state: coachState,
+      vnNow
+    });
+    for (const al of strRes.alertsToSend.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, al.message);
+      if (sendRes.ok) {
+        const cid = normalizeIdolHandle(al.creatorId);
+        if (!coachState.liveStruggleSentToday.includes(cid)) {
+          coachState.liveStruggleSentToday.push(cid);
+        }
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_str_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: "live_struggle",
+        creatorId: al.creatorId,
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: al.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage
+      });
+      stateDirty = true;
+      if (!sendRes.ok) break;
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
+  if (coachCfg.primeStageAlertEnabled && mgmtGid) {
+    if (primeStageAttemptDate !== vnNow.dateStr) {
+      primeStageAttemptDate = vnNow.dateStr;
+      primeStageSlotAttempts.clear();
+    }
+    const duePrimeSlot = (coachCfg.primeStageTimes || ["20:30", "21:30"]).find((slot) => {
+      if (coachState.completedPrimeStageSlotsToday.includes(slot)) return false;
+      const att = primeStageSlotAttempts.get(slot);
+      if (att && (att.count >= 2 || Date.now() - att.lastTs < 5 * 6e4)) return false;
+      const sMin = parseTimeToMinutes(slot);
+      return vnNow.minutesSinceMidnight >= sMin && vnNow.minutesSinceMidnight < sMin + 30;
+    });
+    if (duePrimeSlot) {
+      const prev = primeStageSlotAttempts.get(duePrimeSlot) || { count: 0, lastTs: 0 };
+      primeStageSlotAttempts.set(duePrimeSlot, { count: prev.count + 1, lastTs: Date.now() });
+      const msg = buildPrimeTimeStageAndPkMessage({
+        dataset,
+        snapshot,
+        dailyLedger: rtState.dailyLedger,
+        vnNow
+      });
+      const sendRes = await sendRawZaloMessage(zCfg, msg);
+      if (sendRes.ok) {
+        coachState.completedPrimeStageSlotsToday.push(duePrimeSlot);
+        console.log(`[COACH] \u{1F94A} \u0110\xE3 g\u1EEDi \u0110i\u1EC3m danh Gi\u1EDD V\xE0ng & G\u1EE3i \xFD gh\xE9p PK (${duePrimeSlot}) v\xE0o nh\xF3m qu\u1EA3n l\xFD!`);
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_pk_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: "prime_stage_pk",
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: `\u0110i\u1EC3m danh Gi\u1EDD V\xE0ng & G\u1EE3i \xFD gh\xE9p PK (${duePrimeSlot})`,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage
+      });
+      stateDirty = true;
+    }
+  }
+  const lbGroupId = String(coachCfg.leaderboardGroupId || "").trim();
+  if (coachCfg.leaderboardEnabled && lbGroupId && coachState.lastLeaderboardSentDate !== vnNow.dateStr) {
+    if (leaderboardAttemptDate !== vnNow.dateStr) {
+      leaderboardAttemptDate = vnNow.dateStr;
+      leaderboardFailCountToday = 0;
+    }
+    const lbMin = parseTimeToMinutes(coachCfg.leaderboardTime || "23:30");
+    const inLbWindow = vnNow.minutesSinceMidnight >= lbMin && vnNow.minutesSinceMidnight < lbMin + 45;
+    if (inLbWindow && leaderboardFailCountToday < 2 && Date.now() - lastLeaderboardAttemptTs >= 5 * 6e4) {
+      lastLeaderboardAttemptTs = Date.now();
+      const lbMsg = buildDailyKcLeaderboardMessage({
+        dataset,
+        snapshot,
+        dailyLedger: rtState.dailyLedger,
+        vnNow
+      });
+      if (!lbMsg.includes("$")) {
+        const sendRes = await sendRawZaloMessage(zCfg, lbMsg, {
+          groupId: lbGroupId,
+          groupName: coachCfg.leaderboardGroupName || lbGroupId
+        });
+        if (sendRes.ok) {
+          coachState.lastLeaderboardSentDate = vnNow.dateStr;
+          console.log(`[COACH] \u{1F3C6} \u0110\xE3 g\u1EEDi B\u1EA3ng \u0110ua Top KC h\xE0ng ng\xE0y v\xE0o nh\xF3m ${coachCfg.leaderboardGroupName || lbGroupId}!`);
+        } else {
+          leaderboardFailCountToday += 1;
+        }
+        coachState.history.unshift({
+          id: `${Date.now()}_lb_${Math.random().toString(36).slice(2, 5)}`,
+          sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+          kind: "daily_leaderboard",
+          targetGroupId: lbGroupId,
+          targetGroupName: coachCfg.leaderboardGroupName || lbGroupId,
+          summary: `B\u1EA3ng \u0110ua Top KC Ng\xE0y (${coachCfg.leaderboardTime || "23:30"})`,
+          ok: sendRes.ok,
+          statusMessage: sendRes.statusMessage
+        });
+        stateDirty = true;
+      }
     }
   }
   if (stateDirty) {
@@ -8532,6 +9116,24 @@ app.get("/api/coach/status", (_req, res) => {
     dailyLedger: rtState.dailyLedger,
     vnNow
   });
+  const xray = buildAgencyXRayReport({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    coachConfig: coachCfg
+  });
+  const primeStagePreview = buildPrimeTimeStageAndPkMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow
+  });
+  const leaderboardPreview = buildDailyKcLeaderboardMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow
+  });
   res.json({
     ok: true,
     config: coachCfg,
@@ -8544,7 +9146,10 @@ app.get("/api/coach/status", (_req, res) => {
       absentPillars: absentRes.allAbsentPillars,
       mappedIdols,
       sprintPreview,
-      reconciliationLine: reconciled?.meta.summaryLine || null
+      reconciliationLine: reconciled?.meta.summaryLine || null,
+      xray,
+      primeStagePreview,
+      leaderboardPreview
     },
     vnTime: vnNow
   });
@@ -8566,7 +9171,17 @@ app.put("/api/coach/config", (req, res) => {
     personalShortLiveRescue: p.personalShortLiveRescue !== void 0 ? Boolean(p.personalShortLiveRescue) : cur.personalShortLiveRescue,
     personalDailyGoalReminder: p.personalDailyGoalReminder !== void 0 ? Boolean(p.personalDailyGoalReminder) : cur.personalDailyGoalReminder,
     personalReminderTime: typeof p.personalReminderTime === "string" && /^\d{2}:\d{2}$/.test(p.personalReminderTime) ? p.personalReminderTime : cur.personalReminderTime,
-    personalMilestoneCongrats: p.personalMilestoneCongrats !== void 0 ? Boolean(p.personalMilestoneCongrats) : cur.personalMilestoneCongrats
+    personalMilestoneCongrats: p.personalMilestoneCongrats !== void 0 ? Boolean(p.personalMilestoneCongrats) : cur.personalMilestoneCongrats,
+    liveStruggleAlertEnabled: p.liveStruggleAlertEnabled !== void 0 ? Boolean(p.liveStruggleAlertEnabled) : cur.liveStruggleAlertEnabled,
+    liveStruggleMinMinutes: Number.isFinite(Number(p.liveStruggleMinMinutes)) && Number(p.liveStruggleMinMinutes) >= 15 ? Math.min(180, Math.round(Number(p.liveStruggleMinMinutes))) : cur.liveStruggleMinMinutes,
+    liveStruggleMaxKc: Number.isFinite(Number(p.liveStruggleMaxKc)) && Number(p.liveStruggleMaxKc) >= 10 ? Math.min(5e3, Math.round(Number(p.liveStruggleMaxKc))) : cur.liveStruggleMaxKc,
+    liveStruggleMinViewers: Number.isFinite(Number(p.liveStruggleMinViewers)) && Number(p.liveStruggleMinViewers) >= 1 ? Math.min(50, Math.round(Number(p.liveStruggleMinViewers))) : cur.liveStruggleMinViewers,
+    primeStageAlertEnabled: p.primeStageAlertEnabled !== void 0 ? Boolean(p.primeStageAlertEnabled) : cur.primeStageAlertEnabled,
+    primeStageTimes: Array.isArray(p.primeStageTimes) && p.primeStageTimes.length > 0 ? p.primeStageTimes.filter((t) => typeof t === "string" && /^\d{2}:\d{2}$/.test(t)) : cur.primeStageTimes,
+    leaderboardEnabled: p.leaderboardEnabled !== void 0 ? Boolean(p.leaderboardEnabled) : cur.leaderboardEnabled,
+    leaderboardGroupId: typeof p.leaderboardGroupId === "string" ? p.leaderboardGroupId.trim() : cur.leaderboardGroupId,
+    leaderboardGroupName: typeof p.leaderboardGroupName === "string" ? p.leaderboardGroupName.trim() : cur.leaderboardGroupName,
+    leaderboardTime: typeof p.leaderboardTime === "string" && /^\d{2}:\d{2}$/.test(p.leaderboardTime) ? p.leaderboardTime : cur.leaderboardTime
   };
   saveCoachConfig(next);
   res.json({ ok: true, config: next });
@@ -8652,6 +9267,90 @@ app.post("/api/coach/send-idol-test", async (req, res) => {
   return res.status(sendRes.ok ? 200 : 400).json({
     ok: sendRes.ok,
     msg: sendRes.statusMessage,
+    state: { ...st, knownCreatorMilestones: void 0 }
+  });
+});
+app.post("/api/coach/send-prime-stage-now", async (_req, res) => {
+  const zCfg = loadZaloConfig();
+  if (!zCfg.targetGroupId.trim()) {
+    return res.status(400).json({ ok: false, msg: "Ch\u01B0a c\u1EA5u h\xECnh Nh\xF3m Zalo Qu\u1EA3n l\xFD." });
+  }
+  const vnNow = getVnTimeParts();
+  const snapshot = await getFreshRealtimeSnapshotIfEnabled() ?? getCachedIdolWebSnapshot();
+  const rtState = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildPrimeTimeStageAndPkMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow
+  });
+  const sendRes = await sendRawZaloMessage(zCfg, msg);
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_pk_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: "prime_stage_pk",
+    targetGroupId: zCfg.targetGroupId,
+    targetGroupName: zCfg.targetGroupName || zCfg.targetGroupId,
+    summary: "G\u1EEDi tay \u0110i\u1EC3m danh Gi\u1EDD V\xE0ng & G\u1EE3i \xFD gh\xE9p PK",
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
+    state: { ...st, knownCreatorMilestones: void 0 }
+  });
+});
+app.post("/api/coach/send-leaderboard-now", async (req, res) => {
+  const zCfg = loadZaloConfig();
+  const coachCfg = loadCoachConfig();
+  const targetGroupId = String(req.body?.targetGroupId || coachCfg.leaderboardGroupId || "").trim();
+  const targetGroupName = String(
+    req.body?.targetGroupName || coachCfg.leaderboardGroupName || targetGroupId
+  ).trim();
+  if (!targetGroupId) {
+    return res.status(400).json({
+      ok: false,
+      msg: "Vui l\xF2ng nh\u1EADp Group ID nh\xF3m Zalo c\u1ED9ng \u0111\u1ED3ng Idol (ho\u1EB7c nh\xF3m mu\u1ED1n g\u1EEDi B\u1EA3ng \u0110ua Top) tr\u01B0\u1EDBc khi g\u1EEDi!"
+    });
+  }
+  const vnNow = getVnTimeParts();
+  const snapshot = await getFreshRealtimeSnapshotIfEnabled() ?? getCachedIdolWebSnapshot();
+  const rtState = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildDailyKcLeaderboardMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow
+  });
+  if (msg.includes("$")) {
+    return res.status(500).json({ ok: false, msg: "L\u1ED7i kh\xF3a an to\xE0n: ph\xE1t hi\u1EC7n k\xFD t\u1EF1 USD trong b\u1EA3ng \u0111ua top." });
+  }
+  const sendRes = await sendRawZaloMessage(zCfg, msg, {
+    groupId: targetGroupId,
+    groupName: targetGroupName
+  });
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_lb_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: "daily_leaderboard",
+    targetGroupId,
+    targetGroupName,
+    summary: `G\u1EEDi tay B\u1EA3ng \u0110ua Top KC \u2192 ${targetGroupName}`,
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
     state: { ...st, knownCreatorMilestones: void 0 }
   });
 });

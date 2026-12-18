@@ -25,6 +25,12 @@ import {
   resolveMappedIdolPrivateGroups,
 } from '../src/engine/managementCoach';
 import {
+  buildAgencyXRayReport,
+  buildDailyKcLeaderboardMessage,
+  buildPrimeTimeStageAndPkMessage,
+  detectLiveStruggleAlerts,
+} from '../src/engine/revenueAccelerator';
+import {
   buildPrimeTimeRealtimeCheckMessage,
   evaluateRealtimeEventAlerts,
   getDefaultIdolWebRealtimeConfig,
@@ -529,6 +535,10 @@ function loadCoachConfig(): ManagementCoachConfig {
             Array.isArray(parsed.sprintCountdownTimes) && parsed.sprintCountdownTimes.length > 0
               ? parsed.sprintCountdownTimes
               : defaults.sprintCountdownTimes,
+          primeStageTimes:
+            Array.isArray(parsed.primeStageTimes) && parsed.primeStageTimes.length > 0
+              ? parsed.primeStageTimes
+              : defaults.primeStageTimes,
           enabledIdolIds: Array.isArray(parsed.enabledIdolIds) ? parsed.enabledIdolIds : [],
           idolGroupOverrides:
             parsed.idolGroupOverrides && typeof parsed.idolGroupOverrides === 'object'
@@ -585,6 +595,20 @@ function loadCoachState(): ManagementCoachState {
             parsed.knownCreatorMilestones && typeof parsed.knownCreatorMilestones === 'object'
               ? parsed.knownCreatorMilestones
               : {},
+          liveStruggleSentToday: isNewDay
+            ? []
+            : Array.isArray(parsed.liveStruggleSentToday)
+            ? parsed.liveStruggleSentToday
+            : [],
+          completedPrimeStageSlotsToday: isNewDay
+            ? []
+            : Array.isArray(parsed.completedPrimeStageSlotsToday)
+            ? parsed.completedPrimeStageSlotsToday
+            : [],
+          lastLeaderboardSentDate:
+            typeof parsed.lastLeaderboardSentDate === 'string'
+              ? parsed.lastLeaderboardSentDate
+              : null,
           history: Array.isArray(parsed.history) ? parsed.history : [],
         };
       }
@@ -1788,6 +1812,11 @@ let primeTimeFailCountToday = 0;
 let lastPrimeTimeAttemptTs = 0;
 let sprintAttemptDate = '';
 const sprintSlotAttempts = new Map<string, { count: number; lastTs: number }>();
+let primeStageAttemptDate = '';
+const primeStageSlotAttempts = new Map<string, { count: number; lastTs: number }>();
+let leaderboardAttemptDate = '';
+let leaderboardFailCountToday = 0;
+let lastLeaderboardAttemptTs = 0;
 
 async function runManagementCoachCycle(
   snapshot: IdolRealtimeFeedSnapshot | null,
@@ -1951,6 +1980,141 @@ async function runManagementCoachCycle(
         statusMessage: sendRes.statusMessage,
       });
       stateDirty = true;
+    }
+  }
+
+  // 4. Feature A — Real-Time Live Struggle Rescue (Đang LIVE >= 45p đói KC hoặc < 5 mắt -> Management Group)
+  if (
+    snapshot &&
+    mgmtGid &&
+    coachCfg.liveStruggleAlertEnabled &&
+    Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000
+  ) {
+    const strRes = detectLiveStruggleAlerts({
+      dataset,
+      snapshot,
+      dailyLedger: rtState.dailyLedger,
+      config: coachCfg,
+      state: coachState,
+      vnNow,
+    });
+    for (const al of strRes.alertsToSend.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, al.message);
+      if (sendRes.ok) {
+        const cid = normalizeIdolHandle(al.creatorId);
+        if (!coachState.liveStruggleSentToday.includes(cid)) {
+          coachState.liveStruggleSentToday.push(cid);
+        }
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_str_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'live_struggle',
+        creatorId: al.creatorId,
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: al.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      stateDirty = true;
+      if (!sendRes.ok) break;
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
+
+  // 5. Feature B — Prime-Time Empty Stage & Smart PK Pairing (20:30 & 21:30 VN -> Management Group)
+  if (coachCfg.primeStageAlertEnabled && mgmtGid) {
+    if (primeStageAttemptDate !== vnNow.dateStr) {
+      primeStageAttemptDate = vnNow.dateStr;
+      primeStageSlotAttempts.clear();
+    }
+    const duePrimeSlot = (coachCfg.primeStageTimes || ['20:30', '21:30']).find((slot) => {
+      if (coachState.completedPrimeStageSlotsToday.includes(slot)) return false;
+      const att = primeStageSlotAttempts.get(slot);
+      if (att && (att.count >= 2 || Date.now() - att.lastTs < 5 * 60_000)) return false;
+      const sMin = parseTimeToMinutes(slot);
+      return vnNow.minutesSinceMidnight >= sMin && vnNow.minutesSinceMidnight < sMin + 30;
+    });
+    if (duePrimeSlot) {
+      const prev = primeStageSlotAttempts.get(duePrimeSlot) || { count: 0, lastTs: 0 };
+      primeStageSlotAttempts.set(duePrimeSlot, { count: prev.count + 1, lastTs: Date.now() });
+      const msg = buildPrimeTimeStageAndPkMessage({
+        dataset,
+        snapshot,
+        dailyLedger: rtState.dailyLedger,
+        vnNow,
+      });
+      const sendRes = await sendRawZaloMessage(zCfg, msg);
+      if (sendRes.ok) {
+        coachState.completedPrimeStageSlotsToday.push(duePrimeSlot);
+        console.log(`[COACH] 🥊 Đã gửi Điểm danh Giờ Vàng & Gợi ý ghép PK (${duePrimeSlot}) vào nhóm quản lý!`);
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_pk_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'prime_stage_pk',
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: `Điểm danh Giờ Vàng & Gợi ý ghép PK (${duePrimeSlot})`,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      stateDirty = true;
+    }
+  }
+
+  // 6. Feature D — Daily USD-Free KC Leaderboard (OPT-IN Community Group, strictly NO '$'!)
+  const lbGroupId = String(coachCfg.leaderboardGroupId || '').trim();
+  if (
+    coachCfg.leaderboardEnabled &&
+    lbGroupId &&
+    coachState.lastLeaderboardSentDate !== vnNow.dateStr
+  ) {
+    if (leaderboardAttemptDate !== vnNow.dateStr) {
+      leaderboardAttemptDate = vnNow.dateStr;
+      leaderboardFailCountToday = 0;
+    }
+    const lbMin = parseTimeToMinutes(coachCfg.leaderboardTime || '23:30');
+    const inLbWindow =
+      vnNow.minutesSinceMidnight >= lbMin && vnNow.minutesSinceMidnight < lbMin + 45;
+    if (
+      inLbWindow &&
+      leaderboardFailCountToday < 2 &&
+      Date.now() - lastLeaderboardAttemptTs >= 5 * 60_000
+    ) {
+      lastLeaderboardAttemptTs = Date.now();
+      const lbMsg = buildDailyKcLeaderboardMessage({
+        dataset,
+        snapshot,
+        dailyLedger: rtState.dailyLedger,
+        vnNow,
+      });
+      if (!lbMsg.includes('$')) {
+        const sendRes = await sendRawZaloMessage(zCfg, lbMsg, {
+          groupId: lbGroupId,
+          groupName: coachCfg.leaderboardGroupName || lbGroupId,
+        });
+        if (sendRes.ok) {
+          coachState.lastLeaderboardSentDate = vnNow.dateStr;
+          console.log(`[COACH] 🏆 Đã gửi Bảng Đua Top KC hàng ngày vào nhóm ${coachCfg.leaderboardGroupName || lbGroupId}!`);
+        } else {
+          leaderboardFailCountToday += 1;
+        }
+        coachState.history.unshift({
+          id: `${Date.now()}_lb_${Math.random().toString(36).slice(2, 5)}`,
+          sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+          kind: 'daily_leaderboard',
+          targetGroupId: lbGroupId,
+          targetGroupName: coachCfg.leaderboardGroupName || lbGroupId,
+          summary: `Bảng Đua Top KC Ngày (${coachCfg.leaderboardTime || '23:30'})`,
+          ok: sendRes.ok,
+          statusMessage: sendRes.statusMessage,
+        });
+        stateDirty = true;
+      }
     }
   }
 
@@ -2952,6 +3116,24 @@ app.get('/api/coach/status', (_req, res) => {
     dailyLedger: rtState.dailyLedger,
     vnNow,
   });
+  const xray = buildAgencyXRayReport({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    coachConfig: coachCfg,
+  });
+  const primeStagePreview = buildPrimeTimeStageAndPkMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
+  const leaderboardPreview = buildDailyKcLeaderboardMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
 
   res.json({
     ok: true,
@@ -2966,6 +3148,9 @@ app.get('/api/coach/status', (_req, res) => {
       mappedIdols,
       sprintPreview,
       reconciliationLine: reconciled?.meta.summaryLine || null,
+      xray,
+      primeStagePreview,
+      leaderboardPreview,
     },
     vnTime: vnNow,
   });
@@ -3027,6 +3212,46 @@ app.put('/api/coach/config', (req, res) => {
       p.personalMilestoneCongrats !== undefined
         ? Boolean(p.personalMilestoneCongrats)
         : cur.personalMilestoneCongrats,
+    liveStruggleAlertEnabled:
+      p.liveStruggleAlertEnabled !== undefined
+        ? Boolean(p.liveStruggleAlertEnabled)
+        : cur.liveStruggleAlertEnabled,
+    liveStruggleMinMinutes:
+      Number.isFinite(Number(p.liveStruggleMinMinutes)) && Number(p.liveStruggleMinMinutes) >= 15
+        ? Math.min(180, Math.round(Number(p.liveStruggleMinMinutes)))
+        : cur.liveStruggleMinMinutes,
+    liveStruggleMaxKc:
+      Number.isFinite(Number(p.liveStruggleMaxKc)) && Number(p.liveStruggleMaxKc) >= 10
+        ? Math.min(5000, Math.round(Number(p.liveStruggleMaxKc)))
+        : cur.liveStruggleMaxKc,
+    liveStruggleMinViewers:
+      Number.isFinite(Number(p.liveStruggleMinViewers)) && Number(p.liveStruggleMinViewers) >= 1
+        ? Math.min(50, Math.round(Number(p.liveStruggleMinViewers)))
+        : cur.liveStruggleMinViewers,
+    primeStageAlertEnabled:
+      p.primeStageAlertEnabled !== undefined
+        ? Boolean(p.primeStageAlertEnabled)
+        : cur.primeStageAlertEnabled,
+    primeStageTimes:
+      Array.isArray(p.primeStageTimes) && p.primeStageTimes.length > 0
+        ? p.primeStageTimes.filter((t: unknown) => typeof t === 'string' && /^\d{2}:\d{2}$/.test(t))
+        : cur.primeStageTimes,
+    leaderboardEnabled:
+      p.leaderboardEnabled !== undefined
+        ? Boolean(p.leaderboardEnabled)
+        : cur.leaderboardEnabled,
+    leaderboardGroupId:
+      typeof p.leaderboardGroupId === 'string'
+        ? p.leaderboardGroupId.trim()
+        : cur.leaderboardGroupId,
+    leaderboardGroupName:
+      typeof p.leaderboardGroupName === 'string'
+        ? p.leaderboardGroupName.trim()
+        : cur.leaderboardGroupName,
+    leaderboardTime:
+      typeof p.leaderboardTime === 'string' && /^\d{2}:\d{2}$/.test(p.leaderboardTime)
+        ? p.leaderboardTime
+        : cur.leaderboardTime,
   };
   saveCoachConfig(next);
   res.json({ ok: true, config: next });
@@ -3117,6 +3342,92 @@ app.post('/api/coach/send-idol-test', async (req, res) => {
   return res.status(sendRes.ok ? 200 : 400).json({
     ok: sendRes.ok,
     msg: sendRes.statusMessage,
+    state: { ...st, knownCreatorMilestones: undefined },
+  });
+});
+
+app.post('/api/coach/send-prime-stage-now', async (_req, res) => {
+  const zCfg = loadZaloConfig();
+  if (!zCfg.targetGroupId.trim()) {
+    return res.status(400).json({ ok: false, msg: 'Chưa cấu hình Nhóm Zalo Quản lý.' });
+  }
+  const vnNow = getVnTimeParts();
+  const snapshot = (await getFreshRealtimeSnapshotIfEnabled()) ?? getCachedIdolWebSnapshot();
+  const rtState = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildPrimeTimeStageAndPkMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
+  const sendRes = await sendRawZaloMessage(zCfg, msg);
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_pk_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: 'prime_stage_pk',
+    targetGroupId: zCfg.targetGroupId,
+    targetGroupName: zCfg.targetGroupName || zCfg.targetGroupId,
+    summary: 'Gửi tay Điểm danh Giờ Vàng & Gợi ý ghép PK',
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage,
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
+    state: { ...st, knownCreatorMilestones: undefined },
+  });
+});
+
+app.post('/api/coach/send-leaderboard-now', async (req, res) => {
+  const zCfg = loadZaloConfig();
+  const coachCfg = loadCoachConfig();
+  const targetGroupId = String(req.body?.targetGroupId || coachCfg.leaderboardGroupId || '').trim();
+  const targetGroupName = String(
+    req.body?.targetGroupName || coachCfg.leaderboardGroupName || targetGroupId
+  ).trim();
+  if (!targetGroupId) {
+    return res.status(400).json({
+      ok: false,
+      msg: 'Vui lòng nhập Group ID nhóm Zalo cộng đồng Idol (hoặc nhóm muốn gửi Bảng Đua Top) trước khi gửi!',
+    });
+  }
+  const vnNow = getVnTimeParts();
+  const snapshot = (await getFreshRealtimeSnapshotIfEnabled()) ?? getCachedIdolWebSnapshot();
+  const rtState = loadRealtimeState();
+  const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+  const msg = buildDailyKcLeaderboardMessage({
+    dataset,
+    snapshot,
+    dailyLedger: rtState.dailyLedger,
+    vnNow,
+  });
+  if (msg.includes('$')) {
+    return res.status(500).json({ ok: false, msg: 'Lỗi khóa an toàn: phát hiện ký tự USD trong bảng đua top.' });
+  }
+  const sendRes = await sendRawZaloMessage(zCfg, msg, {
+    groupId: targetGroupId,
+    groupName: targetGroupName,
+  });
+  const st = loadCoachState();
+  st.history.unshift({
+    id: `${Date.now()}_lb_manual`,
+    sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+    kind: 'daily_leaderboard',
+    targetGroupId,
+    targetGroupName,
+    summary: `Gửi tay Bảng Đua Top KC → ${targetGroupName}`,
+    ok: sendRes.ok,
+    statusMessage: sendRes.statusMessage,
+  });
+  saveCoachState(st);
+  return res.status(sendRes.ok ? 200 : 400).json({
+    ok: sendRes.ok,
+    msg: sendRes.statusMessage,
+    messagePreview: msg,
     state: { ...st, knownCreatorMilestones: undefined },
   });
 });

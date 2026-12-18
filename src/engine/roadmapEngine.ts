@@ -134,27 +134,38 @@ function buildRoadmapForRevenueLevel(
     );
   }
 
-  // Step 2: Critical Tier-Up candidates (currently at 2.5% jumping to 4.0%, e.g. emvixinh99)
+  // Step 2: Critical Retroactive Tier-Up candidates:
+  // - tier1_base jumping B1 -> B2 (0% -> 4% retroactive on ALL 80K = +$32!)
+  // - maintained jumping B(k) -> B(k+1) (2.5% -> 4.0% retroactive on ALL!)
   const upgradeFromMaintain = baseSummary.creatorEvaluations
-    .filter(
-      (ev) =>
-        ev.tierStatus === 'maintained' &&
-        ev.meetsActivityGate &&
-        ev.nextTierTargetDiamonds !== null &&
-        ev.diamondsToNextTier > 0 &&
-        ev.diamondsToNextTier <= Math.max(60_000, minAgencyGap)
-    )
+    .filter((ev) => {
+      if (!ev.meetsActivityGate || ev.nextTierTargetDiamonds === null || ev.diamondsToNextTier <= 0) {
+        return false;
+      }
+      const nextTier = ev.currentTier + 1;
+      if (nextTier <= ev.creator.prevMonthTier) return false;
+      if (ev.tierStatus === 'maintained') {
+        return ev.diamondsToNextTier <= Math.max(60_000, minAgencyGap);
+      }
+      if (ev.tierStatus === 'tier1_base' && ev.currentTier === 1 && ev.creator.diamonds >= 25_000) {
+        const dailyNeed = ev.diamondsToNextTier / remainingDays;
+        const realDailyPace = ev.creator.diamonds / elapsedDays;
+        return ev.diamondsToNextTier <= 55_000 && dailyNeed <= Math.max(12_000, realDailyPace * 4.5);
+      }
+      return false;
+    })
     .sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
 
   for (const ev of upgradeFromMaintain) {
     if (allocatedDiamonds >= minAgencyGap && ev.diamondsToNextTier > 45_000) continue;
     const mult = (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
+    const jumpDesc = ev.tierRate === 0 ? '0% → 4%' : '2.5% → 4%';
     addCreatorTask(
       ev.creator.id,
       ev.diamondsToNextTier,
       0,
       0,
-      `Lên Bậc ${ev.currentTier + 1} (2.5% → 4%)`,
+      `Lên Bậc ${ev.currentTier + 1} (${jumpDesc})`,
       mult
     );
   }

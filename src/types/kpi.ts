@@ -676,6 +676,20 @@ export interface ManagementCoachConfig {
   personalDailyGoalReminder: boolean; // default true
   personalReminderTime: string; // default "19:30"
   personalMilestoneCongrats: boolean; // default true
+  // Revenue Accelerator Features A/B/D (Dec 18 upgrade)
+  /** Feature A: Alert management when an Idol is LIVE >= N mins with low KC or low viewers */
+  liveStruggleAlertEnabled: boolean; // default true
+  liveStruggleMinMinutes: number; // default 45
+  liveStruggleMaxKc: number; // default 100
+  liveStruggleMinViewers: number; // default 5
+  /** Feature B: Prime-Time Empty Stage & Smart PK Pairing alerts -> Management Group */
+  primeStageAlertEnabled: boolean; // default true
+  primeStageTimes: string[]; // default ["20:30", "21:30"]
+  /** Feature D: Daily/Weekly USD-Free KC Leaderboard -> Optional Idol Community Group (OFF by default!) */
+  leaderboardEnabled: boolean; // default false until user sets target community group
+  leaderboardGroupId: string; // default ""
+  leaderboardGroupName: string; // default ""
+  leaderboardTime: string; // default "23:30"
 }
 
 export interface CoachDeliveryLog {
@@ -686,7 +700,10 @@ export interface CoachDeliveryLog {
     | 'sprint_countdown'
     | 'personal_short_live'
     | 'personal_daily_goal'
-    | 'personal_milestone_win';
+    | 'personal_milestone_win'
+    | 'live_struggle'
+    | 'prime_stage_pk'
+    | 'daily_leaderboard';
   creatorId?: string;
   targetGroupId: string;
   targetGroupName: string;
@@ -708,7 +725,85 @@ export interface ManagementCoachState {
   personalMilestoneSentKeys: string[]; // e.g. "2026-12_ubb3008_act2"
   /** baseline tracker for milestone celebration (prevents spamming old achievements!) */
   knownCreatorMilestones: Record<string, { month: string; tier: number; activityLevel: number }>;
+  /** daily dedup for Revenue Accelerator Feature A / B / D */
+  liveStruggleSentToday: string[];
+  completedPrimeStageSlotsToday: string[];
+  lastLeaderboardSentDate: string | null;
   history: CoachDeliveryLog[];
+}
+
+export type IdolXRayCategory =
+  | 'pillar_slump'
+  | 'pk_goldmine'
+  | 'low_efficiency'
+  | 'churned_from_prev'
+  | 'star_performer'
+  | 'inactive_zero';
+
+export interface IdolXRayRecord {
+  creatorId: string;
+  category: IdolXRayCategory;
+  categoryLabel: string;
+  diamonds: number;
+  battleDiamonds: number;
+  pkSharePct: number;
+  liveHours: number;
+  validLiveDays: number;
+  kcPerHour: number;
+  prevMonthTier: number;
+  currentTier: number;
+  prevMonthDiamonds: number;
+  tierRatePct: number;
+  nextRetroJumpLabel: string | null;
+  nextRetroJumpGapKc: number | null;
+  nextRetroJumpUsd: number | null;
+  actionAdvice: string;
+  isLiveNow: boolean;
+  viewersNow: number;
+  todayMinutes: number;
+  todayDiamonds: number;
+}
+
+export interface PkPairingSuggestion {
+  type: 'cross_pull' | 'peer_pk' | 'rookie_2v2';
+  typeLabel: string;
+  idols: string[];
+  onlineCount: number;
+  reason: string;
+  suggestedSlot: string;
+}
+
+export interface LiveStruggleItem {
+  creatorId: string;
+  liveDurationMinutes: number;
+  todayLiveMinutes: number;
+  diamondsToday: number;
+  viewers: number;
+  reason: 'low_kc' | 'low_viewers' | 'both';
+  kcPerHourHistorical: number;
+  pkSharePct: number;
+}
+
+export interface AgencyXRayReport {
+  month: string;
+  totalCreators: number;
+  activeCreators: number;
+  zeroKcCreators: number;
+  agencyPkSharePct: number;
+  earlyDailyAvgKc: number | null;
+  recentDailyAvgKc: number | null;
+  paceChangePct: number | null;
+  counts: {
+    pillar_slump: number;
+    pk_goldmine: number;
+    low_efficiency: number;
+    churned_from_prev: number;
+    star_performer: number;
+    inactive_zero: number;
+  };
+  records: IdolXRayRecord[];
+  pkPairings: PkPairingSuggestion[];
+  liveStrugglesNow: LiveStruggleItem[];
 }
 
 export interface KeepVsBounceRecommendation {

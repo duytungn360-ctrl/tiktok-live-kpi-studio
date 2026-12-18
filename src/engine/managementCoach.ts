@@ -45,6 +45,17 @@ export function getDefaultManagementCoachConfig(): ManagementCoachConfig {
     personalDailyGoalReminder: true,
     personalReminderTime: '19:30',
     personalMilestoneCongrats: true,
+    // Revenue Accelerator Features A/B/D
+    liveStruggleAlertEnabled: true,
+    liveStruggleMinMinutes: 45,
+    liveStruggleMaxKc: 100,
+    liveStruggleMinViewers: 5,
+    primeStageAlertEnabled: true,
+    primeStageTimes: ['20:30', '21:30'],
+    leaderboardEnabled: false,
+    leaderboardGroupId: '',
+    leaderboardGroupName: '',
+    leaderboardTime: '23:30',
   };
 }
 
@@ -58,6 +69,9 @@ export function getInitialManagementCoachState(): ManagementCoachState {
     personalDailyGoalSentToday: [],
     personalMilestoneSentKeys: [],
     knownCreatorMilestones: {},
+    liveStruggleSentToday: [],
+    completedPrimeStageSlotsToday: [],
+    lastLeaderboardSentDate: null,
     history: [],
   };
 }
@@ -323,19 +337,25 @@ export function buildFinalSprintCountdownMessage(params: {
     lines.push(`• 🏆 Đã chạm trần Quỹ 3 cao nhất (${(curRev.currentRate * 100).toFixed(0)}%)!`);
   }
 
-  // 2. Top 3 High-ROI 4% Tier-Up Domino Candidates
+  // 2. Top 3 High-ROI Retroactive 4% Tier-Up Domino Candidates
+  // STRICT Backstage rule: ONLY Idols currently < 4% whose nextTier > prevMonthTier trigger a retroactive jump (0%->4% or 2.5%->4%)!
   const highRoiUps = summary.creatorEvaluations
     .map((ev) => {
+      if (ev.tierRate >= TIER_UP_RATE) return null; // Already earning 4% on every diamond — no retroactive jump!
       const nextTier = Math.max(ev.currentTier + 1, 2);
-      if (nextTier > 5) return null;
-      if (nextTier <= ev.creator.prevMonthTier) return null; // handled in Keep-vs-Bounce below
+      if (nextTier > 10) return null;
+      if (nextTier <= ev.creator.prevMonthTier) return null; // Dropped pillar -> handled in Keep-vs-Bounce below
       const targetKc = getMinDiamondsForTier(nextTier);
       const gap = Math.max(0, targetKc - ev.creator.diamonds);
       if (gap <= 0 || gap > 120_000) return null;
       const newBonus = floorCents(targetKc * DIAMOND_TO_USD * TIER_UP_RATE);
       const gainUsd = Math.max(0, floorCents(newBonus - ev.tierBonus));
       const roi = gainUsd / (gap / 1000);
-      return { ev, nextTier, gap, gainUsd, roi };
+      const jumpLabel = ev.tierRate === 0 ? '0%→4%' : '2.5%→4%';
+      const gateNote = ev.meetsActivityGate
+        ? ''
+        : ` [cần đủ ${ev.requiredTierDays}d/${formatHoursCeil(ev.requiredTierHours)}]`;
+      return { ev, nextTier, gap, gainUsd, roi, jumpLabel, gateNote };
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .sort((a, b) => b.roi - a.roi)
@@ -343,12 +363,12 @@ export function buildFinalSprintCountdownMessage(params: {
 
   if (highRoiUps.length > 0) {
     lines.push('');
-    lines.push(`🚀 2. MỎ VÀNG 4% (ĐẨY 1 KÈO PK ĂN ĐÔI QUỸ 1 + QUỸ 3):`);
+    lines.push(`🚀 2. MỎ VÀNG HỒI TỐ 4% (ĐẨY 1 KÈO PK ĂN ĐÔI QUỸ 1 + QUỸ 3):`);
     highRoiUps.forEach((x, idx) => {
       const rt = rtIndex.fresh ? rtIndex.byId.get(normalizeIdolHandle(x.ev.creator.id)) : undefined;
       const liveTag = rt?.isLive ? ' [🔴 Đang LIVE]' : '';
       lines.push(
-        `  ${idx + 1}. @${x.ev.creator.id} → thiếu ${formatDiamonds(x.gap)} KC lên B${x.nextTier} (+${formatUsd(x.gainUsd)} · ROI ${formatUsd(x.roi)}/1K KC)${liveTag}`
+        `  ${idx + 1}. @${x.ev.creator.id} → thiếu ${formatDiamonds(x.gap)} KC lên B${x.nextTier} (${x.jumpLabel}, +${formatUsd(x.gainUsd)} · ROI ${formatUsd(x.roi)}/1K KC)${x.gateNote}${liveTag}`
       );
     });
   }
