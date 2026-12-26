@@ -695,6 +695,53 @@ export async function runBackstageAutoSync(
       );
     }
 
+    // 8. Ecosystem Sync v4 — Cards 5, 6, 7 (Star Breakthrough: Active Interaction +1%, Consistent Presence +0.5%, Breakthrough +1%)
+    // Clicking each card also triggers Backstage's own get_anchor_settle_detail_v2 JSON (exact ContentPerformanceQualifiedDaysMtd / LiveActivityQualifiedDaysMtd / ValidLiveSession25MinRatioL30D)!
+    const breakthroughCards: Array<{
+      pattern: RegExp;
+      field: 'activeInteractionDays' | 'consistentPresenceDays' | 'starDays';
+    }> = [
+      { pattern: /tương tác tích cực|active interaction/i, field: 'activeInteractionDays' },
+      { pattern: /hiện diện nhất quán|consistent presence/i, field: 'consistentPresenceDays' },
+      { pattern: /đột phá|breakthrough/i, field: 'starDays' },
+    ];
+    for (const bc of breakthroughCards) {
+      const cardLoc = page
+        .locator('#combination-task-group [id^="task-card-"], [data-id^="task-card-"]')
+        .filter({ hasText: bc.pattern })
+        .first();
+      if ((await cardLoc.count()) === 0) continue;
+      await cardLoc.click({ force: true }).catch(() => {});
+      await page.waitForTimeout(1600);
+      await switchToCreatorView(page);
+      await ensureEligibleTab(page);
+      await collectTableAcrossPages(
+        page,
+        3,
+        (cells, headers) => {
+          if (cells.length < 4) return;
+          const nameCol = findHeaderCol(headers, [/nhà sáng tạo|creator/i], 1);
+          const daysCol = findHeaderCol(
+            headers,
+            [/số ngày|đủ điều kiện|ngày đạt|qualified|tiến độ/i],
+            3
+          );
+          const ratioCol = findHeaderCol(headers, [/25\s*phút|25\s*min|tỷ lệ phiên|ratio/i], -1);
+          const name = cells[nameCol];
+          const dayMatch = (cells[daysCol] || '').match(/(\d+)\s*d\b/i);
+          const ratioMatch =
+            ratioCol >= 0 ? (cells[ratioCol] || '').match(/([\d.,]+)\s*%/) : null;
+          const patch: Partial<BackstageSyncCreatorInput> = {
+            starBreakthroughEligible: true,
+          };
+          if (dayMatch) patch[bc.field] = parseInt(dayMatch[1], 10);
+          if (ratioMatch) patch.longSessionRatePct = parseBackstageNumber(ratioMatch[1]);
+          upsertCreator(name, patch);
+        },
+        false
+      );
+    }
+
     // Merge intercepted JSON enrichment (prefer exact API float hours/prevMonthDiamonds when available!)
     for (const [key, apiData] of apiCreatorDetails.entries()) {
       const existing = creatorMap.get(key);
@@ -957,22 +1004,54 @@ export async function runBackstageWatchdogScan(
       if (badgeNum > 0) unreadTotal = badgeNum;
     }
 
-    // 2. Read Violation Center DOM table rows (8 columns: Reason | Account | Time | Penalty | Status | Deadline | Manager | Action)
-    const violationRows = await readVisibleSemiTableRows(page);
+    // 2. Read Violation Center DOM table rows using HEADER-AWARE column mapping!
+    // Production Bug Fix #3: Never read count column ("1") as creatorId ("@1") — dynamically map by table header!
+    const { headers: violHeaders, rows: violationRows } = await readVisibleSemiTableWithHeaders(page);
+    const reasonCol = findHeaderCol(violHeaders, [/lý do|vi phạm|reason|violation/i], 0);
+    const accountCol = findHeaderCol(
+      violHeaders,
+      [/nhà sáng tạo|tài khoản|creator|account|anchor|người dùng/i],
+      -1
+    );
+    const timeCol = findHeaderCol(violHeaders, [/thời gian|ngày|time|date/i], 2);
+    const penaltyCol = findHeaderCol(violHeaders, [/hình phạt|xử phạt|penalty|hậu quả/i], 3);
+    const statusCol = findHeaderCol(violHeaders, [/trạng thái|kháng cáo|status|appeal/i], 4);
+    const deadlineCol = findHeaderCol(violHeaders, [/hạn|deadline|thời hạn/i], 5);
+    const managerCol = findHeaderCol(violHeaders, [/quản lý|đại diện|manager|agent/i], 6);
+
     for (const cells of violationRows) {
-      if (cells.length < 6) continue;
-      const reason = (cells[0] || '').trim();
+      if (cells.length < 4) continue;
+      const reason = (cells[reasonCol] || cells[0] || '').trim();
       if (!reason || reason.toLowerCase().includes('chưa có dữ liệu')) continue;
-      const rawAccount = (cells[1] || '').split(/\r?\n/)[0].trim().replace(/^@/, '');
-      const violationTime = (cells[2] || '').replace(/\r?\n/g, ' ').trim();
-      const penalty = (cells[3] || '').replace(/\r?\n/g, ' / ').trim();
-      const appealStatus = (cells[4] || '').replace(/\r?\n/g, ' ').trim();
-      const appealDeadline = (cells[5] || '').replace(/\r?\n/g, ' ').trim();
-      const manager = (cells[6] || '').trim();
-      const vid = `${ym}_${rawAccount || 'unknown'}_${violationTime}_${reason.slice(0, 32)}`;
+
+      let rawAccount =
+        accountCol >= 0 && accountCol < cells.length
+          ? (cells[accountCol] || '').split(/\r?\n/)[0].trim().replace(/^@/, '')
+          : '';
+      // Reject purely numeric count cells like "1", "2" (grouped violation summary table!)
+      if (!rawAccount || /^\d+$/.test(rawAccount)) {
+        const handleCell = cells.find(
+          (c, idx) =>
+            idx !== reasonCol &&
+            /@[a-z0-9._]{2,}/i.test(c)
+        );
+        if (handleCell) {
+          const m = handleCell.match(/@([a-z0-9._]{2,})/i);
+          rawAccount = m ? m[1] : '';
+        } else {
+          rawAccount = '';
+        }
+      }
+      const violationTime = (cells[timeCol] || '').replace(/\r?\n/g, ' ').trim();
+      const penalty = (cells[penaltyCol] || '').replace(/\r?\n/g, ' / ').trim();
+      const appealStatus = (cells[statusCol] || '').replace(/\r?\n/g, ' ').trim();
+      const appealDeadline = (cells[deadlineCol] || '').replace(/\r?\n/g, ' ').trim();
+      const manager = (cells[managerCol] || '').trim();
+      const creatorLabel = rawAccount || 'Xem chi tiết trên Backstage';
+      const vid = `${ym}_${rawAccount || 'summary'}_${violationTime}_${reason.slice(0, 32)}`;
       violationMap.set(vid, {
         id: vid,
-        creatorId: rawAccount || 'Không rõ',
+        creatorId: creatorLabel,
         reason,
         violationTime,
         penalty,

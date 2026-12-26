@@ -56,6 +56,8 @@ export function getDefaultManagementCoachConfig(): ManagementCoachConfig {
     leaderboardGroupId: '',
     leaderboardGroupName: '',
     leaderboardTime: '23:30',
+    contractRenewalAlertEnabled: true,
+    forwardViolationToIdolEnabled: true,
   };
 }
 
@@ -72,6 +74,7 @@ export function getInitialManagementCoachState(): ManagementCoachState {
     liveStruggleSentToday: [],
     completedPrimeStageSlotsToday: [],
     lastLeaderboardSentDate: null,
+    contractAlertedKeys: [],
     history: [],
   };
 }

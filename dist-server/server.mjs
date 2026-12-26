@@ -1255,6 +1255,11 @@ function parseIdolWebPayload(rawPayload) {
         zaloGroupName = String(firstGrp.group_name || firstGrp.name || "").trim();
       }
     }
+    const rawContractDays = r.contract_days_left;
+    const parsedContractDays = rawContractDays !== null && rawContractDays !== void 0 && rawContractDays !== "" && Number.isFinite(Number(rawContractDays)) ? Math.round(Number(rawContractDays)) : null;
+    const contractStart = String(r.contract_start || "").trim() || void 0;
+    const contractEnd = String(r.contract_end || "").trim() || void 0;
+    const agent = String(r.agent || r.agent_email || "").trim() || void 0;
     out.push({
       creatorId,
       displayId,
@@ -1273,6 +1278,10 @@ function parseIdolWebPayload(rawPayload) {
       offlineText,
       offlineDays,
       groupName: String(r.group_name || "").trim() || void 0,
+      agent,
+      contractStart,
+      contractEnd,
+      contractDaysLeft: parsedContractDays,
       zaloGroupId: zaloGroupId || void 0,
       zaloGroupName: zaloGroupName || void 0
     });
@@ -1580,7 +1589,7 @@ function evaluateRealtimeEventAlerts(params) {
   const nowSec = Math.floor(nowMs / 1e3);
   const isSameDay = state.alertDate === vnNow.dateStr;
   const alertedShortSet = new Set(isSameDay ? state.alertedShortLiveIds : []);
-  const alertedNearSet = new Set(isSameDay ? state.alertedNearTierKeys : []);
+  const alertedNearSet = new Set(state.alertedNearTierKeys || []);
   const byId = /* @__PURE__ */ new Map();
   for (const r of snapshot.records) {
     byId.set(normalizeIdolHandle(r.creatorId), r);
@@ -1649,16 +1658,29 @@ function evaluateRealtimeEventAlerts(params) {
       }
     }
     if (config.alertNearTierInLive && rec.isLive) {
-      const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
-      if (nextTierDef) {
-        const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
-        const nearKey = `${key}_B${nextTierDef.tier}`;
-        if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
+      let targetTier = null;
+      let targetActionLabel = "";
+      if (adjEv.creator.prevMonthTier >= 2 && adjEv.currentTier < adjEv.creator.prevMonthTier) {
+        targetTier = adjEv.creator.prevMonthTier;
+        targetActionLabel = `gi\u1EEF B\u1EADc ${targetTier} (m\u1EDF l\u1EA1i m\u1ED1c 2.5%)`;
+      } else {
+        const nextT = adjEv.currentTier + 1;
+        if (nextT <= 10 && nextT > adjEv.creator.prevMonthTier) {
+          targetTier = nextT;
+          targetActionLabel = adjEv.tierRate < 0.04 ? `l\xEAn B\u1EADc ${targetTier} (nh\u1EA3y h\u1ED3i t\u1ED1 4%)` : `ch\u1EA1m B\u1EADc ${targetTier}`;
+        }
+      }
+      const targetTierDef = targetTier ? TIER_THRESHOLDS.find((t) => t.tier === targetTier) : null;
+      if (targetTierDef) {
+        const gap = targetTierDef.minDiamonds - adjEv.creator.diamonds;
+        const nearKey = `${dataset.month}_${key}_B${targetTierDef.tier}`;
+        const legacyNearKey = `${key}_B${targetTierDef.tier}`;
+        if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey) && !alertedNearSet.has(legacyNearKey)) {
           const msg = [
             `\u{1F525} \u0110\u1EA8Y K\xC8O NGAY (REALTIME \u2014 ${vnNow.timeStr})`,
             `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
             `\u2022 @${baseEv.creator.id} \u0111ang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` \xB7 ${rec.viewers} m\u1EAFt xem` : ""}) \u2014 h\xF4m nay \u0111\xE3 +${formatDiamonds(rec.diamondsToday)} KC!`,
-            `\u2022 L\u0169y k\u1EBF \u0111\u1ED1i chi\u1EBFu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC \u2192 CH\u1EC8 THI\u1EBEU ${formatDiamonds(gap)} KC l\xE0 l\xEAn B\u1EADc ${nextTierDef.tier}!`,
+            `\u2022 L\u0169y k\u1EBF \u0111\u1ED1i chi\u1EBFu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(targetTierDef.minDiamonds)} KC \u2192 CH\u1EC8 THI\u1EBEU ${formatDiamonds(gap)} KC l\xE0 ${targetActionLabel}!`,
             `\u{1F449} Qu\u1EA3n l\xFD v\xE0o h\u1ED7 tr\u1EE3 gh\xE9p k\xE8o PK / b\u01A1m th\u1EBB b\xF9ng n\u1ED5 ch\u1ED1t m\u1ED1c ngay trong phi\xEAn n\xE0y nh\xE9!`
           ].join("\n");
           alertedNearSet.add(nearKey);
@@ -1666,7 +1688,7 @@ function evaluateRealtimeEventAlerts(params) {
             kind: "near_tier_live",
             creatorId: baseEv.creator.id,
             dedupKey: nearKey,
-            summary: `@${baseEv.creator.id} \u0111ang LIVE, thi\u1EBFu ${formatDiamonds(gap)} KC l\xEAn B\u1EADc ${nextTierDef.tier}`,
+            summary: `@${baseEv.creator.id} \u0111ang LIVE, thi\u1EBFu ${formatDiamonds(gap)} KC ${targetActionLabel}`,
             message: msg
           });
         }
@@ -1817,7 +1839,9 @@ function getDefaultManagementCoachConfig() {
     leaderboardEnabled: false,
     leaderboardGroupId: "",
     leaderboardGroupName: "",
-    leaderboardTime: "23:30"
+    leaderboardTime: "23:30",
+    contractRenewalAlertEnabled: true,
+    forwardViolationToIdolEnabled: true
   };
 }
 function getInitialManagementCoachState() {
@@ -1833,6 +1857,7 @@ function getInitialManagementCoachState() {
     liveStruggleSentToday: [],
     completedPrimeStageSlotsToday: [],
     lastLeaderboardSentDate: null,
+    contractAlertedKeys: [],
     history: []
   };
 }
@@ -4775,6 +4800,204 @@ function buildDailyKcLeaderboardMessage(params) {
   return stripUsdStrict2(lines.join("\n").trim());
 }
 
+// src/engine/ecosystemSync.ts
+function stripUsdStrict3(text) {
+  return text.replace(/\$[\d.,]+/g, "").replace(/\$/g, "").trim();
+}
+function buildEcosystemSyncAudit(params) {
+  const { dataset, snapshot, mappedPrivateGroups } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const rtIndex = indexRealtimeRecords(snapshot, 4 * 60 * 6e4, nowMs);
+  const port8080Available = rtIndex.fresh && rtIndex.byId.size > 0;
+  const summary = evaluateMonth(dataset);
+  const mappedById = new Map(
+    (mappedPrivateGroups || []).map((m) => [normalizeIdolHandle(m.creatorId), m])
+  );
+  const bsSet = /* @__PURE__ */ new Set();
+  let matchedCount = 0;
+  const missingIn8080Active = [];
+  const missingPrivateZaloGroup = [];
+  const contractAlerts = [];
+  const starBreakthroughWatch = [];
+  const agentMap = /* @__PURE__ */ new Map();
+  for (const ev of summary.creatorEvaluations) {
+    const c = ev.creator;
+    if (!c.id || c.id === "-") continue;
+    const cid = normalizeIdolHandle(c.id);
+    bsSet.add(cid);
+    const rec = port8080Available ? rtIndex.byId.get(cid) : void 0;
+    if (rec) {
+      matchedCount += 1;
+    } else if (port8080Available && (c.diamonds > 0 || c.validLiveDays > 0 || c.prevMonthDiamonds >= 5e3)) {
+      missingIn8080Active.push({
+        creatorId: c.id,
+        diamonds: c.diamonds,
+        validLiveDays: c.validLiveDays,
+        liveHours: Math.round(c.liveHours * 10) / 10,
+        prevMonthDiamonds: c.prevMonthDiamonds
+      });
+    }
+    const agentLabel = rec?.agent && rec.agent.trim() || rec?.groupName && rec.groupName.trim() || c.manager && c.manager.trim() || "Ch\u01B0a g\xE1n qu\u1EA3n l\xFD";
+    if (port8080Available && c.diamonds >= 5e3) {
+      const m = mappedById.get(cid);
+      if (m && !m.isSafePrivateGroup) {
+        missingPrivateZaloGroup.push({
+          creatorId: c.id,
+          diamonds: c.diamonds,
+          agent: agentLabel
+        });
+      }
+    }
+    if (rec && typeof rec.contractDaysLeft === "number" && rec.contractDaysLeft >= 0 && rec.contractDaysLeft <= 60 && (c.diamonds >= 1e4 || c.prevMonthDiamonds >= 15e3 || c.prevMonthTier >= 2)) {
+      const urgency = rec.contractDaysLeft <= 14 ? "critical_14d" : rec.contractDaysLeft <= 30 ? "warning_30d" : "upcoming_60d";
+      contractAlerts.push({
+        creatorId: c.id,
+        diamonds: c.diamonds,
+        contractEnd: rec.contractEnd || `C\xF2n ${rec.contractDaysLeft} ng\xE0y`,
+        contractDaysLeft: rec.contractDaysLeft,
+        urgency,
+        agent: agentLabel
+      });
+    }
+    if ((c.starMaintainEligible || c.starBreakthroughEligible) && (c.diamonds >= 1e3 || c.prevMonthDiamonds >= 1e4)) {
+      const kind = c.starMaintainEligible ? "maintain" : "breakthrough";
+      const potentialExtraRatePct = kind === "maintain" ? 2 : 2.5;
+      const alreadyEarnedRate = kind === "maintain" ? ev.starMaintainRate * 100 : (ev.activeInteractionRate + ev.consistentPresenceRate + ev.starBreakthroughRate) * 100;
+      const remainingRate = Math.max(0, potentialExtraRatePct - alreadyEarnedRate);
+      const potentialExtraUsd = floorCents(c.diamonds * DIAMOND_TO_USD * (remainingRate / 100));
+      starBreakthroughWatch.push({
+        creatorId: c.id,
+        diamonds: c.diamonds,
+        kind,
+        starDays: c.starDays,
+        activeInteractionDays: c.activeInteractionDays,
+        consistentPresenceDays: c.consistentPresenceDays,
+        longSessionRatePct: typeof c.longSessionRatePct === "number" && Number.isFinite(c.longSessionRatePct) ? c.longSessionRatePct : null,
+        potentialExtraRatePct,
+        potentialExtraUsd
+      });
+    }
+    const bucket = agentMap.get(agentLabel) ?? {
+      agentName: agentLabel,
+      idolCount: 0,
+      activeIdols: 0,
+      totalDiamonds: 0,
+      totalHours: 0,
+      liveNowCount: 0,
+      done60mTodayCount: 0,
+      slumpingCount: 0
+    };
+    bucket.idolCount += 1;
+    if (c.diamonds > 0 || c.validLiveDays > 0 || c.liveHours > 0) bucket.activeIdols += 1;
+    bucket.totalDiamonds += c.diamonds;
+    bucket.totalHours += c.liveHours;
+    if (rec?.isLive) bucket.liveNowCount += 1;
+    if (rec && rec.todayLiveMinutes >= 60) bucket.done60mTodayCount += 1;
+    if (c.prevMonthTier >= 2 && ev.currentTier < c.prevMonthTier) bucket.slumpingCount += 1;
+    agentMap.set(agentLabel, bucket);
+  }
+  let onlyIn8080Count = 0;
+  if (port8080Available) {
+    for (const cid of rtIndex.byId.keys()) {
+      if (!bsSet.has(cid)) onlyIn8080Count += 1;
+    }
+  }
+  missingIn8080Active.sort((a, b) => b.diamonds - a.diamonds || b.prevMonthDiamonds - a.prevMonthDiamonds);
+  missingPrivateZaloGroup.sort((a, b) => b.diamonds - a.diamonds);
+  contractAlerts.sort((a, b) => a.contractDaysLeft - b.contractDaysLeft || b.diamonds - a.diamonds);
+  starBreakthroughWatch.sort((a, b) => b.diamonds - a.diamonds);
+  const agentScorecards = Array.from(agentMap.values()).map((a) => ({
+    agentName: a.agentName,
+    idolCount: a.idolCount,
+    activeIdols: a.activeIdols,
+    totalDiamonds: a.totalDiamonds,
+    avgKcPerHour: a.totalHours >= 0.5 ? Math.round(a.totalDiamonds / a.totalHours) : 0,
+    liveNowCount: a.liveNowCount,
+    done60mTodayCount: a.done60mTodayCount,
+    slumpingCount: a.slumpingCount
+  })).sort((a, b) => b.totalDiamonds - a.totalDiamonds || b.activeIdols - a.activeIdols);
+  return {
+    port8080Available,
+    port8080FetchedAtVn: snapshot?.fetchedAtVn ?? null,
+    backstageTotal: bsSet.size,
+    port8080Total: port8080Available ? rtIndex.byId.size : 0,
+    matchedCount,
+    missingIn8080Active,
+    missingPrivateZaloGroup,
+    onlyIn8080Count,
+    contractAlerts,
+    agentScorecards,
+    starBreakthroughWatch
+  };
+}
+function detectContractRenewalAlerts(params) {
+  const { audit, config, state, vnNow } = params;
+  if (config.contractRenewalAlertEnabled === false || audit.contractAlerts.length === 0) {
+    return { alertsToSend: [] };
+  }
+  const seen = new Set(state.contractAlertedKeys || []);
+  const alertsToSend = [];
+  for (const item of audit.contractAlerts) {
+    const cid = normalizeIdolHandle(item.creatorId);
+    const dedupKey = `${cid}_${item.urgency}`;
+    if (seen.has(dedupKey)) continue;
+    const tag = item.urgency === "critical_14d" ? "\u{1F6A8} KH\u1EA8N C\u1EA4P (\u2264 14 NG\xC0Y)" : item.urgency === "warning_30d" ? "\u26A0\uFE0F C\u1EA2NH B\xC1O (\u2264 30 NG\xC0Y)" : "\u{1F4C5} S\u1EAEP T\u1EDAI H\u1EA0N (\u2264 60 NG\xC0Y)";
+    const msg = [
+      `${tag} \u2014 H\u1EE2P \u0110\u1ED2NG IDOL S\u1EAEP H\u1EBET H\u1EA0N (${vnNow.displayDate})`,
+      `\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501`,
+      `\u2022 @${item.creatorId} (doanh s\u1ED1 th\xE1ng: ${formatDiamonds(item.diamonds)} KC \xB7 Ph\u1EE5 tr\xE1ch: ${item.agent})`,
+      `\u2022 Th\u1EDDi h\u1EA1n H\u0110 (Port 8080): c\xF2n ${item.contractDaysLeft} ng\xE0y (h\u1EBFt h\u1EA1n: ${item.contractEnd}).`,
+      `\u{1F449} Li\xEAn h\u1EC7 1-1 ch\u0103m s\xF3c & ch\u1ED1t gia h\u1EA1n s\u1EDBm k\u1EBBo \u0111\u1ED1i th\u1EE7 k\xE9o m\u1EA5t tr\u1EE5 c\u1ED9t nh\xE9!`
+    ].join("\n");
+    alertsToSend.push({
+      creatorId: item.creatorId,
+      dedupKey,
+      summary: `H\u0110 @${item.creatorId} c\xF2n ${item.contractDaysLeft} ng\xE0y (${item.contractEnd})`,
+      message: msg
+    });
+  }
+  return { alertsToSend };
+}
+function buildPersonalViolationForwardMessages(params) {
+  const { newViolations, mappedPrivateGroups, coachConfig, managementGroupId, vnNow } = params;
+  if (!coachConfig.directIdolCoachingEnabled || coachConfig.forwardViolationToIdolEnabled === false || newViolations.length === 0) {
+    return [];
+  }
+  const mgmtGid = String(managementGroupId || "").trim();
+  const byId = new Map(mappedPrivateGroups.map((m) => [normalizeIdolHandle(m.creatorId), m]));
+  const out = [];
+  for (const v of newViolations) {
+    const cid = normalizeIdolHandle(v.creatorId);
+    if (!cid || /^\d+$/.test(cid) || cid.includes("backstage") || cid.includes("kh\xF4ng r\xF5")) {
+      continue;
+    }
+    const target = byId.get(cid);
+    if (!target || !target.isSafePrivateGroup || !target.optedIn || !target.groupId) {
+      continue;
+    }
+    if (mgmtGid && target.groupId === mgmtGid) continue;
+    const deadlineNote = v.appealDeadline ? `H\u1EA1n kh\xE1ng c\xE1o: ${v.appealDeadline}.` : "C\u1EA7n ki\u1EC3m tra & kh\xE1ng c\xE1o s\u1EDBm trong v\xF2ng 24 gi\u1EDD.";
+    const msg = stripUsdStrict3(
+      [
+        `\u26A0\uFE0F NH\u1EAEC KH\u1EA8N PH\xD2NG LIVE \u2014 PH\xC1T HI\u1EC6N C\u1EA2NH B\xC1O T\u1EEA TIKTOK (${vnNow.timeStr})`,
+        `Ch\xE0o em @${target.displayId}, h\u1EC7 th\u1ED1ng Backstage v\u1EEBa ghi nh\u1EADn 1 c\u1EA3nh b\xE1o tr\xEAn ph\xF2ng LIVE c\u1EE7a em:`,
+        `\u2022 L\xFD do: ${v.reason}`,
+        v.penalty ? `\u2022 H\xECnh th\u1EE9c: ${v.penalty}` : "",
+        `\u2022 ${deadlineNote}`,
+        `\u{1F449} Em \u0111i\u1EC1u ch\u1EC9nh ngay n\u1ED9i dung/g\xF3c m\xE1y tr\xE1nh b\u1ECB kh\xF3a phi\xEAn v\xE0 nh\u1EAFn ngay cho anh n\u1EBFu c\u1EA7n h\u1ED7 tr\u1EE3 g\u1EEDi kh\xE1ng c\xE1o 1-1 nh\xE9!`
+      ].filter(Boolean).join("\n")
+    );
+    out.push({
+      creatorId: target.displayId,
+      targetGroupId: target.groupId,
+      targetGroupName: target.groupName,
+      summary: `Chuy\u1EC3n ti\u1EBFp c\u1EA3nh b\xE1o Vi ph\u1EA1m Backstage \u2192 nh\xF3m ri\xEAng @${target.displayId}`,
+      message: msg
+    });
+  }
+  return out;
+}
+
 // src/engine/watchdogEngine.ts
 function getDefaultWatchdogConfig() {
   return {
@@ -5127,10 +5350,6 @@ async function readVisibleSemiTableWithHeaders(page) {
     );
     return { headers, rows };
   });
-}
-async function readVisibleSemiTableRows(page) {
-  const { rows } = await readVisibleSemiTableWithHeaders(page);
-  return rows;
 }
 function findHeaderCol(headers, patterns, fallback) {
   for (const re of patterns) {
@@ -5519,6 +5738,44 @@ async function runBackstageAutoSync(rootDir, config, source) {
         false
       );
     }
+    const breakthroughCards = [
+      { pattern: /tương tác tích cực|active interaction/i, field: "activeInteractionDays" },
+      { pattern: /hiện diện nhất quán|consistent presence/i, field: "consistentPresenceDays" },
+      { pattern: /đột phá|breakthrough/i, field: "starDays" }
+    ];
+    for (const bc of breakthroughCards) {
+      const cardLoc = page.locator('#combination-task-group [id^="task-card-"], [data-id^="task-card-"]').filter({ hasText: bc.pattern }).first();
+      if (await cardLoc.count() === 0) continue;
+      await cardLoc.click({ force: true }).catch(() => {
+      });
+      await page.waitForTimeout(1600);
+      await switchToCreatorView(page);
+      await ensureEligibleTab(page);
+      await collectTableAcrossPages(
+        page,
+        3,
+        (cells, headers) => {
+          if (cells.length < 4) return;
+          const nameCol = findHeaderCol(headers, [/nhà sáng tạo|creator/i], 1);
+          const daysCol = findHeaderCol(
+            headers,
+            [/số ngày|đủ điều kiện|ngày đạt|qualified|tiến độ/i],
+            3
+          );
+          const ratioCol = findHeaderCol(headers, [/25\s*phút|25\s*min|tỷ lệ phiên|ratio/i], -1);
+          const name = cells[nameCol];
+          const dayMatch = (cells[daysCol] || "").match(/(\d+)\s*d\b/i);
+          const ratioMatch = ratioCol >= 0 ? (cells[ratioCol] || "").match(/([\d.,]+)\s*%/) : null;
+          const patch = {
+            starBreakthroughEligible: true
+          };
+          if (dayMatch) patch[bc.field] = parseInt(dayMatch[1], 10);
+          if (ratioMatch) patch.longSessionRatePct = parseBackstageNumber(ratioMatch[1]);
+          upsertCreator(name, patch);
+        },
+        false
+      );
+    }
     for (const [key, apiData] of apiCreatorDetails.entries()) {
       const existing = creatorMap.get(key);
       if (existing) {
@@ -5734,21 +5991,44 @@ async function runBackstageWatchdogScan(rootDir, config, monthKey) {
       }).catch(() => 0);
       if (badgeNum > 0) unreadTotal = badgeNum;
     }
-    const violationRows = await readVisibleSemiTableRows(page);
+    const { headers: violHeaders, rows: violationRows } = await readVisibleSemiTableWithHeaders(page);
+    const reasonCol = findHeaderCol(violHeaders, [/lý do|vi phạm|reason|violation/i], 0);
+    const accountCol = findHeaderCol(
+      violHeaders,
+      [/nhà sáng tạo|tài khoản|creator|account|anchor|người dùng/i],
+      -1
+    );
+    const timeCol = findHeaderCol(violHeaders, [/thời gian|ngày|time|date/i], 2);
+    const penaltyCol = findHeaderCol(violHeaders, [/hình phạt|xử phạt|penalty|hậu quả/i], 3);
+    const statusCol = findHeaderCol(violHeaders, [/trạng thái|kháng cáo|status|appeal/i], 4);
+    const deadlineCol = findHeaderCol(violHeaders, [/hạn|deadline|thời hạn/i], 5);
+    const managerCol = findHeaderCol(violHeaders, [/quản lý|đại diện|manager|agent/i], 6);
     for (const cells of violationRows) {
-      if (cells.length < 6) continue;
-      const reason = (cells[0] || "").trim();
+      if (cells.length < 4) continue;
+      const reason = (cells[reasonCol] || cells[0] || "").trim();
       if (!reason || reason.toLowerCase().includes("ch\u01B0a c\xF3 d\u1EEF li\u1EC7u")) continue;
-      const rawAccount = (cells[1] || "").split(/\r?\n/)[0].trim().replace(/^@/, "");
-      const violationTime = (cells[2] || "").replace(/\r?\n/g, " ").trim();
-      const penalty = (cells[3] || "").replace(/\r?\n/g, " / ").trim();
-      const appealStatus = (cells[4] || "").replace(/\r?\n/g, " ").trim();
-      const appealDeadline = (cells[5] || "").replace(/\r?\n/g, " ").trim();
-      const manager = (cells[6] || "").trim();
-      const vid = `${ym}_${rawAccount || "unknown"}_${violationTime}_${reason.slice(0, 32)}`;
+      let rawAccount = accountCol >= 0 && accountCol < cells.length ? (cells[accountCol] || "").split(/\r?\n/)[0].trim().replace(/^@/, "") : "";
+      if (!rawAccount || /^\d+$/.test(rawAccount)) {
+        const handleCell = cells.find(
+          (c, idx) => idx !== reasonCol && /@[a-z0-9._]{2,}/i.test(c)
+        );
+        if (handleCell) {
+          const m = handleCell.match(/@([a-z0-9._]{2,})/i);
+          rawAccount = m ? m[1] : "";
+        } else {
+          rawAccount = "";
+        }
+      }
+      const violationTime = (cells[timeCol] || "").replace(/\r?\n/g, " ").trim();
+      const penalty = (cells[penaltyCol] || "").replace(/\r?\n/g, " / ").trim();
+      const appealStatus = (cells[statusCol] || "").replace(/\r?\n/g, " ").trim();
+      const appealDeadline = (cells[deadlineCol] || "").replace(/\r?\n/g, " ").trim();
+      const manager = (cells[managerCol] || "").trim();
+      const creatorLabel = rawAccount || "Xem chi ti\u1EBFt tr\xEAn Backstage";
+      const vid = `${ym}_${rawAccount || "summary"}_${violationTime}_${reason.slice(0, 32)}`;
       violationMap.set(vid, {
         id: vid,
-        creatorId: rawAccount || "Kh\xF4ng r\xF5",
+        creatorId: creatorLabel,
         reason,
         violationTime,
         penalty,
@@ -7420,7 +7700,8 @@ function loadRealtimeState() {
           ...parsed,
           alertDate: isNewDay ? vnToday : parsed.alertDate ?? vnToday,
           alertedShortLiveIds: isNewDay ? [] : Array.isArray(parsed.alertedShortLiveIds) ? parsed.alertedShortLiveIds : [],
-          alertedNearTierKeys: isNewDay ? [] : Array.isArray(parsed.alertedNearTierKeys) ? parsed.alertedNearTierKeys : [],
+          // Production Bug Fix #2: Retain month-scoped near-tier keys across midnight VN!
+          alertedNearTierKeys: Array.isArray(parsed.alertedNearTierKeys) ? parsed.alertedNearTierKeys.slice(-200) : [],
           dailyLedger: parsed.dailyLedger && typeof parsed.dailyLedger === "object" ? parsed.dailyLedger : {},
           alertHistory: Array.isArray(parsed.alertHistory) ? parsed.alertHistory : []
         };
@@ -7478,6 +7759,7 @@ function loadCoachState() {
           liveStruggleSentToday: isNewDay ? [] : Array.isArray(parsed.liveStruggleSentToday) ? parsed.liveStruggleSentToday : [],
           completedPrimeStageSlotsToday: isNewDay ? [] : Array.isArray(parsed.completedPrimeStageSlotsToday) ? parsed.completedPrimeStageSlotsToday : [],
           lastLeaderboardSentDate: typeof parsed.lastLeaderboardSentDate === "string" ? parsed.lastLeaderboardSentDate : null,
+          contractAlertedKeys: Array.isArray(parsed.contractAlertedKeys) ? parsed.contractAlertedKeys.slice(-300) : [],
           history: Array.isArray(parsed.history) ? parsed.history : []
         };
       }
@@ -7964,6 +8246,58 @@ async function executeWatchdogScan(trigger) {
       });
     }
     saveWatchdogState(nextState);
+    if (!isBaselineInit && res.snapshot.violations.length > 0) {
+      const newlyDetectedViolations = res.snapshot.violations.filter(
+        (v) => !(v.id in prevState.seenViolationStates)
+      );
+      if (newlyDetectedViolations.length > 0) {
+        const coachCfg = loadCoachConfig();
+        if (coachCfg.directIdolCoachingEnabled && coachCfg.forwardViolationToIdolEnabled !== false) {
+          const rtState = loadRealtimeState();
+          const snapshot = getCachedIdolWebSnapshot();
+          const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const mapped = resolveMappedIdolPrivateGroups({
+            dataset,
+            snapshot,
+            dailyLedger: rtState.dailyLedger,
+            coachConfig: coachCfg,
+            managementGroupId: zCfg.targetGroupId
+          });
+          const forwards = buildPersonalViolationForwardMessages({
+            newViolations: newlyDetectedViolations,
+            mappedPrivateGroups: mapped,
+            coachConfig: coachCfg,
+            managementGroupId: zCfg.targetGroupId,
+            vnNow
+          });
+          if (forwards.length > 0) {
+            const coachState = loadCoachState();
+            const mgmtGid = String(zCfg.targetGroupId || "").trim();
+            for (const fw of forwards) {
+              if (!fw.targetGroupId || mgmtGid && fw.targetGroupId === mgmtGid || fw.message.includes("$")) {
+                continue;
+              }
+              const sendRes = await sendRawZaloMessage(zCfg, fw.message, {
+                groupId: fw.targetGroupId,
+                groupName: fw.targetGroupName
+              });
+              coachState.history.unshift({
+                id: `${Date.now()}_viol_${Math.random().toString(36).slice(2, 5)}`,
+                sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+                kind: "personal_violation_alert",
+                creatorId: fw.creatorId,
+                targetGroupId: fw.targetGroupId,
+                targetGroupName: fw.targetGroupName,
+                summary: fw.summary,
+                ok: sendRes.ok,
+                statusMessage: sendRes.statusMessage
+              });
+            }
+            saveCoachState(coachState);
+          }
+        }
+      }
+    }
     if (trigger === "auto") {
       console.log(
         `[WATCHDOG] \u2705 ${nextState.lastMessage} (\u0111\xE3 g\u1EEDi ${alertsSent} c\u1EA3nh b\xE1o Zalo)`
@@ -8797,6 +9131,39 @@ async function runManagementCoachCycle(snapshot, vnNow) {
       }
     }
   }
+  if (snapshot && mgmtGid && coachCfg.contractRenewalAlertEnabled !== false && vnNow.minutesSinceMidnight >= 9 * 60 && vnNow.minutesSinceMidnight < 21 * 60 && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
+    const ecoAudit = buildEcosystemSyncAudit({ dataset, snapshot });
+    const contractRes = detectContractRenewalAlerts({
+      audit: ecoAudit,
+      config: coachCfg,
+      state: coachState,
+      vnNow
+    });
+    for (const al of contractRes.alertsToSend.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, al.message);
+      if (sendRes.ok) {
+        coachState.contractAlertedKeys = Array.from(
+          /* @__PURE__ */ new Set([...coachState.contractAlertedKeys || [], al.dedupKey])
+        ).slice(-300);
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_ctr_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: "contract_renewal",
+        creatorId: al.creatorId,
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: al.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage
+      });
+      stateDirty = true;
+      if (!sendRes.ok) break;
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
   if (stateDirty) {
     coachState.lastRunDate = vnNow.dateStr;
     saveCoachState(coachState);
@@ -9541,6 +9908,11 @@ app.get("/api/coach/status", (_req, res) => {
     dailyLedger: rtState.dailyLedger,
     vnNow
   });
+  const ecosystemAudit = buildEcosystemSyncAudit({
+    dataset: effDataset,
+    snapshot,
+    mappedPrivateGroups: mappedIdols
+  });
   res.json({
     ok: true,
     config: coachCfg,
@@ -9556,7 +9928,8 @@ app.get("/api/coach/status", (_req, res) => {
       reconciliationLine: reconciled?.meta.summaryLine || null,
       xray,
       primeStagePreview,
-      leaderboardPreview
+      leaderboardPreview,
+      ecosystemAudit
     },
     vnTime: vnNow
   });
@@ -9588,7 +9961,9 @@ app.put("/api/coach/config", (req, res) => {
     leaderboardEnabled: p.leaderboardEnabled !== void 0 ? Boolean(p.leaderboardEnabled) : cur.leaderboardEnabled,
     leaderboardGroupId: typeof p.leaderboardGroupId === "string" ? p.leaderboardGroupId.trim() : cur.leaderboardGroupId,
     leaderboardGroupName: typeof p.leaderboardGroupName === "string" ? p.leaderboardGroupName.trim() : cur.leaderboardGroupName,
-    leaderboardTime: typeof p.leaderboardTime === "string" && /^\d{2}:\d{2}$/.test(p.leaderboardTime) ? p.leaderboardTime : cur.leaderboardTime
+    leaderboardTime: typeof p.leaderboardTime === "string" && /^\d{2}:\d{2}$/.test(p.leaderboardTime) ? p.leaderboardTime : cur.leaderboardTime,
+    contractRenewalAlertEnabled: p.contractRenewalAlertEnabled !== void 0 ? Boolean(p.contractRenewalAlertEnabled) : cur.contractRenewalAlertEnabled,
+    forwardViolationToIdolEnabled: p.forwardViolationToIdolEnabled !== void 0 ? Boolean(p.forwardViolationToIdolEnabled) : cur.forwardViolationToIdolEnabled
   };
   saveCoachConfig(next);
   res.json({ ok: true, config: next });

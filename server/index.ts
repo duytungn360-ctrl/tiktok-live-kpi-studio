@@ -37,6 +37,11 @@ import {
   detectLiveStruggleAlerts,
 } from '../src/engine/revenueAccelerator';
 import {
+  buildEcosystemSyncAudit,
+  buildPersonalViolationForwardMessages,
+  detectContractRenewalAlerts,
+} from '../src/engine/ecosystemSync';
+import {
   buildPrimeTimeRealtimeCheckMessage,
   evaluateRealtimeEventAlerts,
   getDefaultIdolWebRealtimeConfig,
@@ -534,10 +539,9 @@ function loadRealtimeState(): IdolWebRealtimeState {
             : Array.isArray(parsed.alertedShortLiveIds)
             ? parsed.alertedShortLiveIds
             : [],
-          alertedNearTierKeys: isNewDay
-            ? []
-            : Array.isArray(parsed.alertedNearTierKeys)
-            ? parsed.alertedNearTierKeys
+          // Production Bug Fix #2: Retain month-scoped near-tier keys across midnight VN!
+          alertedNearTierKeys: Array.isArray(parsed.alertedNearTierKeys)
+            ? parsed.alertedNearTierKeys.slice(-200)
             : [],
           dailyLedger:
             parsed.dailyLedger && typeof parsed.dailyLedger === 'object'
@@ -645,6 +649,9 @@ function loadCoachState(): ManagementCoachState {
             typeof parsed.lastLeaderboardSentDate === 'string'
               ? parsed.lastLeaderboardSentDate
               : null,
+          contractAlertedKeys: Array.isArray(parsed.contractAlertedKeys)
+            ? parsed.contractAlertedKeys.slice(-300)
+            : [],
           history: Array.isArray(parsed.history) ? parsed.history : [],
         };
       }
@@ -1251,6 +1258,61 @@ async function executeWatchdogScan(trigger: 'auto' | 'manual'): Promise<{
     }
 
     saveWatchdogState(nextState);
+
+    // Ecosystem Sync v4: Forward newly detected Backstage violations directly to opted-in Idol's verified private 1-1 Zalo group (USD-free!)
+    if (!isBaselineInit && res.snapshot.violations.length > 0) {
+      const newlyDetectedViolations = res.snapshot.violations.filter(
+        (v) => !(v.id in prevState.seenViolationStates)
+      );
+      if (newlyDetectedViolations.length > 0) {
+        const coachCfg = loadCoachConfig();
+        if (coachCfg.directIdolCoachingEnabled && coachCfg.forwardViolationToIdolEnabled !== false) {
+          const rtState = loadRealtimeState();
+          const snapshot = getCachedIdolWebSnapshot();
+          const dataset = selectCurrentDatasetForRealtime(loadDatasets());
+          const mapped = resolveMappedIdolPrivateGroups({
+            dataset,
+            snapshot,
+            dailyLedger: rtState.dailyLedger,
+            coachConfig: coachCfg,
+            managementGroupId: zCfg.targetGroupId,
+          });
+          const forwards = buildPersonalViolationForwardMessages({
+            newViolations: newlyDetectedViolations,
+            mappedPrivateGroups: mapped,
+            coachConfig: coachCfg,
+            managementGroupId: zCfg.targetGroupId,
+            vnNow,
+          });
+          if (forwards.length > 0) {
+            const coachState = loadCoachState();
+            const mgmtGid = String(zCfg.targetGroupId || '').trim();
+            for (const fw of forwards) {
+              if (!fw.targetGroupId || (mgmtGid && fw.targetGroupId === mgmtGid) || fw.message.includes('$')) {
+                continue;
+              }
+              const sendRes = await sendRawZaloMessage(zCfg, fw.message, {
+                groupId: fw.targetGroupId,
+                groupName: fw.targetGroupName,
+              });
+              coachState.history.unshift({
+                id: `${Date.now()}_viol_${Math.random().toString(36).slice(2, 5)}`,
+                sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+                kind: 'personal_violation_alert',
+                creatorId: fw.creatorId,
+                targetGroupId: fw.targetGroupId,
+                targetGroupName: fw.targetGroupName,
+                summary: fw.summary,
+                ok: sendRes.ok,
+                statusMessage: sendRes.statusMessage,
+              });
+            }
+            saveCoachState(coachState);
+          }
+        }
+      }
+    }
+
     if (trigger === 'auto') {
       console.log(
         `[WATCHDOG] ✅ ${nextState.lastMessage} (đã gửi ${alertsSent} cảnh báo Zalo)`
@@ -2277,6 +2339,48 @@ async function runManagementCoachCycle(
           lastRealtimeZaloFailTs = Date.now();
         }
       }
+    }
+  }
+
+  // 8. Ecosystem Sync v4 — Contract Renewal Guard (from Port 8080 contract_days_left <= 60/30/14d -> Management Group)
+  if (
+    snapshot &&
+    mgmtGid &&
+    coachCfg.contractRenewalAlertEnabled !== false &&
+    vnNow.minutesSinceMidnight >= 9 * 60 &&
+    vnNow.minutesSinceMidnight < 21 * 60 &&
+    Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000
+  ) {
+    const ecoAudit = buildEcosystemSyncAudit({ dataset, snapshot });
+    const contractRes = detectContractRenewalAlerts({
+      audit: ecoAudit,
+      config: coachCfg,
+      state: coachState,
+      vnNow,
+    });
+    for (const al of contractRes.alertsToSend.slice(0, 3)) {
+      const sendRes = await sendRawZaloMessage(zCfg, al.message);
+      if (sendRes.ok) {
+        coachState.contractAlertedKeys = Array.from(
+          new Set([...(coachState.contractAlertedKeys || []), al.dedupKey])
+        ).slice(-300);
+      } else {
+        lastRealtimeZaloFailTs = Date.now();
+      }
+      coachState.history.unshift({
+        id: `${Date.now()}_ctr_${Math.random().toString(36).slice(2, 5)}`,
+        sentAtVn: `${vnNow.displayDate} ${vnNow.fullTimeStr}`,
+        kind: 'contract_renewal',
+        creatorId: al.creatorId,
+        targetGroupId: mgmtGid,
+        targetGroupName: mgmtGname,
+        summary: al.summary,
+        ok: sendRes.ok,
+        statusMessage: sendRes.statusMessage,
+      });
+      stateDirty = true;
+      if (!sendRes.ok) break;
+      await new Promise((r) => setTimeout(r, 900));
     }
   }
 
@@ -3342,6 +3446,11 @@ app.get('/api/coach/status', (_req, res) => {
     dailyLedger: rtState.dailyLedger,
     vnNow,
   });
+  const ecosystemAudit = buildEcosystemSyncAudit({
+    dataset: effDataset,
+    snapshot,
+    mappedPrivateGroups: mappedIdols,
+  });
 
   res.json({
     ok: true,
@@ -3359,6 +3468,7 @@ app.get('/api/coach/status', (_req, res) => {
       xray,
       primeStagePreview,
       leaderboardPreview,
+      ecosystemAudit,
     },
     vnTime: vnNow,
   });
@@ -3460,6 +3570,14 @@ app.put('/api/coach/config', (req, res) => {
       typeof p.leaderboardTime === 'string' && /^\d{2}:\d{2}$/.test(p.leaderboardTime)
         ? p.leaderboardTime
         : cur.leaderboardTime,
+    contractRenewalAlertEnabled:
+      p.contractRenewalAlertEnabled !== undefined
+        ? Boolean(p.contractRenewalAlertEnabled)
+        : cur.contractRenewalAlertEnabled,
+    forwardViolationToIdolEnabled:
+      p.forwardViolationToIdolEnabled !== undefined
+        ? Boolean(p.forwardViolationToIdolEnabled)
+        : cur.forwardViolationToIdolEnabled,
   };
   saveCoachConfig(next);
   res.json({ ok: true, config: next });

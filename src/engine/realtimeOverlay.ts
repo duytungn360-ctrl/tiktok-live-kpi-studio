@@ -126,6 +126,15 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
       }
     }
 
+    const rawContractDays = r.contract_days_left;
+    const parsedContractDays =
+      rawContractDays !== null && rawContractDays !== undefined && rawContractDays !== '' && Number.isFinite(Number(rawContractDays))
+        ? Math.round(Number(rawContractDays))
+        : null;
+    const contractStart = String(r.contract_start || '').trim() || undefined;
+    const contractEnd = String(r.contract_end || '').trim() || undefined;
+    const agent = String(r.agent || r.agent_email || '').trim() || undefined;
+
     out.push({
       creatorId,
       displayId,
@@ -144,6 +153,10 @@ export function parseIdolWebPayload(rawPayload: unknown): IdolRealtimeRecord[] {
       offlineText,
       offlineDays,
       groupName: String(r.group_name || '').trim() || undefined,
+      agent,
+      contractStart,
+      contractEnd,
+      contractDaysLeft: parsedContractDays,
       zaloGroupId: zaloGroupId || undefined,
       zaloGroupName: zaloGroupName || undefined,
     });
@@ -635,7 +648,8 @@ export function evaluateRealtimeEventAlerts(params: {
 
   const isSameDay = state.alertDate === vnNow.dateStr;
   const alertedShortSet = new Set(isSameDay ? state.alertedShortLiveIds : []);
-  const alertedNearSet = new Set(isSameDay ? state.alertedNearTierKeys : []);
+  // Production Bug Fix #2: Keep month-scoped near-tier dedup keys across midnight VN (NEVER reset at 00:00 VN!)
+  const alertedNearSet = new Set(state.alertedNearTierKeys || []);
 
   const byId = new Map<string, IdolRealtimeRecord>();
   for (const r of snapshot.records) {
@@ -733,17 +747,41 @@ export function evaluateRealtimeEventAlerts(params: {
     }
 
     // 2. Alert B — Near Tier Breakthrough WHILE ON LIVE!
+    // Production Bug Fix #1: STRICT Backstage payout rule — ONLY alert when approaching a REAL bonus-paying tier:
+    //  - Dropped pillar (currentTier < prevMonthTier): ONLY alert when close to prevMonthTier (2.5% maintain!), NEVER intermediate 0% tiers!
+    //  - Otherwise: alert when approaching nextTier > prevMonthTier (4% retroactive jump or continuing 4%!).
     if (config.alertNearTierInLive && rec.isLive) {
-      const nextTierDef = TIER_THRESHOLDS.find((t) => t.tier === adjEv.currentTier + 1);
-      if (nextTierDef) {
-        const gap = nextTierDef.minDiamonds - adjEv.creator.diamonds;
-        const nearKey = `${key}_B${nextTierDef.tier}`;
-        if (gap > 0 && gap <= Math.max(500, config.nearTierGapDiamonds) && !alertedNearSet.has(nearKey)) {
+      let targetTier: number | null = null;
+      let targetActionLabel = '';
+      if (adjEv.creator.prevMonthTier >= 2 && adjEv.currentTier < adjEv.creator.prevMonthTier) {
+        targetTier = adjEv.creator.prevMonthTier;
+        targetActionLabel = `giữ Bậc ${targetTier} (mở lại mốc 2.5%)`;
+      } else {
+        const nextT = adjEv.currentTier + 1;
+        if (nextT <= 10 && nextT > adjEv.creator.prevMonthTier) {
+          targetTier = nextT;
+          targetActionLabel =
+            adjEv.tierRate < 0.04
+              ? `lên Bậc ${targetTier} (nhảy hồi tố 4%)`
+              : `chạm Bậc ${targetTier}`;
+        }
+      }
+      const targetTierDef = targetTier ? TIER_THRESHOLDS.find((t) => t.tier === targetTier) : null;
+      if (targetTierDef) {
+        const gap = targetTierDef.minDiamonds - adjEv.creator.diamonds;
+        const nearKey = `${dataset.month}_${key}_B${targetTierDef.tier}`;
+        const legacyNearKey = `${key}_B${targetTierDef.tier}`;
+        if (
+          gap > 0 &&
+          gap <= Math.max(500, config.nearTierGapDiamonds) &&
+          !alertedNearSet.has(nearKey) &&
+          !alertedNearSet.has(legacyNearKey)
+        ) {
           const msg = [
             `🔥 ĐẨY KÈO NGAY (REALTIME — ${vnNow.timeStr})`,
             `━━━━━━━━━━━━━━━━━━━━`,
             `• @${baseEv.creator.id} đang ON LIVE (${formatMinutesShort(rec.liveDurationMinutes)}${rec.viewers > 0 ? ` · ${rec.viewers} mắt xem` : ''}) — hôm nay đã +${formatDiamonds(rec.diamondsToday)} KC!`,
-            `• Lũy kế đối chiếu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(nextTierDef.minDiamonds)} KC → CHỈ THIẾU ${formatDiamonds(gap)} KC là lên Bậc ${nextTierDef.tier}!`,
+            `• Lũy kế đối chiếu: ~${formatDiamonds(adjEv.creator.diamonds)} / ${formatDiamonds(targetTierDef.minDiamonds)} KC → CHỈ THIẾU ${formatDiamonds(gap)} KC là ${targetActionLabel}!`,
             `👉 Quản lý vào hỗ trợ ghép kèo PK / bơm thẻ bùng nổ chốt mốc ngay trong phiên này nhé!`,
           ].join('\n');
 
@@ -752,7 +790,7 @@ export function evaluateRealtimeEventAlerts(params: {
             kind: 'near_tier_live',
             creatorId: baseEv.creator.id,
             dedupKey: nearKey,
-            summary: `@${baseEv.creator.id} đang LIVE, thiếu ${formatDiamonds(gap)} KC lên Bậc ${nextTierDef.tier}`,
+            summary: `@${baseEv.creator.id} đang LIVE, thiếu ${formatDiamonds(gap)} KC ${targetActionLabel}`,
             message: msg,
           });
         }

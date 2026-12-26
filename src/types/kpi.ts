@@ -606,6 +606,10 @@ export interface IdolRealtimeRecord {
   offlineText: string;
   offlineDays?: number; // parsed days offline (>= 0)
   groupName?: string;
+  agent?: string; // assigned manager/agent from Port 8080
+  contractStart?: string; // YYYY-MM-DD from Port 8080
+  contractEnd?: string; // YYYY-MM-DD from Port 8080
+  contractDaysLeft?: number | null; // remaining contract days from Port 8080
   zaloGroupId?: string; // per-idol Zalo group ID from Port 8080 (if mapped)
   zaloGroupName?: string;
 }
@@ -724,6 +728,11 @@ export interface ManagementCoachConfig {
   leaderboardGroupId: string; // default ""
   leaderboardGroupName: string; // default ""
   leaderboardTime: string; // default "23:30"
+  // Ecosystem Sync v4 (Dec 26)
+  /** Alert management when earning idol contract has <= 60/30/14 days left (from Port 8080) */
+  contractRenewalAlertEnabled?: boolean; // default true
+  /** Forward newly detected Backstage violations to opted-in idol's verified private 1-1 Zalo group (USD-free) */
+  forwardViolationToIdolEnabled?: boolean; // default true (only active when directIdolCoachingEnabled = true!)
 }
 
 export interface CoachDeliveryLog {
@@ -737,7 +746,9 @@ export interface CoachDeliveryLog {
     | 'personal_milestone_win'
     | 'live_struggle'
     | 'prime_stage_pk'
-    | 'daily_leaderboard';
+    | 'daily_leaderboard'
+    | 'contract_renewal'
+    | 'personal_violation_alert';
   creatorId?: string;
   targetGroupId: string;
   targetGroupName: string;
@@ -763,7 +774,59 @@ export interface ManagementCoachState {
   liveStruggleSentToday: string[];
   completedPrimeStageSlotsToday: string[];
   lastLeaderboardSentDate: string | null;
+  /** Ecosystem Sync v4: dedup keys e.g. "emvixinh99_30d" so contract alerts never spam */
+  contractAlertedKeys?: string[];
   history: CoachDeliveryLog[];
+}
+
+export interface EcosystemSyncAudit {
+  port8080Available: boolean;
+  port8080FetchedAtVn: string | null;
+  backstageTotal: number;
+  port8080Total: number;
+  matchedCount: number;
+  missingIn8080Active: Array<{
+    creatorId: string;
+    diamonds: number;
+    validLiveDays: number;
+    liveHours: number;
+    prevMonthDiamonds: number;
+  }>;
+  missingPrivateZaloGroup: Array<{
+    creatorId: string;
+    diamonds: number;
+    agent: string;
+  }>;
+  onlyIn8080Count: number;
+  contractAlerts: Array<{
+    creatorId: string;
+    diamonds: number;
+    contractEnd: string;
+    contractDaysLeft: number;
+    urgency: 'critical_14d' | 'warning_30d' | 'upcoming_60d';
+    agent: string;
+  }>;
+  agentScorecards: Array<{
+    agentName: string;
+    idolCount: number;
+    activeIdols: number;
+    totalDiamonds: number;
+    avgKcPerHour: number;
+    liveNowCount: number;
+    done60mTodayCount: number;
+    slumpingCount: number;
+  }>;
+  starBreakthroughWatch: Array<{
+    creatorId: string;
+    diamonds: number;
+    kind: 'maintain' | 'breakthrough';
+    starDays: number;
+    activeInteractionDays: number;
+    consistentPresenceDays: number;
+    longSessionRatePct: number | null;
+    potentialExtraRatePct: number;
+    potentialExtraUsd: number;
+  }>;
 }
 
 export type IdolXRayCategory =

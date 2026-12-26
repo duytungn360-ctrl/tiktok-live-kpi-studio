@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { formatDiamonds, formatUsd } from '../engine/kpiEngine';
+import { buildEcosystemSyncAudit } from '../engine/ecosystemSync';
 import { getDefaultManagementCoachConfig } from '../engine/managementCoach';
 import {
   buildAgencyXRayReport,
@@ -26,6 +27,7 @@ import {
 import { getVnTimeParts } from '../engine/reportBuilder';
 import type {
   AgencyXRayReport,
+  EcosystemSyncAudit,
   IdolXRayCategory,
   ManagementCoachConfig,
   MonthDataset,
@@ -78,9 +80,10 @@ export const RevenueAcceleratorPanel: React.FC<Props> = ({
 }) => {
   const [config, setConfig] = useState<ManagementCoachConfig>(getDefaultManagementCoachConfig());
   const [serverXray, setServerXray] = useState<AgencyXRayReport | null>(null);
+  const [serverEcosystem, setServerEcosystem] = useState<EcosystemSyncAudit | null>(null);
   const [serverPrimePreview, setServerPrimePreview] = useState('');
   const [serverLeaderboardPreview, setServerLeaderboardPreview] = useState('');
-  const [activeTab, setActiveTab] = useState<'xray' | 'pk' | 'struggle' | 'leaderboard'>('xray');
+  const [activeTab, setActiveTab] = useState<'xray' | 'pk' | 'struggle' | 'leaderboard' | 'ecosystem'>('xray');
   const [catFilter, setCatFilter] = useState<'actionable' | IdolXRayCategory>('actionable');
   const [showPrimePreview, setShowPrimePreview] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -104,6 +107,7 @@ export const RevenueAcceleratorPanel: React.FC<Props> = ({
         const d = await r.json();
         if (d.config) setConfig({ ...getDefaultManagementCoachConfig(), ...d.config });
         if (d.strategy?.xray) setServerXray(d.strategy.xray);
+        if (d.strategy?.ecosystemAudit) setServerEcosystem(d.strategy.ecosystemAudit);
         if (typeof d.strategy?.primeStagePreview === 'string') {
           setServerPrimePreview(d.strategy.primeStagePreview);
         }
@@ -128,12 +132,14 @@ export const RevenueAcceleratorPanel: React.FC<Props> = ({
     const vnNow = getVnTimeParts();
     return {
       xray: buildAgencyXRayReport({ dataset: activeDataset, coachConfig: config }),
+      ecosystem: buildEcosystemSyncAudit({ dataset: activeDataset }),
       primePreview: buildPrimeTimeStageAndPkMessage({ dataset: activeDataset, vnNow }),
       lbPreview: buildDailyKcLeaderboardMessage({ dataset: activeDataset, vnNow }),
     };
   }, [activeDataset, config]);
 
   const xray = serverXray ?? localFallback?.xray ?? null;
+  const ecosystem = serverEcosystem ?? localFallback?.ecosystem ?? null;
   const primePreview = serverPrimePreview || localFallback?.primePreview || '';
   const leaderboardPreview = serverLeaderboardPreview || localFallback?.lbPreview || '';
 
@@ -355,6 +361,10 @@ export const RevenueAcceleratorPanel: React.FC<Props> = ({
             label: `🚨 3. Cứu Phòng Đói KC (${xray?.liveStrugglesNow.length ?? 0})`,
           },
           { id: 'leaderboard', label: '🏆 4. Bảng Đua Top KC (Không USD)' },
+          {
+            id: 'ecosystem',
+            label: `🔗 5. Đồng bộ 8080 · HĐ · Ngôi sao 5-7 · Agent`,
+          },
         ].map((t) => (
           <button
             key={t.id}
@@ -778,6 +788,227 @@ export const RevenueAcceleratorPanel: React.FC<Props> = ({
             <pre className="text-xs text-slate-200 bg-slate-950 border border-slate-800 rounded-xl p-3.5 whitespace-pre-wrap font-sans leading-relaxed">
               {leaderboardPreview}
             </pre>
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: ECOSYSTEM SYNC v4 (Backstage <-> Port 8080 Audit, Contracts, Star Cards 5-7, Agent Scorecard) */}
+      {activeTab === 'ecosystem' && ecosystem && (
+        <div className="space-y-4 text-xs">
+          {/* Controls */}
+          <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-4">
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.contractRenewalAlertEnabled !== false}
+                  onChange={(e) => {
+                    const next = { ...config, contractRenewalAlertEnabled: e.target.checked };
+                    setConfig(next);
+                    void saveConfig(next, '✅ Đã lưu cài đặt Cảnh báo gia hạn hợp đồng!');
+                  }}
+                  className="rounded border-slate-600"
+                />
+                <span>📅 Tự báo Zalo khi HĐ Idol sắp hết hạn (≤ 60 / 30 / 14 ngày từ Port 8080)</span>
+              </label>
+              <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.forwardViolationToIdolEnabled !== false}
+                  onChange={(e) => {
+                    const next = { ...config, forwardViolationToIdolEnabled: e.target.checked };
+                    setConfig(next);
+                    void saveConfig(next, '✅ Đã lưu cài đặt Chuyển tiếp cảnh báo Gậy Vi Phạm!');
+                  }}
+                  className="rounded border-slate-600"
+                />
+                <span>⚠️ Chuyển tiếp Gậy Vi Phạm Backstage tới nhóm riêng 1-1 Idol (khi bật Tầng 2)</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Sync Diff Summary */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+              <div className="text-[11px] text-slate-400">Khớp Backstage ↔ Port 8080</div>
+              <div className="text-lg font-bold text-cyan-300 mt-0.5">
+                {ecosystem.port8080Available ? `${ecosystem.matchedCount}/${ecosystem.backstageTotal}` : 'Chưa kết nối 8080'}
+              </div>
+              <div className="text-[10px] text-slate-500">
+                {ecosystem.port8080FetchedAtVn ? `8080 lúc ${ecosystem.port8080FetchedAtVn}` : 'Cần bật nguồn Realtime 8080'}
+              </div>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+              <div className="text-[11px] text-slate-400">Idol có KC nhưng thiếu trên 8080</div>
+              <div className={`text-lg font-bold mt-0.5 ${ecosystem.missingIn8080Active.length > 0 ? 'text-rose-300' : 'text-emerald-300'}`}>
+                {ecosystem.missingIn8080Active.length} Idol
+              </div>
+              <div className="text-[10px] text-slate-500">Cần thêm vào app 8080 để theo dõi LIVE</div>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+              <div className="text-[11px] text-slate-400">Hợp đồng sắp hết hạn (≤ 60d)</div>
+              <div className={`text-lg font-bold mt-0.5 ${ecosystem.contractAlerts.length > 0 ? 'text-amber-300' : 'text-emerald-300'}`}>
+                {ecosystem.contractAlerts.length} Idol
+              </div>
+              <div className="text-[10px] text-slate-500">Đọc từ contract_days_left Port 8080</div>
+            </div>
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+              <div className="text-[11px] text-slate-400">Idol Ngôi sao / Đột phá (Quỹ 4–7)</div>
+              <div className="text-lg font-bold text-emerald-300 mt-0.5">
+                {ecosystem.starBreakthroughWatch.length} Idol
+              </div>
+              <div className="text-[10px] text-slate-500">Tiềm năng thưởng thêm +2% đến +2.5%</div>
+            </div>
+          </div>
+
+          {/* Missing in 8080 & Contract Renewal */}
+          <div className="grid lg:grid-cols-2 gap-3">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="font-bold text-rose-300">
+                🔍 Idol hoạt động trên Backstage nhưng THIẾU trên Port 8080 ({ecosystem.missingIn8080Active.length})
+              </div>
+              {ecosystem.missingIn8080Active.length > 0 ? (
+                <div className="max-h-40 overflow-y-auto divide-y divide-slate-800/70">
+                  {ecosystem.missingIn8080Active.slice(0, 15).map((m) => (
+                    <div key={m.creatorId} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono text-white">@{m.creatorId}</span>
+                      <span className="text-slate-400">
+                        {formatDiamonds(m.diamonds)} KC · {m.validLiveDays}d/{m.liveHours}h
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-emerald-300">
+                  {ecosystem.port8080Available
+                    ? '✅ 100% Idol đang phát sinh KC trên Backstage đều đã có trên Port 8080!'
+                    : 'Chưa có snapshot từ Port 8080 để đối chiếu.'}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="font-bold text-amber-300">
+                📅 Cảnh báo Hợp đồng sắp hết hạn ≤ 60 ngày ({ecosystem.contractAlerts.length})
+              </div>
+              {ecosystem.contractAlerts.length > 0 ? (
+                <div className="max-h-40 overflow-y-auto divide-y divide-slate-800/70">
+                  {ecosystem.contractAlerts.map((c) => (
+                    <div key={c.creatorId} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <div>
+                        <span className="font-mono text-white font-semibold">@{c.creatorId}</span>{' '}
+                        <span className="text-slate-400">({formatDiamonds(c.diamonds)} KC · {c.agent})</span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded font-semibold ${
+                          c.urgency === 'critical_14d'
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : c.urgency === 'warning_30d'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-cyan-500/20 text-cyan-300'
+                        }`}
+                      >
+                        Còn {c.contractDaysLeft}d ({c.contractEnd})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-[11px] text-emerald-300">
+                  Chưa có Idol trụ cột nào sắp hết hạn hợp đồng trong 60 ngày tới.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Star Cards 4-7 Breakthrough Watch */}
+          {ecosystem.starBreakthroughWatch.length > 0 && (
+            <div className="bg-slate-950/70 border border-emerald-500/30 rounded-xl p-3 space-y-2">
+              <div className="font-bold text-emerald-300">
+                ⭐ Theo dõi Quỹ Ngôi Sao & Đột Phá (Cards 4–7 · +2% đến +2.5% thưởng miễn phí)
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-1.5 px-2">Idol</th>
+                      <th className="py-1.5 px-2">Nhóm Quỹ</th>
+                      <th className="py-1.5 px-2 text-right">KC tháng</th>
+                      <th className="py-1.5 px-2 text-right">Ngày Ngôi sao</th>
+                      <th className="py-1.5 px-2 text-right">Tương tác (Card 5)</th>
+                      <th className="py-1.5 px-2 text-right">Hiện diện (Card 6)</th>
+                      <th className="py-1.5 px-2 text-right">Tỉ lệ phiên ≥25p</th>
+                      <th className="py-1.5 px-2 text-right">Tiềm năng thêm</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {ecosystem.starBreakthroughWatch.map((st) => (
+                      <tr key={st.creatorId}>
+                        <td className="py-1.5 px-2 font-mono text-white font-semibold">@{st.creatorId}</td>
+                        <td className="py-1.5 px-2">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] ${st.kind === 'maintain' ? 'bg-amber-500/20 text-amber-200' : 'bg-emerald-500/20 text-emerald-200'}`}>
+                            {st.kind === 'maintain' ? 'Duy trì (+2%)' : 'Đột phá (+2.5%)'}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-mono">{formatDiamonds(st.diamonds)}</td>
+                        <td className="py-1.5 px-2 text-right">{st.starDays}/20d</td>
+                        <td className="py-1.5 px-2 text-right">{st.activeInteractionDays}/20d</td>
+                        <td className="py-1.5 px-2 text-right">{st.consistentPresenceDays}/20d</td>
+                        <td className="py-1.5 px-2 text-right">
+                          {st.longSessionRatePct !== null ? `${st.longSessionRatePct}%` : '—'}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-mono text-emerald-300 font-semibold">
+                          +{formatUsd(st.potentialExtraUsd)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Agent Accountability Scorecard */}
+          {ecosystem.agentScorecards.length > 0 && (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+              <div className="font-bold text-cyan-300">
+                👥 Bảng Điểm Hiệu Suất Theo Nhân Viên Quản Lý (Agent Scorecard — từ Port 8080 & Backstage)
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-1.5 px-2">Quản lý / Team</th>
+                      <th className="py-1.5 px-2 text-right">Tổng Idol</th>
+                      <th className="py-1.5 px-2 text-right">Có hoạt động</th>
+                      <th className="py-1.5 px-2 text-right">Tổng KC tháng</th>
+                      <th className="py-1.5 px-2 text-right">TB KC/giờ</th>
+                      <th className="py-1.5 px-2 text-right">Đang LIVE / Đủ 60p</th>
+                      <th className="py-1.5 px-2 text-right">Đang tụt bậc</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {ecosystem.agentScorecards.map((ag) => (
+                      <tr key={ag.agentName}>
+                        <td className="py-1.5 px-2 font-semibold text-white">{ag.agentName}</td>
+                        <td className="py-1.5 px-2 text-right">{ag.idolCount}</td>
+                        <td className="py-1.5 px-2 text-right text-cyan-300">{ag.activeIdols}</td>
+                        <td className="py-1.5 px-2 text-right font-mono font-semibold text-emerald-300">
+                          {formatDiamonds(ag.totalDiamonds)}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-mono">{ag.avgKcPerHour}</td>
+                        <td className="py-1.5 px-2 text-right">
+                          {ag.liveNowCount} LIVE / {ag.done60mTodayCount} đủ 60p
+                        </td>
+                        <td className={`py-1.5 px-2 text-right font-semibold ${ag.slumpingCount > 0 ? 'text-rose-300' : 'text-slate-400'}`}>
+                          {ag.slumpingCount}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           )}
         </div>
       )}
