@@ -1,14 +1,32 @@
 import type {
   AutoRecruiterConfig,
   AutoRecruiterState,
+  ImUnreadReplyItem,
+  MonthDataset,
+  NewIdolOnboardingItem,
   RecruiterLeadCandidate,
   RecruiterRelationEntry,
   RecruiterRunLog,
 } from '../types/kpi';
 import type { VnNowParts } from './reportBuilder';
 
+export const DEFAULT_CONTACT_ZALO_PHONE = '0965 973 222';
+
 export const DEFAULT_OUTREACH_MESSAGE =
-  'Chào bạn! Mình là đại diện Công ty SA MEDIA ENTERTAINMENT (đối tác chính thức TikTok LIVE). Bên mình đang tuyển nhà sáng tạo LIVE — hỗ trợ mở quyền LIVE, ghép kèo PK, cấp Thẻ bùng nổ đẩy view và hỗ trợ xử lý vi phạm 1-1. Bạn bấm vào thẻ "Đăng ký gia nhập Đại lý" bên dưới để team mình gửi lời mời chính thức nhé!';
+  'Chào bạn! Mình bên SA MEDIA (đại lý chính thức TikTok LIVE) — hỗ trợ mở LIVE, ghép kèo PK, đẩy view và xử lý gậy vi phạm 1-1 hoàn toàn MIỄN PHÍ 100%, không cắt % kim cương của bạn. Bạn bấm thẻ Đăng ký bên dưới hoặc nhắn mình hỗ trợ thử nhé!';
+
+export function buildEffectiveOutreachMessage(config: AutoRecruiterConfig): string {
+  const base = (config.outreachMessageTemplate || DEFAULT_OUTREACH_MESSAGE).trim();
+  const phone = (config.contactZaloPhone || '').trim();
+  if (!config.includeZaloInIm || !phone) return base;
+  const digits = phone.replace(/\D/g, '');
+  if (digits && base.replace(/\D/g, '').includes(digits)) return base;
+  const dotted =
+    digits.length === 10
+      ? `${digits.slice(0, 4)}.${digits.slice(4, 7)}.${digits.slice(7)}`
+      : phone;
+  return `${base} (ZL hỗ trợ 1-1: ${dotted})`;
+}
 
 export function getDefaultRecruiterConfig(): AutoRecruiterConfig {
   return {
@@ -19,14 +37,15 @@ export function getDefaultRecruiterConfig(): AutoRecruiterConfig {
     includeExtraServices: false,
     includeMonthlyPayment: false,
     maxInvitesPerDay: 30,
-    maxInvitesPerRun: 5,
+    maxInvitesPerRun: 7,
     outreachDiscoveryEnabled: true,
-    maxOutreachPerDay: 30,
-    maxOutreachPerRun: 5,
+    maxOutreachPerDay: 20,
+    maxOutreachPerRun: 7,
     outreachMessageTemplate: DEFAULT_OUTREACH_MESSAGE,
-    scheduleTimes: ['09:00', '11:30', '14:30', '17:30', '20:30'],
+    scheduleTimes: ['10:00', '14:30', '19:30'],
     requireVideos: true,
-    minFollowers: 0,
+    requireLiveActivity: true,
+    minFollowers: 500,
     maxFollowers: 200_000,
     allowTrialLiveChallenge: true,
     onlyStandardInvites: true,
@@ -34,6 +53,12 @@ export function getDefaultRecruiterConfig(): AutoRecruiterConfig {
     autoAssignBeforeOutreach: true,
     assignToAgent: 'samedia2312@gmail.com',
     alertZaloSummary: true,
+    contactZaloPhone: DEFAULT_CONTACT_ZALO_PHONE,
+    includeZaloInIm: true,
+    imReplyWatchdogEnabled: true,
+    imReplyScanIntervalMinutes: 60,
+    newIdolOnboardingAlertEnabled: true,
+    recruiterV3Upgraded: true,
   };
 }
 
@@ -60,6 +85,11 @@ export function getInitialRecruiterState(): AutoRecruiterState {
     seenAcceptedUsernames: [],
     seenTrialStuckUsernames: [],
     latestPreviewCandidates: [],
+    lastImReplyScanAtVn: null,
+    lastImReplyScanTs: 0,
+    seenImReplyKeys: [],
+    recentImReplies: [],
+    onboardingAlertedIds: [],
     history: [],
   };
 }
@@ -310,6 +340,19 @@ export function evaluateCandidateForAutoInvite(
       reason: 'Tài khoản trắng (0 video, 0 lượt thích & 0 phiên LIVE)',
     };
   }
+  // Stage 1 v3 Precision Filter: Require proven LIVE activity in last 30 days (eliminates 0-LIVE shop/dead accounts!)
+  if (
+    config.requireLiveActivity &&
+    candidate.liveSessions30d <= 0 &&
+    candidate.diamonds30d <= 0 &&
+    candidate.liveHours30d <= 0
+  ) {
+    return {
+      action: 'skip',
+      skipCode: 'skipped_filter',
+      reason: 'Chưa từng mở LIVE trong 30 ngày (0 phiên LIVE & 0 KC — lọc tinh v3 bỏ qua nick không LIVE)',
+    };
+  }
   if (config.minFollowers > 0 && candidate.followers < config.minFollowers) {
     return {
       action: 'skip',
@@ -327,7 +370,7 @@ export function evaluateCandidateForAutoInvite(
 
   return {
     action: 'outreach',
-    reason: `Khám phá đạt chuẩn (${candidate.followers.toLocaleString('vi-VN')} FL · ${candidate.likes.toLocaleString('vi-VN')} thích) · Gửi thẻ Đăng ký qua IM`,
+    reason: `Khám phá đạt chuẩn (${candidate.followers.toLocaleString('vi-VN')} FL · ${candidate.liveSessions30d} phiên LIVE/30d) · Gửi thẻ Đăng ký qua IM`,
   };
 }
 
@@ -574,4 +617,209 @@ export function buildDailyRecruiterWrapMessage(
   lines.push(`🛡️ Đã khóa bảo vệ vé Cao cấp · Không mời trùng`);
   lines.push(`🤖 TikTok LIVE KPI Studio`);
   return lines.join('\n').trim();
+}
+
+/**
+ * Recruitment v3 — IM Reply Watchdog:
+ * Diffs newly unread candidate replies on Backstage /instant-messages so management gets an
+ * INSTANT Zalo alert and replies within 5 minutes (fixes the 0/393 unanswered-IM bottleneck!).
+ */
+export function diffUnreadImReplies(
+  unreadRaw: Array<{ sender: string; snippet: string; timeText: string }>,
+  prevState: AutoRecruiterState,
+  vnNow: VnNowParts
+): {
+  newReplies: ImUnreadReplyItem[];
+  nextSeenKeys: string[];
+  nextRecentReplies: ImUnreadReplyItem[];
+  zaloMessage: string | null;
+} {
+  const seen = new Set(prevState.seenImReplyKeys || []);
+  const nowVn = `${vnNow.displayDate} ${vnNow.timeStr}`;
+  const newReplies: ImUnreadReplyItem[] = [];
+
+  for (const item of unreadRaw) {
+    const sender = String(item.sender || '').trim();
+    const snippet = String(item.snippet || '').trim();
+    if (!sender) continue;
+    // Skip echoes of our own outgoing outreach template or registration card
+    const low = snippet.toLowerCase();
+    if (
+      low.startsWith('bạn:') ||
+      low.startsWith('you:') ||
+      low.includes('chào bạn! mình là đại diện công ty sa media') ||
+      low.includes('chào bạn! mình bên sa media') ||
+      low === 'đăng ký gia nhập đại lý'
+    ) {
+      continue;
+    }
+
+    const dedupKey = `${sender.toLowerCase()}|${snippet.slice(0, 60).toLowerCase()}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    newReplies.push({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sender,
+      snippet: snippet || '(Tin nhắn mới chưa đọc)',
+      timeText: String(item.timeText || '').trim(),
+      detectedAtVn: nowVn,
+    });
+  }
+
+  const nextSeenKeys = Array.from(seen).slice(-400);
+  const nextRecentReplies = [...newReplies, ...(prevState.recentImReplies || [])].slice(0, 25);
+
+  if (newReplies.length === 0) {
+    return { newReplies, nextSeenKeys, nextRecentReplies, zaloMessage: null };
+  }
+
+  const lines: string[] = [];
+  lines.push(`💬 ỨNG VIÊN VỪA NHẮN LẠI TRÊN BACKSTAGE IM (${vnNow.timeStr})`);
+  lines.push(`🗓️ ${vnNow.displayDate} · Phát hiện ${newReplies.length} tin chưa đọc mới`);
+  lines.push(`═══════════════════`);
+  newReplies.slice(0, 8).forEach((r, idx) => {
+    const timePart = r.timeText ? ` (${r.timeText})` : '';
+    lines.push(`  ${idx + 1}. ${r.sender}${timePart}`);
+    lines.push(`     ↳ "${r.snippet.slice(0, 120)}"`);
+  });
+  lines.push('');
+  lines.push(`👉 Vào Backstage → Tin nhắn tức thì trả lời ngay trong 5 phút (nhấn mạnh miễn phí 100%, không cắt % quà & kéo về Zalo chốt)!`);
+  lines.push(`🤖 TikTok LIVE KPI Studio`);
+
+  return {
+    newReplies,
+    nextSeenKeys,
+    nextRecentReplies,
+    zaloMessage: lines.join('\n').trim(),
+  };
+}
+
+/**
+ * Recruitment v3 — New Idol 7-Day Bootcamp Tracker:
+ * Identifies all creators who newly joined in the active month (not in previous month OR eligibleDays < daysInMonth)
+ * and flags anyone who has been in the agency >= 2 days with 0 valid LIVE days & < 0.5h LIVE!
+ */
+export function buildNewIdolOnboardingTracker(
+  datasets: MonthDataset[],
+  activeMonth: string,
+  alertedIds: string[] = []
+): {
+  items: NewIdolOnboardingItem[];
+  atRiskUnalerted: NewIdolOnboardingItem[];
+} {
+  const sorted = [...datasets].sort((a, b) => a.month.localeCompare(b.month));
+  const curIdx = sorted.findIndex((d) => d.month === activeMonth);
+  const cur = curIdx >= 0 ? sorted[curIdx] : sorted[sorted.length - 1];
+  if (!cur) return { items: [], atRiskUnalerted: [] };
+
+  const prev = curIdx > 0 ? sorted[curIdx - 1] : null;
+  const prevSet = new Set((prev?.creators || []).map((c) => c.id.toLowerCase()));
+  const alertedSet = new Set(alertedIds.map((id) => id.toLowerCase()));
+
+  const items: NewIdolOnboardingItem[] = [];
+  for (const c of cur.creators) {
+    if (!c.id || c.id === '-') continue;
+    const isNewVsPrev = prev ? !prevSet.has(c.id.toLowerCase()) : false;
+    const joinedMidMonth = c.eligibleDays > 0 && c.eligibleDays < cur.daysInMonth;
+    if (!isNewVsPrev && !joinedMidMonth) continue;
+
+    // Approximate how many days ago they joined in the current month
+    const joinDayOfMonth = joinedMidMonth
+      ? Math.max(1, cur.daysInMonth - c.eligibleDays + 1)
+      : 1;
+    const daysSinceJoinedApprox = Math.max(0, cur.currentDay - joinDayOfMonth);
+
+    let status: NewIdolOnboardingItem['status'];
+    let statusLabel: string;
+    let note: string;
+
+    if (c.validLiveDays >= 3 || c.diamonds >= 2_000) {
+      status = 'thriving';
+      statusLabel = '🔥 Đã mở sóng tốt';
+      note = `Đạt ${c.diamonds.toLocaleString('vi-VN')} KC · ${c.validLiveDays}d/${c.liveHours.toFixed(1)}h — đẩy ghép PK giờ vàng lên Bậc 2!`;
+    } else if (c.validLiveDays >= 1 || c.liveHours >= 0.5) {
+      status = 'warming_up';
+      statusLabel = '🟡 Đang chạy thử';
+      note = `Mới ${c.validLiveDays}d/${c.liveHours.toFixed(1)}h (${c.diamonds.toLocaleString('vi-VN')} KC) — vào phòng chỉnh góc máy & ghép PK 2v2 tập sự!`;
+    } else {
+      status = 'at_risk_zero';
+      statusLabel = '🚨 Chưa mở sóng';
+      note =
+        daysSinceJoinedApprox >= 2
+          ? `Đã vào team ~${daysSinceJoinedApprox} ngày nhưng 0d/0h LIVE — gọi 1-1 kèm mở buổi đầu ngay kẻo bỏ cuộc!`
+          : `Mới gia nhập — gửi Checklist Bootcamp ngày 0 & chốt lịch buổi LIVE đầu tiên!`;
+    }
+
+    items.push({
+      creatorId: c.id,
+      eligibleDays: c.eligibleDays,
+      daysSinceJoinedApprox,
+      diamonds: c.diamonds,
+      validLiveDays: c.validLiveDays,
+      liveHours: Math.round(c.liveHours * 10) / 10,
+      status,
+      statusLabel,
+      note,
+    });
+  }
+
+  const order: Record<NewIdolOnboardingItem['status'], number> = {
+    at_risk_zero: 1,
+    warming_up: 2,
+    thriving: 3,
+  };
+  items.sort((a, b) => order[a.status] - order[b.status] || b.diamonds - a.diamonds);
+
+  const atRiskUnalerted = items.filter(
+    (it) =>
+      it.status === 'at_risk_zero' &&
+      it.daysSinceJoinedApprox >= 2 &&
+      !alertedSet.has(it.creatorId.toLowerCase())
+  );
+
+  return { items, atRiskUnalerted };
+}
+
+export function buildNewIdolOnboardingAlertMessage(
+  atRisk: NewIdolOnboardingItem[],
+  vnNow: VnNowParts
+): string | null {
+  if (atRisk.length === 0) return null;
+  const lines: string[] = [];
+  lines.push(`🌱 CẢNH BÁO BOOTCAMP 7 NGÀY — IDOL MỚI CHƯA MỞ SÓNG (${vnNow.displayDate})`);
+  lines.push(`═══════════════════`);
+  lines.push(`Có ${atRisk.length} Idol mới gia nhập tháng này đã ≥ 48 giờ nhưng vẫn 0 ngày / 0 giờ LIVE:`);
+  atRisk.slice(0, 8).forEach((it, idx) => {
+    lines.push(
+      `  ${idx + 1}. @${it.creatorId} (vào ~${it.daysSinceJoinedApprox} ngày · ${it.validLiveDays}d/${it.liveHours}h · ${it.diamonds} KC)`
+    );
+  });
+  lines.push('');
+  lines.push(`👉 Quản lý gọi/nhắn 1-1 kèm mở phiên đầu + ghép 1 kèo PK tập sự ngay kẻo 50% Idol mới nản bỏ cuộc nhé!`);
+  lines.push(`🤖 TikTok LIVE KPI Studio`);
+  return lines.join('\n').trim();
+}
+
+/**
+ * Ready-to-copy Referral Program announcement for the agency's Idol group (USD-free!).
+ */
+export function buildReferralAnnouncementMessage(zaloPhone = DEFAULT_CONTACT_ZALO_PHONE): string {
+  const cleanPhone = (zaloPhone || DEFAULT_CONTACT_ZALO_PHONE).trim();
+  return [
+    `🎁 CHƯƠNG TRÌNH THƯỞNG NÓNG "IDOL GIỚI THIỆU IDOL" — SA MEDIA`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `Chào cả nhà! Team SA MEDIA đang mở rộng đội hình LIVE năm mới và dành riêng quỹ thưởng nóng cho các bạn giới thiệu bạn bè/người quen thích nói chuyện, ca hát, giải trí vào team cùng chạy:`,
+    ``,
+    `💰 MỐC 1 — THƯỞNG NGAY 300.000 VNĐ:`,
+    `  • Bạn được giới thiệu vào team, hoàn thành 7 ngày LIVE hợp lệ (15 giờ) và đạt tối thiểu 5.000 KC.`,
+    ``,
+    `🔥 MỐC 2 — THƯỞNG THÊM 1.000.000 VNĐ (TỔNG 1.300.000 VNĐ/NGƯỜI):`,
+    `  • Bạn được giới thiệu chạm mốc Bậc 2 (80.000 KC) trong 2 tháng đầu!`,
+    ``,
+    `✨ Quyền lợi cho người mới:`,
+    `  • Miễn phí 100% — KHÔNG cắt bất kỳ % kim cương nào của Idol.`,
+    `  • Hỗ trợ mở quyền LIVE không cần 1.000 FL, ghép kèo PK đều mỗi tối, xử lý vi phạm 1-1.`,
+    ``,
+    `📲 Ai có bạn muốn tham gia chỉ cần nhắn thẳng Zalo anh: ${cleanPhone} (kèm ID TikTok bạn đó) để anh hỗ trợ vào team & ghi nhận thưởng nóng ngay nhé! 💪`,
+  ].join('\n');
 }

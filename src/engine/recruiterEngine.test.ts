@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import type { MonthDataset } from '../types/kpi';
 import {
   buildDailyRecruiterWrapMessage,
+  buildEffectiveOutreachMessage,
+  buildNewIdolOnboardingAlertMessage,
+  buildNewIdolOnboardingTracker,
   buildRecruiterZaloMessage,
+  buildReferralAnnouncementMessage,
   diffRelationOutcomes,
+  diffUnreadImReplies,
   evaluateCandidateForAutoInvite,
   getDefaultRecruiterConfig,
   getInitialRecruiterState,
@@ -16,7 +22,7 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     const cfg = getDefaultRecruiterConfig();
     const state = getInitialRecruiterState();
 
-    // 1. Standard eligible discovery creator with videos -> Stage 1 OUTREACH (Registration Card via IM)
+    // 1. Standard eligible discovery creator with videos & LIVE activity -> Stage 1 OUTREACH (Registration Card via IM)
     const good = evaluateCandidateForAutoInvite(
       {
         username: 'caue20917',
@@ -25,8 +31,8 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
         likes: 5000,
         videos: 12,
         diamonds30d: 0,
-        liveSessions30d: 0,
-        liveHours30d: 0,
+        liveSessions30d: 3,
+        liveHours30d: 2.5,
         anchorStatus: 0,
         canUseStandard: true,
         canUsePremiumOnly: false,
@@ -122,7 +128,7 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     expect(emptyAcc.action).toBe('skip');
     expect(emptyAcc.skipCode).toBe('skipped_filter');
 
-    // 4b. Real TikTok List-View Discovery lead where API returns Videos=0 but Likes>0 -> MUST PASS Stage 1!
+    // 4b. Real TikTok List-View Discovery lead where API returns Videos=0 but Likes>0 -> passes when requireLiveActivity=false, skipped when requireLiveActivity=true!
     const realListViewLead = evaluateCandidateForAutoInvite(
       {
         username: 'laivo072',
@@ -136,7 +142,7 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
         liveSessions30d: 0,
         liveHours30d: 0,
       },
-      cfg,
+      { ...cfg, requireLiveActivity: false },
       state
     );
     expect(realListViewLead.action).toBe('outreach');
@@ -358,11 +364,143 @@ describe('Auto-Recruiter Engine & Safety Guardrails', () => {
     expect(parsed!.videos).toBe(95);
     expect(parsed!.canUseStandard).toBe(true);
 
-    const decision = evaluateCandidateForAutoInvite(
+    const decisionV3Strict = evaluateCandidateForAutoInvite(
       parsed!,
       getDefaultRecruiterConfig(),
       getInitialRecruiterState()
     );
-    expect(decision.action).toBe('outreach');
+    // V3 default requires LIVE activity in 30d -> 0-LIVE lead is cleanly skipped!
+    expect(decisionV3Strict.action).toBe('skip');
+    expect(decisionV3Strict.skipCode).toBe('skipped_filter');
+
+    // When requireLiveActivity is disabled, legacy behavior still allows outreach
+    const decisionRelaxed = evaluateCandidateForAutoInvite(
+      parsed!,
+      { ...getDefaultRecruiterConfig(), requireLiveActivity: false },
+      getInitialRecruiterState()
+    );
+    expect(decisionRelaxed.action).toBe('outreach');
+  });
+
+  it('Recruitment v3: appends Zalo 0965 973 222 cleanly, detects unread IM replies, tracks Bootcamp 7-day risks, and builds Referral text', () => {
+    const cfg = getDefaultRecruiterConfig();
+    const effMsg = buildEffectiveOutreachMessage(cfg);
+    expect(effMsg).toContain('MIỄN PHÍ 100%');
+    expect(effMsg).toContain('0965.973.222');
+
+    // IM Reply Watchdog ignores own echoes, alerts new candidate replies, and deduplicates
+    const vnNow = getVnTimeParts(new Date('2026-12-26T05:00:00Z'));
+    const baseState = getInitialRecruiterState();
+    const diff1 = diffUnreadImReplies(
+      [
+        { sender: '@yody.qu.v', snippet: 'Chào bạn! Mình bên SA MEDIA...', timeText: '09:00' },
+        { sender: '@lan_idol99', snippet: 'Anh ơi vào đại lý có mất phí hay bị trừ % không ạ?', timeText: '11:45' },
+      ],
+      baseState,
+      vnNow
+    );
+    expect(diff1.newReplies).toHaveLength(1);
+    expect(diff1.newReplies[0].sender).toBe('@lan_idol99');
+    expect(diff1.zaloMessage).toContain('ỨNG VIÊN VỪA NHẮN LẠI');
+    expect(diff1.zaloMessage).toContain('@lan_idol99');
+    expect(diff1.zaloMessage!.startsWith('#')).toBe(false);
+
+    const diff2 = diffUnreadImReplies(
+      [{ sender: '@lan_idol99', snippet: 'Anh ơi vào đại lý có mất phí hay bị trừ % không ạ?', timeText: '11:45' }],
+      { ...baseState, seenImReplyKeys: diff1.nextSeenKeys },
+      vnNow
+    );
+    expect(diff2.newReplies).toHaveLength(0);
+    expect(diff2.zaloMessage).toBeNull();
+
+    // Bootcamp 7-Day Onboarding Tracker flags new idol >= 2d with 0 LIVE hours
+    const nov: MonthDataset = {
+      month: '2026-11',
+      label: 'Tháng 11/2026',
+      agencyName: 'samedia2312',
+      region: 'VN',
+      daysInMonth: 30,
+      currentDay: 30,
+      lastUpdated: '',
+      diamondBenchmark: 933_414,
+      validLiveRatePct: 20,
+      totalEligibleCount: 1,
+      dailyLogs: [],
+      creators: [
+        {
+          id: 'old_idol',
+          manager: 'samedia2312',
+          eligibleDays: 30,
+          prevMonthTier: 2,
+          prevMonthDiamonds: 80_000,
+          diamonds: 90_000,
+          battleDiamonds: 50_000,
+          validLiveDays: 20,
+          liveHours: 80,
+          starMaintainEligible: false,
+          starBreakthroughEligible: false,
+          starDays: 0,
+          activeInteractionDays: 0,
+          consistentPresenceDays: 0,
+        },
+      ],
+    };
+    const dec: MonthDataset = {
+      ...nov,
+      month: '2026-12',
+      label: 'Tháng 12/2026',
+      daysInMonth: 31,
+      currentDay: 26,
+      creators: [
+        ...nov.creators,
+        {
+          id: 'emtam0000',
+          manager: 'samedia2312',
+          eligibleDays: 28,
+          prevMonthTier: 1,
+          prevMonthDiamonds: 0,
+          diamonds: 102_400,
+          battleDiamonds: 65_000,
+          validLiveDays: 21,
+          liveHours: 108,
+          starMaintainEligible: false,
+          starBreakthroughEligible: false,
+          starDays: 0,
+          activeInteractionDays: 0,
+          consistentPresenceDays: 0,
+        },
+        {
+          id: 'linhlevuonglinh69',
+          manager: 'samedia2312',
+          eligibleDays: 19, // joined around day 13 -> 13 days ago!
+          prevMonthTier: 1,
+          prevMonthDiamonds: 0,
+          diamonds: 0,
+          battleDiamonds: 0,
+          validLiveDays: 0,
+          liveHours: 0.2,
+          starMaintainEligible: false,
+          starBreakthroughEligible: false,
+          starDays: 0,
+          activeInteractionDays: 0,
+          consistentPresenceDays: 0,
+        },
+      ],
+    };
+
+    const tracker = buildNewIdolOnboardingTracker([nov, dec], '2026-12', []);
+    expect(tracker.items.find((x) => x.creatorId === 'emtam0000')?.status).toBe('thriving');
+    expect(tracker.items.find((x) => x.creatorId === 'linhlevuonglinh69')?.status).toBe('at_risk_zero');
+    expect(tracker.atRiskUnalerted.map((x) => x.creatorId)).toEqual(['linhlevuonglinh69']);
+
+    const bootAlert = buildNewIdolOnboardingAlertMessage(tracker.atRiskUnalerted, vnNow);
+    expect(bootAlert).toContain('BOOTCAMP 7 NGÀY');
+    expect(bootAlert).toContain('@linhlevuonglinh69');
+
+    const refMsg = buildReferralAnnouncementMessage('0965 973 222');
+    expect(refMsg).toContain('0965 973 222');
+    expect(refMsg).toContain('300.000 VNĐ');
+    expect(refMsg).toContain('1.000.000 VNĐ');
+    expect(refMsg).not.toContain('$');
   });
 });

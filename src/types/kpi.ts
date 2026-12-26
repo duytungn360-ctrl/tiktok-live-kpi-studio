@@ -452,6 +452,14 @@ export interface AutoRecruiterConfig {
   assignToAgent: string; // default "samedia2312@gmail.com"
   alertZaloSummary: boolean; // default true
   throughputUpgradedV2?: boolean; // one-time migration marker for 5-slot / 30-per-day upgrade
+  // Recruitment v3 Precision & Conversion Upgrades (Dec 26)
+  requireLiveActivity?: boolean; // default true: Stage 1 IM requires liveSessions30d >= 1 || diamonds30d > 0
+  contactZaloPhone?: string; // default "0965 973 222"
+  includeZaloInIm?: boolean; // default true: appends concise 1-1 Zalo contact to IM pitch
+  imReplyWatchdogEnabled?: boolean; // default true: scans Backstage IM unread replies -> Zalo alert
+  imReplyScanIntervalMinutes?: number; // default 60
+  newIdolOnboardingAlertEnabled?: boolean; // default true: alerts if newly joined idol has 0 LIVE after 48h
+  recruiterV3Upgraded?: boolean; // one-time migration flag for v3 defaults
 }
 
 export interface RecruiterLeadCandidate {
@@ -529,6 +537,26 @@ export interface RecruiterRunLog {
   message: string;
 }
 
+export interface ImUnreadReplyItem {
+  id: string;
+  sender: string;
+  snippet: string;
+  timeText: string;
+  detectedAtVn: string;
+}
+
+export interface NewIdolOnboardingItem {
+  creatorId: string;
+  eligibleDays: number;
+  daysSinceJoinedApprox: number;
+  diamonds: number;
+  validLiveDays: number;
+  liveHours: number;
+  status: 'thriving' | 'warming_up' | 'at_risk_zero';
+  statusLabel: string;
+  note: string;
+}
+
 export interface AutoRecruiterState {
   lastRunAtVn: string | null;
   lastRunDate: string | null; // YYYY-MM-DD VN
@@ -551,6 +579,12 @@ export interface AutoRecruiterState {
   seenAcceptedUsernames: string[];
   seenTrialStuckUsernames: string[];
   latestPreviewCandidates: RecruiterLeadCandidate[];
+  // Recruitment v3 IM Reply Watchdog & Onboarding Tracker
+  lastImReplyScanAtVn?: string | null;
+  lastImReplyScanTs?: number;
+  seenImReplyKeys?: string[];
+  recentImReplies?: ImUnreadReplyItem[];
+  onboardingAlertedIds?: string[];
   history: RecruiterRunLog[];
 }
 

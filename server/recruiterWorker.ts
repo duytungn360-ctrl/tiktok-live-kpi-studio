@@ -1,5 +1,6 @@
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import {
+  buildEffectiveOutreachMessage,
   evaluateCandidateForAutoInvite,
   parseGetLeadsV2Item,
   rankRecruiterCandidates,
@@ -823,7 +824,7 @@ async function processDiscoveryLeadOutreach(params: {
     }
 
     // 1. Send polite intro message calmly & verify textarea actually cleared
-    const introMsg = (config.outreachMessageTemplate || '').trim();
+    const introMsg = buildEffectiveOutreachMessage(config);
     if (introMsg) {
       await politeType(textarea, imPage, introMsg, 32);
       const sendBtn = imPage.locator('button[data-id="backstage_IM_send_btn"]').first();
@@ -1037,7 +1038,8 @@ export async function runAutoRecruiterWorker(params: {
       const authUnassigned = await detectAuthOrCaptcha(page);
       if (authUnassigned) return emptyOutcome('auth_required', authUnassigned);
 
-      for (let pg = 2; pg <= 4; pg++) {
+      const maxScanPages = recruiterConfig.requireLiveActivity ? 6 : 4;
+      for (let pg = 2; pg <= maxScanPages; pg++) {
         if (countEligibleStage1() >= targetPoolSize) break;
         const nextPg = page.locator(`li[aria-label="Page ${pg}"]`).first();
         if ((await nextPg.count()) === 0) break;
@@ -1313,6 +1315,138 @@ export async function runAutoRecruiterWorker(params: {
       'error',
       `Lỗi tiến trình Tự động mời nhà sáng tạo: ${err instanceof Error ? err.message : String(err)}`
     );
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+  }
+}
+
+export interface ImReplyScanResult {
+  status: 'ok' | 'auth_required' | 'error';
+  message: string;
+  unreadItems: Array<{ sender: string; snippet: string; timeText: string }>;
+}
+
+/**
+ * Recruitment v3 — Backstage IM Unread Reply Watchdog:
+ * Opens TikTok LIVE Backstage Instant Messages (/portal/instant-messages) in read-only mode
+ * and collects all conversation threads that have an unread badge/dot so management is alerted
+ * immediately on Zalo and can reply within 5 minutes!
+ */
+export async function scanBackstageImUnreadReplies(
+  rootDir: string,
+  backstageConfig: BackstageSyncConfig
+): Promise<ImReplyScanResult> {
+  const profileDir = resolveProfilePath(rootDir, backstageConfig);
+  if (!hasSavedChromeProfile(rootDir, backstageConfig)) {
+    return {
+      status: 'auth_required',
+      message: 'Chưa có hồ sơ Chrome đã đăng nhập Backstage trên VPS.',
+      unreadItems: [],
+    };
+  }
+
+  let context: BrowserContext | null = null;
+  try {
+    context = await launchInstalledChromeContext(profileDir, Boolean(backstageConfig.headless));
+    const page = context.pages()[0] ?? (await context.newPage());
+
+    const imUrl = 'https://live-backstage.tiktok.com/portal/instant-messages';
+    await page.goto(imUrl, { waitUntil: 'domcontentloaded', timeout: 40_000 });
+    await politePause(page, 3500, 4800);
+
+    const auth = await verifySessionWithSoftReload(page, imUrl);
+    if (auth) {
+      return { status: 'auth_required', message: auth, unreadItems: [] };
+    }
+
+    // Wait for left conversation list to appear
+    await page
+      .locator('.im-layout-left [role="grid"], .im-layout-left')
+      .first()
+      .waitFor({ state: 'visible', timeout: 14_000 })
+      .catch(() => {});
+    await politePause(page, 2200, 3200);
+
+    const authAfter = await detectAuthOrCaptcha(page);
+    if (authAfter) {
+      return { status: 'auth_required', message: authAfter, unreadItems: [] };
+    }
+
+    const unreadItems = await page.evaluate(() => {
+      const leftPane = document.querySelector('.im-layout-left');
+      if (!leftPane) return [] as Array<{ sender: string; snippet: string; timeText: string }>;
+
+      const candidates = Array.from(
+        leftPane.querySelectorAll('[role="grid"] > div > div, [role="listitem"], li, [class*="conversation-item" i]')
+      );
+      const seen = new Set<string>();
+      const out: Array<{ sender: string; snippet: string; timeText: string }> = [];
+
+      for (const el of candidates) {
+        const htmlEl = el as HTMLElement;
+        const rect = htmlEl.getBoundingClientRect();
+        if (rect.height < 32 || rect.height > 140) continue;
+
+        // Detect unread indicator: numeric badge > 0 OR visible unread dot
+        const badgeEl = htmlEl.querySelector(
+          '.semi-badge-count, .semi-badge-dot, [class*="unread" i], [class*="badge-count" i], [class*="badge-dot" i]'
+        ) as HTMLElement | null;
+        if (!badgeEl) continue;
+
+        const badgeStyle = window.getComputedStyle(badgeEl);
+        if (badgeStyle.display === 'none' || badgeStyle.visibility === 'hidden') continue;
+        const badgeRect = badgeEl.getBoundingClientRect();
+        if (badgeRect.width <= 0 && badgeRect.height <= 0) continue;
+
+        const badgeTxt = (badgeEl.textContent || '').trim();
+        if (badgeTxt && /^\d+$/.test(badgeTxt) && parseInt(badgeTxt, 10) <= 0) continue;
+
+        const rawLines = (htmlEl.innerText || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          // strip standalone numeric unread count badge line
+          .filter((s) => s !== badgeTxt);
+
+        if (rawLines.length === 0) continue;
+        const sender = rawLines[0];
+        let timeText = '';
+        let snippet = '';
+        for (let i = 1; i < rawLines.length; i++) {
+          const ln = rawLines[i];
+          if (
+            !timeText &&
+            /^(\d{1,2}:\d{2}|\d{1,2}\/\d{1,2}|hôm qua|yesterday|\d+\s*(phút|giờ|ngày|m|h|d))/i.test(ln)
+          ) {
+            timeText = ln;
+          } else if (!snippet) {
+            snippet = ln;
+          }
+        }
+        const key = `${sender.toLowerCase()}|${snippet.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ sender, snippet, timeText });
+      }
+      return out;
+    });
+
+    return {
+      status: 'ok',
+      message:
+        unreadItems.length > 0
+          ? `Quét IM Backstage thành công: phát hiện ${unreadItems.length} cuộc trò chuyện chưa đọc.`
+          : 'Quét IM Backstage thành công: chưa có tin nhắn phản hồi chưa đọc mới.',
+      unreadItems,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      message: `Lỗi quét hộp thư IM Backstage: ${err instanceof Error ? err.message : String(err)}`,
+      unreadItems: [],
+    };
   } finally {
     if (context) {
       await context.close().catch(() => {});

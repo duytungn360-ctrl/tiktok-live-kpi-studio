@@ -1,20 +1,32 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   FlaskConical,
+  Gift,
+  MessageCircle,
   Play,
   RefreshCw,
   Save,
   ShieldCheck,
   Sparkles,
+  Sprout,
   UserPlus,
 } from 'lucide-react';
 import {
+  DEFAULT_CONTACT_ZALO_PHONE,
+  buildEffectiveOutreachMessage,
+  buildReferralAnnouncementMessage,
   getDefaultRecruiterConfig,
   getInitialRecruiterState,
 } from '../engine/recruiterEngine';
-import type { AutoRecruiterConfig, AutoRecruiterState } from '../types/kpi';
+import type {
+  AutoRecruiterConfig,
+  AutoRecruiterState,
+  NewIdolOnboardingItem,
+} from '../types/kpi';
 
 interface Props {
   serverConnected: boolean;
@@ -23,9 +35,13 @@ interface Props {
 export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
   const [config, setConfig] = useState<AutoRecruiterConfig>(getDefaultRecruiterConfig);
   const [state, setState] = useState<AutoRecruiterState>(getInitialRecruiterState);
+  const [onboardingItems, setOnboardingItems] = useState<NewIdolOnboardingItem[]>([]);
   const [scheduleInput, setScheduleInput] = useState('10:00, 14:30, 19:30');
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
+  const [scanningIm, setScanningIm] = useState(false);
+  const [showReferral, setShowReferral] = useState(false);
+  const [copiedRef, setCopiedRef] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const showFeedback = (ok: boolean, text: string) => {
@@ -39,12 +55,13 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
       if (r.ok) {
         const d = await r.json();
         if (d.config) {
-          setConfig(d.config);
+          setConfig({ ...getDefaultRecruiterConfig(), ...d.config });
           if (Array.isArray(d.config.scheduleTimes)) {
             setScheduleInput(d.config.scheduleTimes.join(', '));
           }
         }
         if (d.state) setState(d.state);
+        if (Array.isArray(d.onboardingTracker)) setOnboardingItems(d.onboardingTracker);
       }
     } catch {
       // offline/local preview
@@ -116,6 +133,32 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
       showFeedback(false, 'Không gọi được API Tự động mời trên VPS.');
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleScanImRepliesNow = async () => {
+    setScanningIm(true);
+    showFeedback(true, '💬 Đang mở hộp thư IM Backstage quét tin nhắn phản hồi chưa đọc...');
+    try {
+      const r = await fetch('/api/recruiter/scan-im-replies', { method: 'POST' });
+      const d = await r.json();
+      if (d.state) setState(d.state);
+      showFeedback(Boolean(d.ok), d.msg || 'Hoàn tất quét hộp thư IM.');
+    } catch {
+      showFeedback(false, 'Không gọi được API quét IM trên VPS.');
+    } finally {
+      setScanningIm(false);
+    }
+  };
+
+  const handleCopyReferral = async () => {
+    const txt = buildReferralAnnouncementMessage(config.contactZaloPhone || DEFAULT_CONTACT_ZALO_PHONE);
+    try {
+      await navigator.clipboard.writeText(txt);
+      setCopiedRef(true);
+      setTimeout(() => setCopiedRef(false), 2000);
+    } catch {
+      // ignore
     }
   };
 
@@ -365,6 +408,53 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
         />
       </div>
 
+      {/* Recruitment v3 Precision Filter & Zalo 1-1 Contact */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs rounded-xl bg-cyan-950/20 border border-cyan-500/30 p-3">
+        <label className="space-y-1">
+          <span className="text-cyan-200 font-semibold">SĐT Zalo tuyển dụng 1-1</span>
+          <input
+            type="text"
+            value={config.contactZaloPhone ?? DEFAULT_CONTACT_ZALO_PHONE}
+            onChange={(e) => setConfig({ ...config, contactZaloPhone: e.target.value })}
+            placeholder="0965 973 222"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-cyan-300"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-300">Follower tối thiểu (lọc nick trắng)</span>
+          <input
+            type="number"
+            min={0}
+            max={50000}
+            value={config.minFollowers}
+            onChange={(e) =>
+              setConfig({ ...config, minFollowers: Math.max(0, Number(e.target.value) || 0) })
+            }
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+          />
+        </label>
+        <div className="flex flex-col justify-center gap-1.5">
+          <label className="flex items-center gap-2 text-cyan-200 font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.requireLiveActivity !== false}
+              onChange={(e) => setConfig({ ...config, requireLiveActivity: e.target.checked })}
+              className="accent-cyan-500 h-4 w-4"
+            />
+            <span>Lọc tinh v3: Bắt buộc ĐÃ từng LIVE / 30d</span>
+          </label>
+          <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.includeZaloInIm !== false}
+              onChange={(e) => setConfig({ ...config, includeZaloInIm: e.target.checked })}
+              className="accent-cyan-500"
+            />
+            <span>Gắn kèm ZL 1-1 cuối tin nhắn IM</span>
+          </label>
+        </div>
+      </div>
+
       {/* Guardrail Checkboxes */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs text-slate-300">
         <label className="flex items-center gap-2 cursor-pointer">
@@ -403,10 +493,30 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
           />
           <span>Gửi báo cáo tuyển dụng & Idol vừa gia nhập vào Zalo</span>
         </label>
+        <label className="flex items-center gap-2 cursor-pointer text-emerald-300">
+          <input
+            type="checkbox"
+            checked={config.imReplyWatchdogEnabled !== false}
+            onChange={(e) => setConfig({ ...config, imReplyWatchdogEnabled: e.target.checked })}
+            className="accent-emerald-500"
+          />
+          <span>🔔 Watchdog Hộp thư IM: Báo Zalo ngay khi ứng viên nhắn lại</span>
+        </label>
+        <label className="flex items-center gap-2 cursor-pointer text-emerald-300">
+          <input
+            type="checkbox"
+            checked={config.newIdolOnboardingAlertEnabled !== false}
+            onChange={(e) =>
+              setConfig({ ...config, newIdolOnboardingAlertEnabled: e.target.checked })
+            }
+            className="accent-emerald-500"
+          />
+          <span>🌱 Bootcamp 7 ngày: Báo Zalo nếu Idol mới 48h chưa mở sóng</span>
+        </label>
       </div>
 
-      {/* Editable IM Intro Template */}
-      <label className="block space-y-1 text-xs">
+      {/* Editable IM Intro Template + Live Effective Preview */}
+      <div className="space-y-1.5 text-xs">
         <span className="text-slate-400">
           Lời chào tự động gửi kèm thẻ "Đăng ký gia nhập Đại lý" (Bước 1 — nhóm Khám phá):
         </span>
@@ -416,7 +526,11 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
           onChange={(e) => setConfig({ ...config, outreachMessageTemplate: e.target.value })}
           className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 leading-relaxed"
         />
-      </label>
+        <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-1.5 text-[11px] text-cyan-200/90">
+          <span className="text-slate-400">Tin thực tế sẽ gửi: </span>
+          {buildEffectiveOutreachMessage(config)}
+        </div>
+      </div>
 
       {/* Action Buttons */}
       <div className="flex flex-wrap items-center gap-2.5">
@@ -454,6 +568,122 @@ export const RecruiterPanel: React.FC<Props> = ({ serverConnected }) => {
           {running ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
           Chạy mời 1 đợt thật ngay
         </button>
+
+        <button
+          type="button"
+          onClick={() => void handleScanImRepliesNow()}
+          disabled={scanningIm || running || !serverConnected}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600/25 border border-cyan-500/45 hover:bg-cyan-600/35 px-4 py-2 text-xs font-bold text-cyan-200 cursor-pointer disabled:opacity-50"
+        >
+          {scanningIm ? (
+            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <MessageCircle className="h-3.5 w-3.5" />
+          )}
+          Quét phản hồi IM ngay
+        </button>
+      </div>
+
+      {/* IM Reply Watchdog + Bootcamp 7-Day New Idol Tracker + Referral Announcement */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        {/* Watchdog Hộp thư IM */}
+        <div className="rounded-xl border border-cyan-500/30 bg-slate-950/70 p-3 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+              <MessageCircle className="h-3.5 w-3.5" />
+              Phản hồi IM Backstage gần nhất ({state.recentImReplies?.length ?? 0})
+            </span>
+            <span className="text-[10px] text-slate-500">
+              {state.lastImReplyScanAtVn ? `Quét lúc ${state.lastImReplyScanAtVn}` : 'Chưa quét'}
+            </span>
+          </div>
+          {state.recentImReplies && state.recentImReplies.length > 0 ? (
+            <div className="max-h-36 overflow-y-auto divide-y divide-slate-800/70">
+              {state.recentImReplies.slice(0, 8).map((rep) => (
+                <div key={rep.id} className="py-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-cyan-200 font-semibold">
+                    <span>{rep.sender}</span>
+                    <span className="text-[10px] text-slate-500">{rep.detectedAtVn}</span>
+                  </div>
+                  <div className="text-slate-300 truncate">"{rep.snippet}"</div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-400">
+              Chưa phát hiện tin nhắn chưa đọc mới. Hệ thống tự quét hộp thư IM mỗi {config.imReplyScanIntervalMinutes || 60} phút (08:00–23:00) và báo Zalo ngay khi ứng viên rep!
+            </div>
+          )}
+        </div>
+
+        {/* Bootcamp 7-Day New Idol Tracker */}
+        <div className="rounded-xl border border-emerald-500/30 bg-slate-950/70 p-3 space-y-2 text-xs">
+          <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+            <Sprout className="h-3.5 w-3.5" />
+            Bootcamp 7 ngày đầu — Idol mới tháng này ({onboardingItems.length})
+          </div>
+          {onboardingItems.length > 0 ? (
+            <div className="max-h-36 overflow-y-auto divide-y divide-slate-800/70">
+              {onboardingItems.slice(0, 10).map((it) => (
+                <div key={it.creatorId} className="py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="min-w-0">
+                    <span className="font-mono text-white font-semibold">@{it.creatorId}</span>
+                    <span className="ml-1.5 text-[10px] text-slate-400">
+                      ({it.validLiveDays}d/{it.liveHours}h · {it.diamonds.toLocaleString('vi-VN')} KC)
+                    </span>
+                  </div>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                      it.status === 'thriving'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : it.status === 'warming_up'
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {it.statusLabel}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-400">
+              Chưa có Idol mới gia nhập trong tháng này để theo dõi Bootcamp.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Ready-to-Copy Referral Program Template */}
+      <div className="rounded-xl border border-amber-500/30 bg-amber-950/15 p-3 space-y-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-bold text-amber-300 flex items-center gap-1.5">
+            <Gift className="h-3.5 w-3.5" />
+            Mẫu Thông Báo "Idol Giới Thiệu Idol" (300K + 1.000K VNĐ · Sẵn Zalo {config.contactZaloPhone || DEFAULT_CONTACT_ZALO_PHONE})
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowReferral((v) => !v)}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200 border border-slate-700"
+            >
+              {showReferral ? 'Ẩn mẫu' : 'Xem mẫu'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyReferral()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-[11px] font-semibold text-white"
+            >
+              {copiedRef ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+              {copiedRef ? 'Đã sao chép!' : 'Copy gửi nhóm Idol'}
+            </button>
+          </div>
+        </div>
+        {showReferral && (
+          <pre className="text-[11px] text-slate-200 bg-slate-950 border border-slate-800 rounded-lg p-3 whitespace-pre-wrap font-sans leading-relaxed">
+            {buildReferralAnnouncementMessage(config.contactZaloPhone || DEFAULT_CONTACT_ZALO_PHONE)}
+          </pre>
+        )}
       </div>
 
       {/* Latest Status + Preview Candidates + Premium Hold List */}

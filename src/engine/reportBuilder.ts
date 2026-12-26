@@ -222,6 +222,7 @@ export function buildZaloReportMessage(
     watchdogSummary?: WatchdogBriefingSummary;
     realtimeSnapshot?: IdolRealtimeFeedSnapshot | null;
     realtimeDailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>;
+    trialStuckUsernames?: string[];
   }
 ): {
   reportType: 'daily' | 'monthly_wrap' | 'evening_live';
@@ -274,7 +275,8 @@ export function buildZaloReportMessage(
     config,
     vnNow,
     nowDate,
-    options?.watchdogSummary
+    options?.watchdogSummary,
+    options?.trialStuckUsernames
   );
 
   return {
@@ -293,7 +295,8 @@ function buildDailyBriefingMessages(
   config: ZaloReportConfig,
   vnNow: VnNowParts,
   nowDate: Date,
-  watchdogSummary?: WatchdogBriefingSummary
+  watchdogSummary?: WatchdogBriefingSummary,
+  trialStuckUsernames?: string[]
 ): string[] {
   const summary = evaluateMonth(dataset);
   const prevSummary = prevDataset ? evaluateMonth(prevDataset) : null;
@@ -640,6 +643,17 @@ function buildDailyBriefingMessages(
           m2.push(`  → ${item.rationale}`);
         });
       }
+    }
+
+    // Recruitment v3: Pending Trial-LIVE stuck candidates reminder (already agreed to join!)
+    if (trialStuckUsernames && trialStuckUsernames.length > 0) {
+      m2.push('');
+      m2.push(`───────────────────`);
+      m2.push(`🆘 ỨNG VIÊN KẸT THỬ THÁCH LIVE (${trialStuckUsernames.length} bạn đã đồng ý vào team):`);
+      m2.push(
+        `• ${trialStuckUsernames.slice(0, 8).map((u) => `@${u.replace(/^@/, '')}`).join(', ')}`
+      );
+      m2.push(`  → Nhắn/gọi hướng dẫn mở LIVE thử 10–30p để TikTok duyệt vào team ngay!`);
     }
 
     m2.push('');

@@ -9,9 +9,15 @@ import {
   getDefaultBackstageConfig,
 } from '../src/engine/backstageSync';
 import {
+  DEFAULT_CONTACT_ZALO_PHONE,
+  DEFAULT_OUTREACH_MESSAGE,
   buildDailyRecruiterWrapMessage,
+  buildNewIdolOnboardingAlertMessage,
+  buildNewIdolOnboardingTracker,
   buildRecruiterZaloMessage,
+  buildReferralAnnouncementMessage,
   diffRelationOutcomes,
+  diffUnreadImReplies,
   getDefaultRecruiterConfig,
   getInitialRecruiterState,
 } from '../src/engine/recruiterEngine';
@@ -89,7 +95,7 @@ import {
   getIdolWebConnectionInfo,
   resetIdolWebSessionCache,
 } from './idolWebClient';
-import { runAutoRecruiterWorker } from './recruiterWorker';
+import { runAutoRecruiterWorker, scanBackstageImUnreadReplies } from './recruiterWorker';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -378,13 +384,32 @@ function loadRecruiterConfig(): AutoRecruiterConfig {
           merged.throughputUpgradedV2 = true;
           atomicWriteJson(REC_CONFIG_FILE, merged);
         }
+        // One-time safe v3 upgrade: Precision Live Filter + Concise pitch with Zalo 0965 973 222 + IM Reply Watchdog
+        if (!parsed.recruiterV3Upgraded) {
+          merged.requireLiveActivity = true;
+          merged.minFollowers = Math.max(500, Number(merged.minFollowers || 0));
+          merged.contactZaloPhone = merged.contactZaloPhone || DEFAULT_CONTACT_ZALO_PHONE;
+          merged.includeZaloInIm = true;
+          merged.imReplyWatchdogEnabled = true;
+          merged.imReplyScanIntervalMinutes = 60;
+          merged.newIdolOnboardingAlertEnabled = true;
+          merged.scheduleTimes = ['10:00', '14:30', '19:30'];
+          if (
+            !merged.outreachMessageTemplate ||
+            merged.outreachMessageTemplate.startsWith('Chào bạn! Mình là đại diện Công ty SA MEDIA ENTERTAINMENT')
+          ) {
+            merged.outreachMessageTemplate = DEFAULT_OUTREACH_MESSAGE;
+          }
+          merged.recruiterV3Upgraded = true;
+          atomicWriteJson(REC_CONFIG_FILE, merged);
+        }
         return merged;
       }
     }
   } catch {
     // ignore
   }
-  const initCfg = { ...defaults, throughputUpgradedV2: true };
+  const initCfg = { ...defaults, throughputUpgradedV2: true, recruiterV3Upgraded: true };
   atomicWriteJson(REC_CONFIG_FILE, initCfg);
   return initCfg;
 }
@@ -445,6 +470,17 @@ function loadRecruiterState(): AutoRecruiterState {
             : [],
           latestPreviewCandidates: Array.isArray(parsed.latestPreviewCandidates)
             ? parsed.latestPreviewCandidates
+            : [],
+          lastImReplyScanAtVn: parsed.lastImReplyScanAtVn ?? null,
+          lastImReplyScanTs: Number(parsed.lastImReplyScanTs || 0),
+          seenImReplyKeys: Array.isArray(parsed.seenImReplyKeys)
+            ? parsed.seenImReplyKeys.slice(-400)
+            : [],
+          recentImReplies: Array.isArray(parsed.recentImReplies)
+            ? parsed.recentImReplies.slice(0, 25)
+            : [],
+          onboardingAlertedIds: Array.isArray(parsed.onboardingAlertedIds)
+            ? parsed.onboardingAlertedIds.slice(-200)
             : [],
           history: Array.isArray(parsed.history) ? parsed.history : [],
         };
@@ -976,6 +1012,7 @@ async function dispatchZaloReport(
     watchdogSummary: buildWatchdogDailySummary(),
     realtimeSnapshot,
     realtimeDailyLedger,
+    trialStuckUsernames: loadRecruiterState().seenTrialStuckUsernames,
   });
 
   const messagesToSend = options?.customMessage?.trim()
@@ -1798,10 +1835,100 @@ async function runChromeSchedulerTick() {
         }
       }
     }
+    // 4. Recruitment v3 — Backstage IM Unread Reply Watchdog (every 60m during 08:00–23:00 VN)
+    if (
+      recCfg.imReplyWatchdogEnabled !== false &&
+      !isWithinQuietHours(vnNow, '23:00', '08:00') &&
+      !backstageSyncInProgress
+    ) {
+      const syncMin = parseTimeToMinutes(bsCfg.syncTime);
+      const zCfg = loadZaloConfig();
+      const zaloMin = parseTimeToMinutes(zCfg.scheduleTime);
+      const nearBusySlot =
+        (bsCfg.autoSyncEnabled && Math.abs(vnNow.minutesSinceMidnight - syncMin) <= 15) ||
+        (bsCfg.autoSyncEnabled &&
+          vnNow.minutesSinceMidnight >= 15 * 60 + 20 &&
+          vnNow.minutesSinceMidnight <= 15 * 60 + 40) ||
+        (zCfg.enabled && Math.abs(vnNow.minutesSinceMidnight - zaloMin) <= 10);
+
+      if (!nearBusySlot) {
+        const recState = loadRecruiterState();
+        const imIntervalMs = Math.max(20, recCfg.imReplyScanIntervalMinutes || 60) * 60_000;
+        if (Date.now() - (recState.lastImReplyScanTs || 0) >= imIntervalMs) {
+          try {
+            await withHardTimeout(
+              executeImReplyWatchdogScan('auto'),
+              120_000,
+              'Quét hộp thư IM Backstage'
+            );
+          } catch (err) {
+            backstageSyncInProgress = false;
+            console.warn(
+              `[IM WATCHDOG] ⚠️ Timeout/lỗi: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        }
+      }
+    }
   } catch (err) {
     console.error('[CHROME SCHEDULER] Unexpected error:', err);
   } finally {
     chromeSchedulerBusy = false;
+  }
+}
+
+async function executeImReplyWatchdogScan(trigger: 'auto' | 'manual'): Promise<{
+  ok: boolean;
+  msg: string;
+  newRepliesCount: number;
+  state: AutoRecruiterState;
+}> {
+  if (backstageSyncInProgress) {
+    return {
+      ok: false,
+      msg: 'Đang có tiến trình Chrome Backstage khác chạy, thử lại sau ít phút.',
+      newRepliesCount: 0,
+      state: loadRecruiterState(),
+    };
+  }
+  backstageSyncInProgress = true;
+  const vnNow = getVnTimeParts();
+  const bsCfg = loadBackstageConfig();
+  const zCfg = loadZaloConfig();
+  const state = loadRecruiterState();
+  try {
+    const scanRes = await scanBackstageImUnreadReplies(ROOT_DIR, bsCfg);
+    state.lastImReplyScanAtVn = `${vnNow.displayDate} ${vnNow.fullTimeStr}`;
+    state.lastImReplyScanTs = Date.now();
+
+    if (scanRes.status !== 'ok') {
+      saveRecruiterState(state);
+      return { ok: false, msg: scanRes.message, newRepliesCount: 0, state };
+    }
+
+    const diff = diffUnreadImReplies(scanRes.unreadItems, state, vnNow);
+    state.seenImReplyKeys = diff.nextSeenKeys;
+    state.recentImReplies = diff.nextRecentReplies;
+
+    if (diff.zaloMessage && zCfg.targetGroupId.trim()) {
+      const sendRes = await sendRawZaloMessage(zCfg, diff.zaloMessage);
+      console.log(
+        `[IM WATCHDOG] 💬 ${trigger === 'auto' ? 'Auto' : 'Manual'}: phát hiện ${diff.newReplies.length} tin nhắn phản hồi mới -> Zalo: ${sendRes.statusMessage}`
+      );
+    }
+
+    saveRecruiterState(state);
+    return {
+      ok: true,
+      msg:
+        diff.newReplies.length > 0
+          ? `Phát hiện ${diff.newReplies.length} ứng viên vừa nhắn trả lời trên Backstage IM (đã báo Zalo)!`
+          : scanRes.message,
+      newRepliesCount: diff.newReplies.length,
+      state,
+    };
+  } finally {
+    backstageSyncInProgress = false;
   }
 }
 
@@ -2114,6 +2241,41 @@ async function runManagementCoachCycle(
           statusMessage: sendRes.statusMessage,
         });
         stateDirty = true;
+      }
+    }
+  }
+
+  // 7. Recruitment v3 — New Idol 7-Day Bootcamp Tracker (alerts once for new idols with 0 LIVE after 48h!)
+  const recCfgForBootcamp = loadRecruiterConfig();
+  if (
+    recCfgForBootcamp.newIdolOnboardingAlertEnabled !== false &&
+    mgmtGid &&
+    vnNow.minutesSinceMidnight >= 9 * 60 &&
+    vnNow.minutesSinceMidnight < 21 * 60 &&
+    Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000
+  ) {
+    const recStateBoot = loadRecruiterState();
+    const allDs = loadDatasets();
+    const tracker = buildNewIdolOnboardingTracker(
+      allDs,
+      dataset.month,
+      recStateBoot.onboardingAlertedIds || []
+    );
+    if (tracker.atRiskUnalerted.length > 0) {
+      const bootMsg = buildNewIdolOnboardingAlertMessage(tracker.atRiskUnalerted, vnNow);
+      if (bootMsg) {
+        const sendRes = await sendRawZaloMessage(zCfg, bootMsg);
+        if (sendRes.ok) {
+          recStateBoot.onboardingAlertedIds = Array.from(
+            new Set([
+              ...(recStateBoot.onboardingAlertedIds || []),
+              ...tracker.atRiskUnalerted.map((x) => x.creatorId.toLowerCase()),
+            ])
+          ).slice(-200);
+          saveRecruiterState(recStateBoot);
+        } else {
+          lastRealtimeZaloFailTs = Date.now();
+        }
       }
     }
   }
@@ -2590,10 +2752,21 @@ app.post('/api/watchdog/scan-now', async (_req, res) => {
 
 // ── Auto-Recruiter Endpoints (Smart Guardrailed Creator Inviter) ──
 app.get('/api/recruiter/status', (_req, res) => {
+  const cfg = loadRecruiterConfig();
+  const state = loadRecruiterState();
+  const datasets = loadDatasets();
+  const activeDs = selectCurrentDatasetForRealtime(datasets);
+  const onboarding = buildNewIdolOnboardingTracker(
+    datasets,
+    activeDs.month,
+    state.onboardingAlertedIds || []
+  );
   res.json({
     ok: true,
-    config: loadRecruiterConfig(),
-    state: loadRecruiterState(),
+    config: cfg,
+    state,
+    onboardingTracker: onboarding.items,
+    referralAnnouncementText: buildReferralAnnouncementMessage(cfg.contactZaloPhone),
     vnTime: getVnTimeParts(),
   });
 });
@@ -2670,10 +2843,44 @@ app.put('/api/recruiter/config', (req, res) => {
         : cur.assignToAgent,
     alertZaloSummary:
       p.alertZaloSummary !== undefined ? Boolean(p.alertZaloSummary) : cur.alertZaloSummary,
+    requireLiveActivity:
+      p.requireLiveActivity !== undefined
+        ? Boolean(p.requireLiveActivity)
+        : cur.requireLiveActivity,
+    contactZaloPhone:
+      typeof p.contactZaloPhone === 'string'
+        ? p.contactZaloPhone.trim()
+        : cur.contactZaloPhone,
+    includeZaloInIm:
+      p.includeZaloInIm !== undefined ? Boolean(p.includeZaloInIm) : cur.includeZaloInIm,
+    imReplyWatchdogEnabled:
+      p.imReplyWatchdogEnabled !== undefined
+        ? Boolean(p.imReplyWatchdogEnabled)
+        : cur.imReplyWatchdogEnabled,
+    imReplyScanIntervalMinutes:
+      Number.isFinite(Number(p.imReplyScanIntervalMinutes)) &&
+      Number(p.imReplyScanIntervalMinutes) >= 20
+        ? Math.min(240, Math.round(Number(p.imReplyScanIntervalMinutes)))
+        : cur.imReplyScanIntervalMinutes,
+    newIdolOnboardingAlertEnabled:
+      p.newIdolOnboardingAlertEnabled !== undefined
+        ? Boolean(p.newIdolOnboardingAlertEnabled)
+        : cur.newIdolOnboardingAlertEnabled,
     throughputUpgradedV2: true,
+    recruiterV3Upgraded: true,
   };
   saveRecruiterConfig(next);
-  res.json({ ok: true, config: next, state: loadRecruiterState() });
+  res.json({
+    ok: true,
+    config: next,
+    state: loadRecruiterState(),
+    referralAnnouncementText: buildReferralAnnouncementMessage(next.contactZaloPhone),
+  });
+});
+
+app.post('/api/recruiter/scan-im-replies', async (_req, res) => {
+  const result = await executeImReplyWatchdogScan('manual');
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 app.post('/api/recruiter/run-now', async (req, res) => {
@@ -2857,6 +3064,7 @@ app.post('/api/zalo/preview', async (req, res) => {
     watchdogSummary: buildWatchdogDailySummary(),
     realtimeSnapshot,
     realtimeDailyLedger,
+    trialStuckUsernames: loadRecruiterState().seenTrialStuckUsernames,
   });
   res.json({ ok: true, ...built });
 });
