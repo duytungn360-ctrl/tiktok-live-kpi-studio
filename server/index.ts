@@ -1010,8 +1010,8 @@ async function dispatchZaloReport(
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
   const realtimeSnapshot =
-    options?.forceReportType === 'evening_live'
-      ? await getFreshRealtimeSnapshotIfEnabled()
+    options?.forceReportType !== 'monthly_wrap'
+      ? (await getFreshRealtimeSnapshotIfEnabled()) ?? getCachedIdolWebSnapshot()
       : null;
   const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : undefined;
   const built = buildZaloReportMessage(datasets, config, {
@@ -3161,7 +3161,9 @@ app.post('/api/zalo/preview', async (req, res) => {
       ? 'daily'
       : undefined;
   const realtimeSnapshot =
-    forceReportType === 'evening_live' ? await getFreshRealtimeSnapshotIfEnabled() : null;
+    forceReportType !== 'monthly_wrap'
+      ? (await getFreshRealtimeSnapshotIfEnabled()) ?? getCachedIdolWebSnapshot()
+      : null;
   const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : undefined;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,

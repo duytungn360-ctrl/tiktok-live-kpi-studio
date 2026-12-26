@@ -276,7 +276,9 @@ export function buildZaloReportMessage(
     vnNow,
     nowDate,
     options?.watchdogSummary,
-    options?.trialStuckUsernames
+    options?.trialStuckUsernames,
+    options?.realtimeSnapshot,
+    options?.realtimeDailyLedger
   );
 
   return {
@@ -290,18 +292,40 @@ export function buildZaloReportMessage(
 }
 
 function buildDailyBriefingMessages(
-  dataset: MonthDataset,
+  rawDataset: MonthDataset,
   prevDataset: MonthDataset | null,
   config: ZaloReportConfig,
   vnNow: VnNowParts,
   nowDate: Date,
   watchdogSummary?: WatchdogBriefingSummary,
-  trialStuckUsernames?: string[]
+  trialStuckUsernames?: string[],
+  realtimeSnapshot?: IdolRealtimeFeedSnapshot | null,
+  realtimeDailyLedger?: Record<string, Record<string, DailyRealtimeCreatorLedger>>
 ): string[] {
+  // Reconcile Backstage lag with live Port 8080 Idol Web data (when fresh within 60 mins)
+  const rawSummary = evaluateMonth(rawDataset);
+  const rtIndex = indexRealtimeRecords(realtimeSnapshot, 60 * 60_000, nowDate.getTime());
+  const reconciled = rtIndex.fresh
+    ? reconcileDatasetWithRealtime(rawDataset, rtIndex.byId, {
+        nowDate,
+        dailyLedger: realtimeDailyLedger,
+        fetchedAtVn: realtimeSnapshot?.fetchedAtVn,
+      })
+    : null;
+  const dataset = reconciled ? reconciled.dataset : rawDataset;
+
   const summary = evaluateMonth(dataset);
   const prevSummary = prevDataset ? evaluateMonth(prevDataset) : null;
   const remainingDays = getRemainingDaysUtc(dataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
+
+  const rtDeltaKc = reconciled ? Math.max(0, summary.totalDiamonds - rawSummary.totalDiamonds) : 0;
+  const rtDeltaUsd = reconciled ? Math.max(0, floorCents(summary.totalBonus - rawSummary.totalBonus)) : 0;
+  const rtBannerLine = reconciled
+    ? rtDeltaKc > 0
+      ? `⚡ Đối chiếu Realtime 8080 (${realtimeSnapshot?.fetchedAtVn || vnNow.timeStr}): Backstage ${formatDiamonds(rawSummary.totalDiamonds)} + bù +${formatDiamonds(rtDeltaKc)} KC chưa chốt = ${formatDiamonds(summary.totalDiamonds)} KC${rtDeltaUsd > 0 ? ` (+${formatUsd(rtDeltaUsd)})` : ''}`
+      : `⚡ ${reconciled.meta.summaryLine}`
+    : null;
 
   const avgDailyDiamonds = Math.round(summary.totalDiamonds / Math.max(1, dataset.currentDay));
   const pkSharePct =
@@ -325,6 +349,9 @@ function buildDailyBriefingMessages(
   m1.push(`🏢 ${dataset.agencyName} (${shortMonth}) · Ngày ${dataset.currentDay}/${dataset.daysInMonth} (còn ${remainingDays}d)`);
   if (dataset.lastUpdated) {
     m1.push(`🔄 Dữ liệu Backstage: ${dataset.lastUpdated}`);
+  }
+  if (rtBannerLine) {
+    m1.push(rtBannerLine);
   }
   m1.push(`═══════════════════`);
 
@@ -380,7 +407,8 @@ function buildDailyBriefingMessages(
     } else if (
       ev.nextTierTargetDiamonds !== null &&
       ev.diamondsToNextTier > 0 &&
-      ev.diamondsToNextTier <= 115_000
+      ev.diamondsToNextTier <= 115_000 &&
+      ev.currentTier + 1 > c.prevMonthTier
     ) {
       const nextT = ev.currentTier + 1;
       const dailyDm = Math.ceil(ev.diamondsToNextTier / effectiveRemDays);
@@ -537,11 +565,13 @@ function buildDailyBriefingMessages(
   const sharedRoadmaps = buildAgencyBonusRoadmaps(dataset, summary, nowDate);
 
   // ════════════════════════════════════════════════════════════════
-  // MESSAGE 2 (Sent Separately): CONCRETE ROADMAP TO HIT $1.1K+ BONUS!
+  // MESSAGE 2 (Sent Separately): CONCRETE REALTIME ROADMAP TO MAX BONUS ($1.1K+ -> $1.6K+)!
   // ════════════════════════════════════════════════════════════════
   if (config.includeOpportunities) {
     const m1Tier = sharedRoadmaps.milestone1Safe;
     const m2Tier = sharedRoadmaps.milestone2Stretch;
+    const m3Tier = sharedRoadmaps.milestone3Max;
+    const showM3 = Boolean(m3Tier && m3Tier.dailyExtraDiamonds <= 65_000);
 
     const headlineTarget = m2Tier
       ? `${formatUsd(m2Tier.projectedSummary.totalBonus)}`
@@ -550,10 +580,21 @@ function buildDailyBriefingMessages(
       : formatUsd(summary.totalBonus);
 
     const m2: string[] = [];
-    m2.push(`🎯 LỘ TRÌNH CHỐT ${headlineTarget} THƯỞNG`);
+    m2.push(`🎯 LỘ TRÌNH CHỐT ${headlineTarget} THƯỞNG${showM3 && m3Tier ? ` (MAX ${formatUsd(m3Tier.projectedSummary.totalBonus)})` : ''}`);
     m2.push(`🗓️ ${vnNow.displayDate}  |  ⏳ Còn ${remainingDays} ngày chốt UTC+0`);
-    m2.push(`📍 Hiện tại: ${formatUsd(summary.totalBonus)} (Cấp ${summary.revenueLevel} - ${(summary.revenueRate * 100).toFixed(0)}%)`);
+    m2.push(`📍 Hiện tại: ${formatUsd(summary.totalBonus)} (Cấp ${summary.revenueLevel} - ${(summary.revenueRate * 100).toFixed(0)}% · ${formatDiamonds(summary.totalDiamonds)} KC)`);
+    if (rtBannerLine) {
+      m2.push(rtBannerLine);
+    }
     m2.push(`═══════════════════`);
+
+    if (sharedRoadmaps.trapWarnings.length > 0) {
+      m2.push('');
+      m2.push(`⚠️ CẢNH BÁO BẪY TỤT BẬC (TRÁNH MẤT OAN THƯỞNG):`);
+      sharedRoadmaps.trapWarnings.slice(0, 2).forEach((w) => {
+        m2.push(`• ${w.message}`);
+      });
+    }
 
     if (!m1Tier && !m2Tier) {
       m2.push('');
@@ -611,7 +652,7 @@ function buildDailyBriefingMessages(
 
         if (m2Tier.pureHourTasks.length > 0) {
           m2.push('');
-          m2.push(`⏱️ Khóa thêm giờ LIVE (0 cần KC):`);
+          m2.push(`⏱️ Khóa thêm giờ LIVE (0 cần KC — tiền miễn phí Quỹ 2):`);
           m2Tier.pureHourTasks.slice(0, 6).forEach((t) => {
             const parts = [
               t.extraDays > 0 ? `+${t.extraDays}d` : '',
@@ -628,6 +669,18 @@ function buildDailyBriefingMessages(
         m2.push(`  ▸ Năng động: ${formatUsd(ps.card2ActivityBonus)} (+${formatUsd(floorCents(ps.card2ActivityBonus - summary.card2ActivityBonus))})`);
         m2.push(`  ▸ Doanh thu (${(ps.revenueRate * 100).toFixed(0)}%): ${formatUsd(ps.card3RevenueBonus)} (+${formatUsd(floorCents(ps.card3RevenueBonus - summary.card3RevenueBonus))})`);
         m2.push(`  ▸ Ngôi sao: ${formatUsd(ps.card4StarMaintainBonus)} (+${formatUsd(floorCents(ps.card4StarMaintainBonus - summary.card4StarMaintainBonus))})`);
+      }
+
+      if (showM3 && m3Tier) {
+        m2.push('');
+        m2.push(`───────────────────`);
+        m2.push(`🏆 MỐC 3 (MAX THƯỞNG ${formatUsd(m3Tier.projectedSummary.totalBonus)}): +${formatUsd(m3Tier.bonusGain)}`);
+        m2.push(
+          `Mở Cấp ${m3Tier.targetRevenueLevel} (${m3Tier.targetRevenuePct}% = ${formatDiamonds(m3Tier.targetAgencyDiamonds)} · ${(m3Tier.targetRevenueRate * 100).toFixed(0)}%) · Cần +${formatDiamonds(m3Tier.totalExtraDiamonds)} KC (~${formatDiamonds(m3Tier.dailyExtraDiamonds)}/ngày)`
+        );
+        m3Tier.tasks.slice(0, 4).forEach((t) => {
+          m2.push(`  ▸ @${t.creatorId}: +${formatDiamonds(t.extraDiamonds)} KC (${t.reason})`);
+        });
       }
     }
 

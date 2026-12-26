@@ -2391,9 +2391,10 @@ function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, r
     const dailyNeed = ev.diamondsToMaintainTier / remainingDays;
     const realDailyPace = ev.creator.diamonds / elapsedDays;
     const maxRealisticDaily = Math.max(12e3, realDailyPace * 5);
-    return ev.diamondsToMaintainTier <= Math.max(25e3, minAgencyGap * 0.45) && dailyNeed <= maxRealisticDaily;
+    return ev.diamondsToMaintainTier <= Math.max(25e3, minAgencyGap * 0.55) && ev.diamondsToMaintainTier <= minAgencyGap + 15e3 && dailyNeed <= maxRealisticDaily;
   }).sort((a, b) => a.diamondsToMaintainTier - b.diamondsToMaintainTier);
   for (const ev of maintainCandidates) {
+    if (allocatedDiamonds >= minAgencyGap) break;
     const mult = (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
     addCreatorTask(
       ev.creator.id,
@@ -2410,13 +2411,14 @@ function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, r
     }
     const nextTier = ev.currentTier + 1;
     if (nextTier <= ev.creator.prevMonthTier) return false;
+    if (ev.diamondsToNextTier > minAgencyGap + 15e3) return false;
     if (ev.tierStatus === "maintained") {
-      return ev.diamondsToNextTier <= Math.max(6e4, minAgencyGap);
+      return ev.diamondsToNextTier <= Math.max(95e3, minAgencyGap);
     }
     if (ev.tierStatus === "tier1_base" && ev.currentTier === 1 && ev.creator.diamonds >= 25e3) {
       const dailyNeed = ev.diamondsToNextTier / remainingDays;
       const realDailyPace = ev.creator.diamonds / elapsedDays;
-      return ev.diamondsToNextTier <= 55e3 && dailyNeed <= Math.max(12e3, realDailyPace * 4.5);
+      return ev.diamondsToNextTier <= 55e3 && dailyNeed <= Math.max(12e3, realDailyPace * 5);
     }
     return false;
   }).sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
@@ -2435,11 +2437,17 @@ function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, r
   }
   if (allocatedDiamonds < minAgencyGap) {
     const remainingGap = () => Math.max(0, minAgencyGap - allocatedDiamonds);
-    const highMultCreators = baseSummary.creatorEvaluations.filter((ev) => ev.creator.diamonds >= 4e4 && ev.meetsActivityGate).map((ev) => {
+    const eligibleVolumeCreators = baseSummary.creatorEvaluations.filter(
+      (ev) => ev.creator.diamonds >= 4e4 && ev.meetsActivityGate && (ev.tierStatus === "upgraded" || ev.tierStatus === "maintained")
+    );
+    const fallbackVolumeCreators = eligibleVolumeCreators.length > 0 ? eligibleVolumeCreators : baseSummary.creatorEvaluations.filter((ev) => ev.creator.diamonds >= 2e4 && ev.meetsActivityGate);
+    const highMultCreators = fallbackVolumeCreators.map((ev) => {
       const currentRec = simMap.get(ev.creator.id);
-      const projectedTierRate = ev.tierStatus === "upgraded" || currentRec.diamonds >= getMinDiamondsForTier(ev.creator.prevMonthTier + 1) ? 0.04 : 0.025;
+      const projectedTierRate = ev.tierStatus === "upgraded" || currentRec.diamonds >= getMinDiamondsForTier(ev.creator.prevMonthTier + 1) ? 0.04 : ev.tierStatus === "maintained" ? 0.025 : 0;
       const totalMult = (projectedTierRate + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
-      const nextTierGap = ev.nextTierTargetDiamonds !== null ? Math.max(0, ev.nextTierTargetDiamonds - currentRec.diamonds) : 0;
+      const nextTier = ev.currentTier + 1;
+      const isSafeNextTier = nextTier > ev.creator.prevMonthTier;
+      const nextTierGap = isSafeNextTier && ev.nextTierTargetDiamonds !== null ? Math.max(0, ev.nextTierTargetDiamonds - currentRec.diamonds) : 0;
       return { ev, totalMult, nextTierGap };
     }).sort((a, b) => b.totalMult - a.totalMult || b.ev.creator.diamonds - a.ev.creator.diamonds);
     for (const item of highMultCreators) {
@@ -2538,6 +2546,7 @@ function buildAgencyBonusRoadmaps(dataset, baseSummary, now) {
   const curLevel = summary.revenueLevel;
   const level1Target = Math.min(7, curLevel + 1);
   const level2Target = Math.min(7, curLevel + 2);
+  const level3Target = Math.min(7, curLevel + 3);
   const milestone1Safe = curLevel < 7 ? buildRoadmapForRevenueLevel(
     dataset,
     summary,
@@ -2552,12 +2561,43 @@ function buildAgencyBonusRoadmaps(dataset, baseSummary, now) {
     `M\u1ED1c \u0110\u1ED9t Ph\xE1 (C\u1EA5p ${level2Target})`,
     remainingDays
   ) : null;
+  const milestone3Max = level3Target > level2Target && level3Target <= 7 ? buildRoadmapForRevenueLevel(
+    dataset,
+    summary,
+    level3Target,
+    `M\u1ED1c Max Th\u01B0\u1EDFng (C\u1EA5p ${level3Target})`,
+    remainingDays
+  ) : null;
+  const trapWarnings = [];
+  for (const ev of summary.creatorEvaluations) {
+    if (ev.creator.prevMonthTier - ev.currentTier >= 2 && ev.nextTierTargetDiamonds !== null) {
+      const gapToTrap = Math.max(0, ev.nextTierTargetDiamonds - ev.creator.diamonds);
+      if (gapToTrap > 0 && gapToTrap <= 25e3) {
+        const nextZeroTier = ev.currentTier + 1;
+        const targetMaintainDiamonds = getMinDiamondsForTier(ev.creator.prevMonthTier);
+        const gapToMaintain = Math.max(0, targetMaintainDiamonds - ev.creator.diamonds);
+        trapWarnings.push({
+          creatorId: ev.creator.id,
+          currentDiamonds: ev.creator.diamonds,
+          currentTier: ev.currentTier,
+          prevMonthTier: ev.creator.prevMonthTier,
+          nextZeroPayoutTier: nextZeroTier,
+          gapToZeroTrap: gapToTrap,
+          targetMaintainDiamonds,
+          gapToMaintain,
+          message: `@${ev.creator.id} (B${ev.creator.prevMonthTier} \u2192 \u0111ang B${ev.currentTier}) ch\u1EC9 c\xE1ch B${nextZeroTier} \u0111\xFAng ${gapToTrap.toLocaleString("vi-VN")} KC! Tr\xE1nh ch\u1EA1m B${nextZeroTier} r\u1ED3i d\u1EEBng (v\u1EABn 0% Qu\u1EF9 1 & l\xE0m t\u0103ng n\u1EC1n th\xE1ng sau) \u2014 HO\u1EB6C \u0111\u1EA9y h\u1EB3n +${gapToMaintain.toLocaleString("vi-VN")} KC l\xEAn B${ev.creator.prevMonthTier} (2.5%), HO\u1EB6C gi\u1EEF d\u01B0\u1EDBi m\u1ED1c B${nextZeroTier} \u0111\u1EC3 th\xE1ng sau nh\u1EA3y 4%!`
+        });
+      }
+    }
+  }
   return {
     currentBonus: summary.totalBonus,
     currentDiamonds: summary.totalDiamonds,
     remainingDays,
     milestone1Safe,
-    milestone2Stretch
+    milestone2Stretch,
+    milestone3Max,
+    trapWarnings
   };
 }
 
@@ -2729,7 +2769,9 @@ function buildZaloReportMessage(datasets, config, options) {
     vnNow,
     nowDate,
     options?.watchdogSummary,
-    options?.trialStuckUsernames
+    options?.trialStuckUsernames,
+    options?.realtimeSnapshot,
+    options?.realtimeDailyLedger
   );
   return {
     reportType: "daily",
@@ -2739,11 +2781,22 @@ ${m}` : m).join("\n\n"),
     messages
   };
 }
-function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate, watchdogSummary, trialStuckUsernames) {
+function buildDailyBriefingMessages(rawDataset, prevDataset, config, vnNow, nowDate, watchdogSummary, trialStuckUsernames, realtimeSnapshot, realtimeDailyLedger) {
+  const rawSummary = evaluateMonth(rawDataset);
+  const rtIndex = indexRealtimeRecords(realtimeSnapshot, 60 * 6e4, nowDate.getTime());
+  const reconciled = rtIndex.fresh ? reconcileDatasetWithRealtime(rawDataset, rtIndex.byId, {
+    nowDate,
+    dailyLedger: realtimeDailyLedger,
+    fetchedAtVn: realtimeSnapshot?.fetchedAtVn
+  }) : null;
+  const dataset = reconciled ? reconciled.dataset : rawDataset;
   const summary = evaluateMonth(dataset);
   const prevSummary = prevDataset ? evaluateMonth(prevDataset) : null;
   const remainingDays = getRemainingDaysUtc(dataset, nowDate);
   const effectiveRemDays = Math.max(1, remainingDays);
+  const rtDeltaKc = reconciled ? Math.max(0, summary.totalDiamonds - rawSummary.totalDiamonds) : 0;
+  const rtDeltaUsd = reconciled ? Math.max(0, floorCents(summary.totalBonus - rawSummary.totalBonus)) : 0;
+  const rtBannerLine = reconciled ? rtDeltaKc > 0 ? `\u26A1 \u0110\u1ED1i chi\u1EBFu Realtime 8080 (${realtimeSnapshot?.fetchedAtVn || vnNow.timeStr}): Backstage ${formatDiamonds(rawSummary.totalDiamonds)} + b\xF9 +${formatDiamonds(rtDeltaKc)} KC ch\u01B0a ch\u1ED1t = ${formatDiamonds(summary.totalDiamonds)} KC${rtDeltaUsd > 0 ? ` (+${formatUsd(rtDeltaUsd)})` : ""}` : `\u26A1 ${reconciled.meta.summaryLine}` : null;
   const avgDailyDiamonds = Math.round(summary.totalDiamonds / Math.max(1, dataset.currentDay));
   const pkSharePct = summary.totalDiamonds > 0 ? summary.totalBattleDiamonds / summary.totalDiamonds * 100 : 0;
   const momPct = prevSummary && prevSummary.totalDiamonds > 0 ? (summary.totalDiamonds - prevSummary.totalDiamonds) / prevSummary.totalDiamonds * 100 : null;
@@ -2754,6 +2807,9 @@ function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate
   m1.push(`\u{1F3E2} ${dataset.agencyName} (${shortMonth}) \xB7 Ng\xE0y ${dataset.currentDay}/${dataset.daysInMonth} (c\xF2n ${remainingDays}d)`);
   if (dataset.lastUpdated) {
     m1.push(`\u{1F504} D\u1EEF li\u1EC7u Backstage: ${dataset.lastUpdated}`);
+  }
+  if (rtBannerLine) {
+    m1.push(rtBannerLine);
   }
   m1.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
   if (config.includeHealth) {
@@ -2795,7 +2851,7 @@ function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate
           `    \u2192 Nh\u1EAFc \u0111\u1EA9y +${formatDiamonds(gapDm)} KC (~${formatDiamonds(dailyDm)}/ng\xE0y) gi\u1EEF B${c.prevMonthTier} (+${formatUsd(gain)})${gateStr}`
         ]
       });
-    } else if (ev.nextTierTargetDiamonds !== null && ev.diamondsToNextTier > 0 && ev.diamondsToNextTier <= 115e3) {
+    } else if (ev.nextTierTargetDiamonds !== null && ev.diamondsToNextTier > 0 && ev.diamondsToNextTier <= 115e3 && ev.currentTier + 1 > c.prevMonthTier) {
       const nextT = ev.currentTier + 1;
       const dailyDm = Math.ceil(ev.diamondsToNextTier / effectiveRemDays);
       const newCard1 = ev.nextTierTargetDiamonds * DIAMOND_TO_USD * 0.04;
@@ -2915,12 +2971,24 @@ function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate
   if (config.includeOpportunities) {
     const m1Tier = sharedRoadmaps.milestone1Safe;
     const m2Tier = sharedRoadmaps.milestone2Stretch;
+    const m3Tier = sharedRoadmaps.milestone3Max;
+    const showM3 = Boolean(m3Tier && m3Tier.dailyExtraDiamonds <= 65e3);
     const headlineTarget = m2Tier ? `${formatUsd(m2Tier.projectedSummary.totalBonus)}` : m1Tier ? `${formatUsd(m1Tier.projectedSummary.totalBonus)}` : formatUsd(summary.totalBonus);
     const m2 = [];
-    m2.push(`\u{1F3AF} L\u1ED8 TR\xCCNH CH\u1ED0T ${headlineTarget} TH\u01AF\u1EDENG`);
+    m2.push(`\u{1F3AF} L\u1ED8 TR\xCCNH CH\u1ED0T ${headlineTarget} TH\u01AF\u1EDENG${showM3 && m3Tier ? ` (MAX ${formatUsd(m3Tier.projectedSummary.totalBonus)})` : ""}`);
     m2.push(`\u{1F5D3}\uFE0F ${vnNow.displayDate}  |  \u23F3 C\xF2n ${remainingDays} ng\xE0y ch\u1ED1t UTC+0`);
-    m2.push(`\u{1F4CD} Hi\u1EC7n t\u1EA1i: ${formatUsd(summary.totalBonus)} (C\u1EA5p ${summary.revenueLevel} - ${(summary.revenueRate * 100).toFixed(0)}%)`);
+    m2.push(`\u{1F4CD} Hi\u1EC7n t\u1EA1i: ${formatUsd(summary.totalBonus)} (C\u1EA5p ${summary.revenueLevel} - ${(summary.revenueRate * 100).toFixed(0)}% \xB7 ${formatDiamonds(summary.totalDiamonds)} KC)`);
+    if (rtBannerLine) {
+      m2.push(rtBannerLine);
+    }
     m2.push(`\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550`);
+    if (sharedRoadmaps.trapWarnings.length > 0) {
+      m2.push("");
+      m2.push(`\u26A0\uFE0F C\u1EA2NH B\xC1O B\u1EAAY T\u1EE4T B\u1EACC (TR\xC1NH M\u1EA4T OAN TH\u01AF\u1EDENG):`);
+      sharedRoadmaps.trapWarnings.slice(0, 2).forEach((w) => {
+        m2.push(`\u2022 ${w.message}`);
+      });
+    }
     if (!m1Tier && !m2Tier) {
       m2.push("");
       m2.push(`\u{1F3C6} \u0110\u1EA1i l\xFD \u0111\xE3 \u0111\u1EA1t m\u1ED1c cao nh\u1EA5t C\u1EA5p 7 (15%) \u2014 ti\u1EBFp t\u1EE5c \u0111\u1EA9y doanh s\u1ED1 t\u1ED1i \u0111a!`);
@@ -2968,7 +3036,7 @@ function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate
         });
         if (m2Tier.pureHourTasks.length > 0) {
           m2.push("");
-          m2.push(`\u23F1\uFE0F Kh\xF3a th\xEAm gi\u1EDD LIVE (0 c\u1EA7n KC):`);
+          m2.push(`\u23F1\uFE0F Kh\xF3a th\xEAm gi\u1EDD LIVE (0 c\u1EA7n KC \u2014 ti\u1EC1n mi\u1EC5n ph\xED Qu\u1EF9 2):`);
           m2Tier.pureHourTasks.slice(0, 6).forEach((t) => {
             const parts = [
               t.extraDays > 0 ? `+${t.extraDays}d` : "",
@@ -2984,6 +3052,17 @@ function buildDailyBriefingMessages(dataset, prevDataset, config, vnNow, nowDate
         m2.push(`  \u25B8 N\u0103ng \u0111\u1ED9ng: ${formatUsd(ps.card2ActivityBonus)} (+${formatUsd(floorCents(ps.card2ActivityBonus - summary.card2ActivityBonus))})`);
         m2.push(`  \u25B8 Doanh thu (${(ps.revenueRate * 100).toFixed(0)}%): ${formatUsd(ps.card3RevenueBonus)} (+${formatUsd(floorCents(ps.card3RevenueBonus - summary.card3RevenueBonus))})`);
         m2.push(`  \u25B8 Ng\xF4i sao: ${formatUsd(ps.card4StarMaintainBonus)} (+${formatUsd(floorCents(ps.card4StarMaintainBonus - summary.card4StarMaintainBonus))})`);
+      }
+      if (showM3 && m3Tier) {
+        m2.push("");
+        m2.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
+        m2.push(`\u{1F3C6} M\u1ED0C 3 (MAX TH\u01AF\u1EDENG ${formatUsd(m3Tier.projectedSummary.totalBonus)}): +${formatUsd(m3Tier.bonusGain)}`);
+        m2.push(
+          `M\u1EDF C\u1EA5p ${m3Tier.targetRevenueLevel} (${m3Tier.targetRevenuePct}% = ${formatDiamonds(m3Tier.targetAgencyDiamonds)} \xB7 ${(m3Tier.targetRevenueRate * 100).toFixed(0)}%) \xB7 C\u1EA7n +${formatDiamonds(m3Tier.totalExtraDiamonds)} KC (~${formatDiamonds(m3Tier.dailyExtraDiamonds)}/ng\xE0y)`
+        );
+        m3Tier.tasks.slice(0, 4).forEach((t) => {
+          m2.push(`  \u25B8 @${t.creatorId}: +${formatDiamonds(t.extraDiamonds)} KC (${t.reason})`);
+        });
       }
     }
     if (dataset.daysInMonth - dataset.currentDay <= 9) {
@@ -8044,7 +8123,7 @@ async function getFreshRealtimeSnapshotIfEnabled() {
 async function dispatchZaloReport(config, trigger, options) {
   const vnNow = getVnTimeParts();
   const datasets = loadDatasets();
-  const realtimeSnapshot = options?.forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
+  const realtimeSnapshot = options?.forceReportType !== "monthly_wrap" ? await getFreshRealtimeSnapshotIfEnabled() ?? getCachedIdolWebSnapshot() : null;
   const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : void 0;
   const built = buildZaloReportMessage(datasets, config, {
     forceReportType: options?.forceReportType,
@@ -9690,7 +9769,7 @@ app.post("/api/zalo/preview", async (req, res) => {
     zaloGatewayToken: incoming.zaloGatewayToken?.trim() || saved.zaloGatewayToken || ""
   };
   const forceReportType = req.body?.reportType === "monthly_wrap" ? "monthly_wrap" : req.body?.reportType === "evening_live" ? "evening_live" : req.body?.reportType === "daily" ? "daily" : void 0;
-  const realtimeSnapshot = forceReportType === "evening_live" ? await getFreshRealtimeSnapshotIfEnabled() : null;
+  const realtimeSnapshot = forceReportType !== "monthly_wrap" ? await getFreshRealtimeSnapshotIfEnabled() ?? getCachedIdolWebSnapshot() : null;
   const realtimeDailyLedger = realtimeSnapshot ? loadRealtimeState().dailyLedger : void 0;
   const built = buildZaloReportMessage(loadDatasets(), cfg, {
     forceReportType,

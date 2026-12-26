@@ -32,12 +32,26 @@ export interface BonusRoadmapTier {
   pureHourTasks: RoadmapCreatorTask[];
 }
 
+export interface TierTrapWarning {
+  creatorId: string;
+  currentDiamonds: number;
+  currentTier: number;
+  prevMonthTier: number;
+  nextZeroPayoutTier: number;
+  gapToZeroTrap: number;
+  targetMaintainDiamonds: number;
+  gapToMaintain: number;
+  message: string;
+}
+
 export interface AgencyBonusRoadmaps {
   currentBonus: number;
   currentDiamonds: number;
   remainingDays: number;
   milestone1Safe: BonusRoadmapTier | null; // Next revenue tier (e.g. Cấp 2 - 80%)
   milestone2Stretch: BonusRoadmapTier | null; // Stretch target (e.g. Cấp 3 - 90% -> $1.1K+)
+  milestone3Max: BonusRoadmapTier | null; // Max target (e.g. Cấp 4 - 100% -> $1.6K+)
+  trapWarnings: TierTrapWarning[];
 }
 
 /**
@@ -106,7 +120,8 @@ function buildRoadmapForRevenueLevel(
   };
 
   // Step 1: High-ROI Realistic Golden Thresholds FIRST (closest maintain-tier that matches creator's real capacity!)
-  // Guard: never force a 1K/day creator to push 25K/day (24x pace) when a high-multiplier Star Idol gives MORE bonus!
+  // STRICT Backstage anti-trap rule: ONLY allocate the FULL diamondsToMaintainTier to actually reach prevMonthTier (2.5%) —
+  // NEVER partially push a dropped pillar into an intermediate 0%-payout tier!
   const maintainCandidates = baseSummary.creatorEvaluations
     .filter((ev) => {
       if (ev.tierStatus !== 'dropped' || !ev.meetsActivityGate || ev.diamondsToMaintainTier <= 0) {
@@ -116,13 +131,15 @@ function buildRoadmapForRevenueLevel(
       const realDailyPace = ev.creator.diamonds / elapsedDays;
       const maxRealisticDaily = Math.max(12_000, realDailyPace * 5);
       return (
-        ev.diamondsToMaintainTier <= Math.max(25_000, minAgencyGap * 0.45) &&
+        ev.diamondsToMaintainTier <= Math.max(25_000, minAgencyGap * 0.55) &&
+        ev.diamondsToMaintainTier <= minAgencyGap + 15_000 &&
         dailyNeed <= maxRealisticDaily
       );
     })
     .sort((a, b) => a.diamondsToMaintainTier - b.diamondsToMaintainTier);
 
   for (const ev of maintainCandidates) {
+    if (allocatedDiamonds >= minAgencyGap) break;
     const mult = (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
     addCreatorTask(
       ev.creator.id,
@@ -137,6 +154,7 @@ function buildRoadmapForRevenueLevel(
   // Step 2: Critical Retroactive Tier-Up candidates:
   // - tier1_base jumping B1 -> B2 (0% -> 4% retroactive on ALL 80K = +$32!)
   // - maintained jumping B(k) -> B(k+1) (2.5% -> 4.0% retroactive on ALL!)
+  // Guard: never overshoot a small Milestone 1 gap by >15K when cheaper 4% volume fills it faster!
   const upgradeFromMaintain = baseSummary.creatorEvaluations
     .filter((ev) => {
       if (!ev.meetsActivityGate || ev.nextTierTargetDiamonds === null || ev.diamondsToNextTier <= 0) {
@@ -144,13 +162,14 @@ function buildRoadmapForRevenueLevel(
       }
       const nextTier = ev.currentTier + 1;
       if (nextTier <= ev.creator.prevMonthTier) return false;
+      if (ev.diamondsToNextTier > minAgencyGap + 15_000) return false;
       if (ev.tierStatus === 'maintained') {
-        return ev.diamondsToNextTier <= Math.max(60_000, minAgencyGap);
+        return ev.diamondsToNextTier <= Math.max(95_000, minAgencyGap);
       }
       if (ev.tierStatus === 'tier1_base' && ev.currentTier === 1 && ev.creator.diamonds >= 25_000) {
         const dailyNeed = ev.diamondsToNextTier / remainingDays;
         const realDailyPace = ev.creator.diamonds / elapsedDays;
-        return ev.diamondsToNextTier <= 55_000 && dailyNeed <= Math.max(12_000, realDailyPace * 4.5);
+        return ev.diamondsToNextTier <= 55_000 && dailyNeed <= Math.max(12_000, realDailyPace * 5);
       }
       return false;
     })
@@ -170,23 +189,39 @@ function buildRoadmapForRevenueLevel(
     );
   }
 
-  // Step 3: If we still need more Diamonds to reach targetAgencyDiamonds, allocate to
-  // highest-effective-multiplier creators with proven volume (e.g. nyny17087 at 15.5%, nii_yeuuu at 13.5%!)
+  // Step 3: If we still need more Diamonds to reach targetAgencyDiamonds, allocate ONLY to
+  // highest-effective-multiplier creators who ACTUALLY earn >=2.5% on incremental KC (upgraded or maintained) —
+  // NEVER push a dropped pillar (0% Card 1!) partway into a 0%-payout trap tier (e.g. B4->B2 @emvixinh99 into B3)!
   if (allocatedDiamonds < minAgencyGap) {
     const remainingGap = () => Math.max(0, minAgencyGap - allocatedDiamonds);
 
-    const highMultCreators = baseSummary.creatorEvaluations
-      .filter((ev) => ev.creator.diamonds >= 40_000 && ev.meetsActivityGate)
+    const eligibleVolumeCreators = baseSummary.creatorEvaluations.filter(
+      (ev) =>
+        ev.creator.diamonds >= 40_000 &&
+        ev.meetsActivityGate &&
+        (ev.tierStatus === 'upgraded' || ev.tierStatus === 'maintained')
+    );
+    const fallbackVolumeCreators =
+      eligibleVolumeCreators.length > 0
+        ? eligibleVolumeCreators
+        : baseSummary.creatorEvaluations.filter((ev) => ev.creator.diamonds >= 20_000 && ev.meetsActivityGate);
+
+    const highMultCreators = fallbackVolumeCreators
       .map((ev) => {
         const currentRec = simMap.get(ev.creator.id)!;
         const projectedTierRate =
-          ev.tierStatus === 'upgraded' || currentRec.diamonds >= getMinDiamondsForTier(ev.creator.prevMonthTier + 1)
+          ev.tierStatus === 'upgraded' ||
+          currentRec.diamonds >= getMinDiamondsForTier(ev.creator.prevMonthTier + 1)
             ? 0.04
-            : 0.025;
+            : ev.tierStatus === 'maintained'
+            ? 0.025
+            : 0;
         const totalMult =
           (projectedTierRate + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
+        const nextTier = ev.currentTier + 1;
+        const isSafeNextTier = nextTier > ev.creator.prevMonthTier;
         const nextTierGap =
-          ev.nextTierTargetDiamonds !== null
+          isSafeNextTier && ev.nextTierTargetDiamonds !== null
             ? Math.max(0, ev.nextTierTargetDiamonds - currentRec.diamonds)
             : 0;
         return { ev, totalMult, nextTierGap };
@@ -308,6 +343,7 @@ export function buildAgencyBonusRoadmaps(
   const curLevel = summary.revenueLevel;
   const level1Target = Math.min(7, curLevel + 1);
   const level2Target = Math.min(7, curLevel + 2);
+  const level3Target = Math.min(7, curLevel + 3);
 
   const milestone1Safe =
     curLevel < 7
@@ -331,11 +367,49 @@ export function buildAgencyBonusRoadmaps(
         )
       : null;
 
+  const milestone3Max =
+    level3Target > level2Target && level3Target <= 7
+      ? buildRoadmapForRevenueLevel(
+          dataset,
+          summary,
+          level3Target,
+          `Mốc Max Thưởng (Cấp ${level3Target})`,
+          remainingDays
+        )
+      : null;
+
+  // Detect dangerous "0%-payout intermediate tier traps" (e.g. prevMonthTier=4, currentTier=2, near B3 200K!)
+  // Crossing B3 without reaching B4 yields 0% this month AND raises next month's baseline from B2 -> B3 (losing 4% bounce!).
+  const trapWarnings: TierTrapWarning[] = [];
+  for (const ev of summary.creatorEvaluations) {
+    if (ev.creator.prevMonthTier - ev.currentTier >= 2 && ev.nextTierTargetDiamonds !== null) {
+      const gapToTrap = Math.max(0, ev.nextTierTargetDiamonds - ev.creator.diamonds);
+      if (gapToTrap > 0 && gapToTrap <= 25_000) {
+        const nextZeroTier = ev.currentTier + 1;
+        const targetMaintainDiamonds = getMinDiamondsForTier(ev.creator.prevMonthTier);
+        const gapToMaintain = Math.max(0, targetMaintainDiamonds - ev.creator.diamonds);
+        trapWarnings.push({
+          creatorId: ev.creator.id,
+          currentDiamonds: ev.creator.diamonds,
+          currentTier: ev.currentTier,
+          prevMonthTier: ev.creator.prevMonthTier,
+          nextZeroPayoutTier: nextZeroTier,
+          gapToZeroTrap: gapToTrap,
+          targetMaintainDiamonds,
+          gapToMaintain,
+          message: `@${ev.creator.id} (B${ev.creator.prevMonthTier} → đang B${ev.currentTier}) chỉ cách B${nextZeroTier} đúng ${gapToTrap.toLocaleString('vi-VN')} KC! Tránh chạm B${nextZeroTier} rồi dừng (vẫn 0% Quỹ 1 & làm tăng nền tháng sau) — HOẶC đẩy hẳn +${gapToMaintain.toLocaleString('vi-VN')} KC lên B${ev.creator.prevMonthTier} (2.5%), HOẶC giữ dưới mốc B${nextZeroTier} để tháng sau nhảy 4%!`,
+        });
+      }
+    }
+  }
+
   return {
     currentBonus: summary.totalBonus,
     currentDiamonds: summary.totalDiamonds,
     remainingDays,
     milestone1Safe,
     milestone2Stretch,
+    milestone3Max,
+    trapWarnings,
   };
 }
