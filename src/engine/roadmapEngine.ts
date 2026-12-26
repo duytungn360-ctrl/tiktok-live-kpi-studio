@@ -119,74 +119,88 @@ function buildRoadmapForRevenueLevel(
     }
   };
 
-  // Step 1: High-ROI Realistic Golden Thresholds FIRST (closest maintain-tier that matches creator's real capacity!)
-  // STRICT Backstage anti-trap rule: ONLY allocate the FULL diamondsToMaintainTier to actually reach prevMonthTier (2.5%) —
-  // NEVER partially push a dropped pillar into an intermediate 0%-payout tier!
-  const maintainCandidates = baseSummary.creatorEvaluations
-    .filter((ev) => {
-      if (ev.tierStatus !== 'dropped' || !ev.meetsActivityGate || ev.diamondsToMaintainTier <= 0) {
-        return false;
-      }
-      const dailyNeed = ev.diamondsToMaintainTier / remainingDays;
-      const realDailyPace = ev.creator.diamonds / elapsedDays;
-      const maxRealisticDaily = Math.max(12_000, realDailyPace * 5);
-      return (
-        ev.diamondsToMaintainTier <= Math.max(25_000, minAgencyGap * 0.55) &&
-        ev.diamondsToMaintainTier <= minAgencyGap + 15_000 &&
-        dailyNeed <= maxRealisticDaily
-      );
-    })
-    .sort((a, b) => a.diamondsToMaintainTier - b.diamondsToMaintainTier);
+  // Step 1 + Step 2 UNIFIED: Rank ALL true retroactive Card-1 jumps (both Maintain 0%->2.5% AND Tier-Up 0%/2.5%->4%)
+  // by exact Card-1 ROI ($/1K KC) so minimum KC yields MAXIMUM bonus with ZERO unnecessary overshoot!
+  // STRICT Backstage anti-trap rule:
+  //  - Maintain candidates ONLY allocate FULL diamondsToMaintainTier (never partial 0% trap!)
+  //  - Tier-Up candidates ONLY when nextTier > prevMonthTier (true 4% jump!)
+  interface RetroCandidate {
+    creatorId: string;
+    gap: number;
+    card1GainUsd: number;
+    roiPer1k: number;
+    reason: string;
+    mult: number;
+  }
+  const retroCandidates: RetroCandidate[] = [];
 
-  for (const ev of maintainCandidates) {
-    if (allocatedDiamonds >= minAgencyGap) break;
-    const mult = (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
-    addCreatorTask(
-      ev.creator.id,
-      ev.diamondsToMaintainTier,
-      0,
-      0,
-      `Giữ Bậc ${ev.creator.prevMonthTier} (0% → 2.5%)`,
-      mult
-    );
+  for (const ev of baseSummary.creatorEvaluations) {
+    if (!ev.meetsActivityGate) continue;
+    const realDailyPace = ev.creator.diamonds / elapsedDays;
+    const maxRealisticDaily = Math.max(12_000, realDailyPace * 5);
+
+    // A) Maintain dropped tier (0% -> 2.5% retroactive on ALL prevMonthTier min diamonds)
+    if (ev.tierStatus === 'dropped' && ev.diamondsToMaintainTier > 0) {
+      const gap = ev.diamondsToMaintainTier;
+      const dailyNeed = gap / remainingDays;
+      if (
+        gap <= Math.max(25_000, minAgencyGap * 0.55) &&
+        gap <= minAgencyGap + 15_000 &&
+        dailyNeed <= maxRealisticDaily
+      ) {
+        const targetDm = getMinDiamondsForTier(ev.creator.prevMonthTier);
+        const gainUsd = floorCents(targetDm * 0.01 * 0.025);
+        retroCandidates.push({
+          creatorId: ev.creator.id,
+          gap,
+          card1GainUsd: gainUsd,
+          roiPer1k: gainUsd / (gap / 1000),
+          reason: `Giữ Bậc ${ev.creator.prevMonthTier} (0% → 2.5%)`,
+          mult: (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100,
+        });
+      }
+      continue;
+    }
+
+    // B) Retroactive 4% Tier-Up (B1->B2 0%->4% OR maintained B(k)->B(k+1) 2.5%->4%)
+    if (ev.nextTierTargetDiamonds !== null && ev.diamondsToNextTier > 0) {
+      const nextTier = ev.currentTier + 1;
+      const gap = ev.diamondsToNextTier;
+      if (nextTier <= ev.creator.prevMonthTier || gap > minAgencyGap + 15_000) continue;
+
+      const eligibleMaintainUp =
+        ev.tierStatus === 'maintained' && gap <= Math.max(95_000, minAgencyGap);
+      const eligibleB1Up =
+        ev.tierStatus === 'tier1_base' &&
+        ev.currentTier === 1 &&
+        ev.creator.diamonds >= 25_000 &&
+        gap <= 55_000 &&
+        gap / remainingDays <= maxRealisticDaily;
+
+      if (eligibleMaintainUp || eligibleB1Up) {
+        const newC1 = ev.nextTierTargetDiamonds * 0.01 * 0.04;
+        const gainUsd = Math.max(0, floorCents(newC1 - ev.tierBonusExact));
+        const jumpDesc = ev.tierRate === 0 ? '0% → 4%' : '2.5% → 4%';
+        retroCandidates.push({
+          creatorId: ev.creator.id,
+          gap,
+          card1GainUsd: gainUsd,
+          roiPer1k: gainUsd / (gap / 1000),
+          reason: `Lên Bậc ${nextTier} (${jumpDesc})`,
+          mult: (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100,
+        });
+      }
+    }
   }
 
-  // Step 2: Critical Retroactive Tier-Up candidates:
-  // - tier1_base jumping B1 -> B2 (0% -> 4% retroactive on ALL 80K = +$32!)
-  // - maintained jumping B(k) -> B(k+1) (2.5% -> 4.0% retroactive on ALL!)
-  // Guard: never overshoot a small Milestone 1 gap by >15K when cheaper 4% volume fills it faster!
-  const upgradeFromMaintain = baseSummary.creatorEvaluations
-    .filter((ev) => {
-      if (!ev.meetsActivityGate || ev.nextTierTargetDiamonds === null || ev.diamondsToNextTier <= 0) {
-        return false;
-      }
-      const nextTier = ev.currentTier + 1;
-      if (nextTier <= ev.creator.prevMonthTier) return false;
-      if (ev.diamondsToNextTier > minAgencyGap + 15_000) return false;
-      if (ev.tierStatus === 'maintained') {
-        return ev.diamondsToNextTier <= Math.max(95_000, minAgencyGap);
-      }
-      if (ev.tierStatus === 'tier1_base' && ev.currentTier === 1 && ev.creator.diamonds >= 25_000) {
-        const dailyNeed = ev.diamondsToNextTier / remainingDays;
-        const realDailyPace = ev.creator.diamonds / elapsedDays;
-        return ev.diamondsToNextTier <= 55_000 && dailyNeed <= Math.max(12_000, realDailyPace * 5);
-      }
-      return false;
-    })
-    .sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
+  retroCandidates.sort((a, b) => b.roiPer1k - a.roiPer1k || a.gap - b.gap);
 
-  for (const ev of upgradeFromMaintain) {
-    if (allocatedDiamonds >= minAgencyGap && ev.diamondsToNextTier > 45_000) continue;
-    const mult = (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
-    const jumpDesc = ev.tierRate === 0 ? '0% → 4%' : '2.5% → 4%';
-    addCreatorTask(
-      ev.creator.id,
-      ev.diamondsToNextTier,
-      0,
-      0,
-      `Lên Bậc ${ev.currentTier + 1} (${jumpDesc})`,
-      mult
-    );
+  for (const cand of retroCandidates) {
+    if (allocatedDiamonds >= minAgencyGap) break;
+    // Avoid huge overshoot (> 25K past minAgencyGap) unless ROI is ultra-high (>= $1.20/1K KC, e.g. tiny maintain/tier-up)
+    const remaining = minAgencyGap - allocatedDiamonds;
+    if (cand.gap > remaining + 25_000 && cand.roiPer1k < 1.2) continue;
+    addCreatorTask(cand.creatorId, cand.gap, 0, 0, cand.reason, cand.mult);
   }
 
   // Step 3: If we still need more Diamonds to reach targetAgencyDiamonds, allocate ONLY to

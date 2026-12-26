@@ -2384,56 +2384,55 @@ function buildRoadmapForRevenueLevel(dataset, baseSummary, targetLevel, label, r
       });
     }
   };
-  const maintainCandidates = baseSummary.creatorEvaluations.filter((ev) => {
-    if (ev.tierStatus !== "dropped" || !ev.meetsActivityGate || ev.diamondsToMaintainTier <= 0) {
-      return false;
-    }
-    const dailyNeed = ev.diamondsToMaintainTier / remainingDays;
+  const retroCandidates = [];
+  for (const ev of baseSummary.creatorEvaluations) {
+    if (!ev.meetsActivityGate) continue;
     const realDailyPace = ev.creator.diamonds / elapsedDays;
     const maxRealisticDaily = Math.max(12e3, realDailyPace * 5);
-    return ev.diamondsToMaintainTier <= Math.max(25e3, minAgencyGap * 0.55) && ev.diamondsToMaintainTier <= minAgencyGap + 15e3 && dailyNeed <= maxRealisticDaily;
-  }).sort((a, b) => a.diamondsToMaintainTier - b.diamondsToMaintainTier);
-  for (const ev of maintainCandidates) {
-    if (allocatedDiamonds >= minAgencyGap) break;
-    const mult = (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
-    addCreatorTask(
-      ev.creator.id,
-      ev.diamondsToMaintainTier,
-      0,
-      0,
-      `Gi\u1EEF B\u1EADc ${ev.creator.prevMonthTier} (0% \u2192 2.5%)`,
-      mult
-    );
+    if (ev.tierStatus === "dropped" && ev.diamondsToMaintainTier > 0) {
+      const gap = ev.diamondsToMaintainTier;
+      const dailyNeed = gap / remainingDays;
+      if (gap <= Math.max(25e3, minAgencyGap * 0.55) && gap <= minAgencyGap + 15e3 && dailyNeed <= maxRealisticDaily) {
+        const targetDm = getMinDiamondsForTier(ev.creator.prevMonthTier);
+        const gainUsd = floorCents(targetDm * 0.01 * 0.025);
+        retroCandidates.push({
+          creatorId: ev.creator.id,
+          gap,
+          card1GainUsd: gainUsd,
+          roiPer1k: gainUsd / (gap / 1e3),
+          reason: `Gi\u1EEF B\u1EADc ${ev.creator.prevMonthTier} (0% \u2192 2.5%)`,
+          mult: (0.025 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100
+        });
+      }
+      continue;
+    }
+    if (ev.nextTierTargetDiamonds !== null && ev.diamondsToNextTier > 0) {
+      const nextTier = ev.currentTier + 1;
+      const gap = ev.diamondsToNextTier;
+      if (nextTier <= ev.creator.prevMonthTier || gap > minAgencyGap + 15e3) continue;
+      const eligibleMaintainUp = ev.tierStatus === "maintained" && gap <= Math.max(95e3, minAgencyGap);
+      const eligibleB1Up = ev.tierStatus === "tier1_base" && ev.currentTier === 1 && ev.creator.diamonds >= 25e3 && gap <= 55e3 && gap / remainingDays <= maxRealisticDaily;
+      if (eligibleMaintainUp || eligibleB1Up) {
+        const newC1 = ev.nextTierTargetDiamonds * 0.01 * 0.04;
+        const gainUsd = Math.max(0, floorCents(newC1 - ev.tierBonusExact));
+        const jumpDesc = ev.tierRate === 0 ? "0% \u2192 4%" : "2.5% \u2192 4%";
+        retroCandidates.push({
+          creatorId: ev.creator.id,
+          gap,
+          card1GainUsd: gainUsd,
+          roiPer1k: gainUsd / (gap / 1e3),
+          reason: `L\xEAn B\u1EADc ${nextTier} (${jumpDesc})`,
+          mult: (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100
+        });
+      }
+    }
   }
-  const upgradeFromMaintain = baseSummary.creatorEvaluations.filter((ev) => {
-    if (!ev.meetsActivityGate || ev.nextTierTargetDiamonds === null || ev.diamondsToNextTier <= 0) {
-      return false;
-    }
-    const nextTier = ev.currentTier + 1;
-    if (nextTier <= ev.creator.prevMonthTier) return false;
-    if (ev.diamondsToNextTier > minAgencyGap + 15e3) return false;
-    if (ev.tierStatus === "maintained") {
-      return ev.diamondsToNextTier <= Math.max(95e3, minAgencyGap);
-    }
-    if (ev.tierStatus === "tier1_base" && ev.currentTier === 1 && ev.creator.diamonds >= 25e3) {
-      const dailyNeed = ev.diamondsToNextTier / remainingDays;
-      const realDailyPace = ev.creator.diamonds / elapsedDays;
-      return ev.diamondsToNextTier <= 55e3 && dailyNeed <= Math.max(12e3, realDailyPace * 5);
-    }
-    return false;
-  }).sort((a, b) => a.diamondsToNextTier - b.diamondsToNextTier);
-  for (const ev of upgradeFromMaintain) {
-    if (allocatedDiamonds >= minAgencyGap && ev.diamondsToNextTier > 45e3) continue;
-    const mult = (0.04 + ev.activityRate + tierObj.rate + ev.starMaintainRate) * 100;
-    const jumpDesc = ev.tierRate === 0 ? "0% \u2192 4%" : "2.5% \u2192 4%";
-    addCreatorTask(
-      ev.creator.id,
-      ev.diamondsToNextTier,
-      0,
-      0,
-      `L\xEAn B\u1EADc ${ev.currentTier + 1} (${jumpDesc})`,
-      mult
-    );
+  retroCandidates.sort((a, b) => b.roiPer1k - a.roiPer1k || a.gap - b.gap);
+  for (const cand of retroCandidates) {
+    if (allocatedDiamonds >= minAgencyGap) break;
+    const remaining = minAgencyGap - allocatedDiamonds;
+    if (cand.gap > remaining + 25e3 && cand.roiPer1k < 1.2) continue;
+    addCreatorTask(cand.creatorId, cand.gap, 0, 0, cand.reason, cand.mult);
   }
   if (allocatedDiamonds < minAgencyGap) {
     const remainingGap = () => Math.max(0, minAgencyGap - allocatedDiamonds);
