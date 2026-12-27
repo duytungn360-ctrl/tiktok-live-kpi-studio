@@ -57,6 +57,7 @@ import {
   getDefaultZaloConfig,
   getVnTimeParts,
   maskSecretToken,
+  splitMessageForZalo,
 } from '../src/engine/reportBuilder';
 import {
   diffAndBuildWatchdogAlerts,
@@ -929,7 +930,7 @@ async function sendRawZaloMessage(
   rawText: string,
   targetOverride?: { groupId: string; groupName?: string }
 ): Promise<{ ok: boolean; statusMessage: string }> {
-  const safeMessage = rawText.trim().replace(/^#+/, '📊 ');
+  const chunks = splitMessageForZalo(rawText, 1800);
   const targetGroupId = String(targetOverride?.groupId || config.targetGroupId || '').trim();
   const targetGroupName = String(
     targetOverride?.groupName || (targetOverride ? targetOverride.groupId : config.targetGroupName) || targetGroupId
@@ -945,48 +946,61 @@ async function sendRawZaloMessage(
       statusMessage: 'Chưa cấu hình Nhóm Zalo nhận báo cáo (strict_group=true chặn gửi nhầm).',
     };
   }
+  if (chunks.length === 0) {
+    return { ok: false, statusMessage: 'Nội dung tin nhắn trống.' };
+  }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    const resp = await fetch(`${base}/api/zalo/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({
-        company_id: companyId,
-        group_id: targetGroupId,
-        group_name: targetGroupName,
-        strict_group: true,
-        is_user: false,
-        message: safeMessage,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    let data: { ok?: boolean; msg?: string; error?: string; resolved_target_id?: string } = {};
+  let lastOkStatus = 'Đã gửi Zalo thành công';
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkText = chunks[i];
     try {
-      data = (await resp.json()) as typeof data;
-    } catch {
-      // non-json response
-    }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      const resp = await fetch(`${base}/api/zalo/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          company_id: companyId,
+          group_id: targetGroupId,
+          group_name: targetGroupName,
+          strict_group: true,
+          is_user: false,
+          message: chunkText,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
 
-    if (resp.ok && data.ok) {
+      let data: { ok?: boolean; msg?: string; error?: string; resolved_target_id?: string } = {};
+      try {
+        data = (await resp.json()) as typeof data;
+      } catch {
+        // non-json response
+      }
+
+      if (resp.ok && data.ok) {
+        lastOkStatus = `${data.msg || 'Đã gửi Zalo thành công'}${data.resolved_target_id ? ` (Group ID: ${data.resolved_target_id})` : ''}`;
+      } else {
+        return {
+          ok: false,
+          statusMessage: `Gateway báo lỗi (HTTP ${resp.status}, đoạn ${i + 1}/${chunks.length}): ${data.msg || data.error || 'Không rõ nguyên nhân'}`,
+        };
+      }
+    } catch (err) {
       return {
-        ok: true,
-        statusMessage: `${data.msg || 'Đã gửi Zalo thành công'}${data.resolved_target_id ? ` (Group ID: ${data.resolved_target_id})` : ''}`,
+        ok: false,
+        statusMessage: `Không kết nối được Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    return {
-      ok: false,
-      statusMessage: `Gateway báo lỗi (HTTP ${resp.status}): ${data.msg || data.error || 'Không rõ nguyên nhân'}`,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      statusMessage: `Không kết nối được Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`,
-    };
+    if (i < chunks.length - 1) {
+      await new Promise((r) => setTimeout(r, 900));
+    }
   }
+
+  return {
+    ok: true,
+    statusMessage: chunks.length > 1 ? `${lastOkStatus} (${chunks.length} đoạn an toàn)` : lastOkStatus,
+  };
 }
 
 async function getFreshRealtimeSnapshotIfEnabled(): Promise<IdolRealtimeFeedSnapshot | null> {
@@ -2020,8 +2034,16 @@ async function runManagementCoachCycle(
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
   let stateDirty = false;
 
-  // 1. Feature ① — Pillar Absent >= N Days Alert (Management Group, active hours)
-  if (snapshot && mgmtGid && coachCfg.alertPillarAbsentEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000) {
+  const inCoachQuietHours = isWithinQuietHours(vnNow, '00:00', '07:30');
+
+  // 1. Feature ① — Pillar Absent >= N Days Alert (Management Group, active hours 07:30–23:59 only!)
+  if (
+    !inCoachQuietHours &&
+    snapshot &&
+    mgmtGid &&
+    coachCfg.alertPillarAbsentEnabled &&
+    Date.now() - lastRealtimeZaloFailTs >= 5 * 60_000
+  ) {
     const absRes = detectPillarAbsentAlerts({
       dataset,
       snapshot,
@@ -2172,8 +2194,9 @@ async function runManagementCoachCycle(
     }
   }
 
-  // 4. Feature A — Real-Time Live Struggle Rescue (Đang LIVE >= 45p đói KC hoặc < 5 mắt -> Management Group)
+  // 4. Feature A — Real-Time Live Struggle Rescue (Đang LIVE >= 45p đói KC hoặc < 5 mắt -> Management Group, active hours 07:30–23:59 only!)
   if (
+    !inCoachQuietHours &&
     snapshot &&
     mgmtGid &&
     coachCfg.liveStruggleAlertEnabled &&

@@ -2818,7 +2818,7 @@ function buildDailyBriefingMessages(rawDataset, prevDataset, config, vnNow, nowD
       `\u{1F48E} Kim c\u01B0\u01A1ng: ${formatDiamonds(summary.totalDiamonds)} / ${formatDiamonds(summary.diamondBenchmark)} (${summary.benchmarkProgressPct.toFixed(1)}%)${momPct !== null ? ` \xB7 MoM ${momPct >= 0 ? "+" : ""}${momPct.toFixed(1)}%` : ""}`
     );
     m1.push(
-      `\u{1F465} \u0110\u1ED9i ng\u0169: ${summary.activeCreatorsCount}/${summary.totalEligibleCreators} ho\u1EA1t \u0111\u1ED9ng \xB7 LIVE: ${summary.validLiveRatePct.toFixed(2)}%`
+      `\u{1F465} \u0110\u1ED9i ng\u0169: ${summary.diamondGeneratingCount}/${summary.totalEligibleCreators} c\xF3 KC (${summary.activeCreatorsCount} ho\u1EA1t \u0111\u1ED9ng) \xB7 LIVE: ${summary.validLiveRatePct.toFixed(2)}%`
     );
   }
   m1.push("");
@@ -3486,6 +3486,50 @@ function buildEveningLiveReminderMessage(dataset, config, vnNow, nowDate, realti
   lines.push(`\u{1F4CC} L\u01B0u \xFD: 1 ng\xE0y LIVE h\u1EE3p l\u1EC7 c\u1EA7n \u2265 1 gi\u1EDD (m\u1ED7i phi\xEAn \u2265 25 ph\xFAt), ch\u1ED1t l\xFAc 06:59 s\xE1ng mai!`);
   lines.push(`\u{1F916} TikTok LIVE KPI Studio`);
   return lines.join("\n").trim();
+}
+function splitMessageForZalo(rawText, maxChars = 1800) {
+  const sanitized = String(rawText || "").trim().replace(/^#+/, "\u{1F4CA} ");
+  if (!sanitized) return [];
+  const limit = Math.max(400, maxChars);
+  if (sanitized.length <= limit) return [sanitized];
+  const bodyLimit = limit - 32;
+  const lines = sanitized.split("\n");
+  const chunks = [];
+  let current = "";
+  const pushChunk = (txt) => {
+    const clean = txt.trim().replace(/^#+/, "\u{1F4CA} ");
+    if (clean) chunks.push(clean);
+  };
+  for (const line of lines) {
+    const candidate = current ? `${current}
+${line}` : line;
+    if (candidate.length <= bodyLimit) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      pushChunk(current);
+      current = "";
+    }
+    if (line.length <= bodyLimit) {
+      current = line;
+    } else {
+      let rest = line;
+      while (rest.length > bodyLimit) {
+        pushChunk(rest.slice(0, bodyLimit));
+        rest = rest.slice(bodyLimit);
+      }
+      current = rest;
+    }
+  }
+  if (current) pushChunk(current);
+  if (chunks.length > 1) {
+    return chunks.map(
+      (c, idx) => idx === 0 ? c : `\u{1F4CC} (Ti\u1EBFp ${idx + 1}/${chunks.length})
+${c}`
+    );
+  }
+  return chunks;
 }
 
 // src/engine/backstageSync.ts
@@ -4713,13 +4757,15 @@ function findCurrentLiveStruggles(params) {
     if (!rec.isLive) continue;
     const xr = byId.get(cid);
     if (!xr) continue;
-    const dur = Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
-    const isLowKc = dur >= minMinutes && rec.diamondsToday < maxKc;
-    const isLowViewers = dur >= 30 && rec.viewers < minViewers && rec.diamondsToday < 300;
+    const crossedMidnight = rec.liveDurationMinutes > 0 && rec.todayLiveMinutes + 10 < rec.liveDurationMinutes;
+    const durForKc = crossedMidnight ? rec.todayLiveMinutes : Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
+    const durForViewers = Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
+    const isLowKc = durForKc >= minMinutes && rec.diamondsToday < maxKc;
+    const isLowViewers = !crossedMidnight && durForViewers >= 30 && rec.viewers < minViewers && rec.diamondsToday < 300;
     if (!isLowKc && !isLowViewers) continue;
     struggles.push({
       creatorId: xr.creatorId,
-      liveDurationMinutes: rec.liveDurationMinutes || dur,
+      liveDurationMinutes: rec.liveDurationMinutes || durForViewers,
       todayLiveMinutes: rec.todayLiveMinutes,
       diamondsToday: rec.diamondsToday,
       viewers: rec.viewers,
@@ -4741,7 +4787,7 @@ function detectLiveStruggleAlerts(params) {
     nowDate: new Date(nowMs)
   });
   const allStruggles = report.liveStrugglesNow;
-  if (!config.liveStruggleAlertEnabled || allStruggles.length === 0) {
+  if (!config.liveStruggleAlertEnabled || allStruggles.length === 0 || vnNow.minutesSinceMidnight < 7 * 60 + 30) {
     return { allStruggles, alertsToSend: [] };
   }
   const isSameDay = state.lastRunDate === vnNow.dateStr;
@@ -8053,7 +8099,7 @@ async function fetchZaloGroups(gatewayUrl, companyId, refresh = false, cfg) {
   }
 }
 async function sendRawZaloMessage(config, rawText, targetOverride) {
-  const safeMessage = rawText.trim().replace(/^#+/, "\u{1F4CA} ");
+  const chunks = splitMessageForZalo(rawText, 1800);
   const targetGroupId = String(targetOverride?.groupId || config.targetGroupId || "").trim();
   const targetGroupName = String(
     targetOverride?.groupName || (targetOverride ? targetOverride.groupId : config.targetGroupName) || targetGroupId
@@ -8068,44 +8114,56 @@ async function sendRawZaloMessage(config, rawText, targetOverride) {
       statusMessage: "Ch\u01B0a c\u1EA5u h\xECnh Nh\xF3m Zalo nh\u1EADn b\xE1o c\xE1o (strict_group=true ch\u1EB7n g\u1EEDi nh\u1EA7m)."
     };
   }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12e3);
-    const resp = await fetch(`${base}/api/zalo/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...authHeaders },
-      body: JSON.stringify({
-        company_id: companyId,
-        group_id: targetGroupId,
-        group_name: targetGroupName,
-        strict_group: true,
-        is_user: false,
-        message: safeMessage
-      }),
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-    let data = {};
+  if (chunks.length === 0) {
+    return { ok: false, statusMessage: "N\u1ED9i dung tin nh\u1EAFn tr\u1ED1ng." };
+  }
+  let lastOkStatus = "\u0110\xE3 g\u1EEDi Zalo th\xE0nh c\xF4ng";
+  for (let i = 0; i < chunks.length; i++) {
+    const chunkText = chunks[i];
     try {
-      data = await resp.json();
-    } catch {
-    }
-    if (resp.ok && data.ok) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12e3);
+      const resp = await fetch(`${base}/api/zalo/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders },
+        body: JSON.stringify({
+          company_id: companyId,
+          group_id: targetGroupId,
+          group_name: targetGroupName,
+          strict_group: true,
+          is_user: false,
+          message: chunkText
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      let data = {};
+      try {
+        data = await resp.json();
+      } catch {
+      }
+      if (resp.ok && data.ok) {
+        lastOkStatus = `${data.msg || "\u0110\xE3 g\u1EEDi Zalo th\xE0nh c\xF4ng"}${data.resolved_target_id ? ` (Group ID: ${data.resolved_target_id})` : ""}`;
+      } else {
+        return {
+          ok: false,
+          statusMessage: `Gateway b\xE1o l\u1ED7i (HTTP ${resp.status}, \u0111o\u1EA1n ${i + 1}/${chunks.length}): ${data.msg || data.error || "Kh\xF4ng r\xF5 nguy\xEAn nh\xE2n"}`
+        };
+      }
+    } catch (err) {
       return {
-        ok: true,
-        statusMessage: `${data.msg || "\u0110\xE3 g\u1EEDi Zalo th\xE0nh c\xF4ng"}${data.resolved_target_id ? ` (Group ID: ${data.resolved_target_id})` : ""}`
+        ok: false,
+        statusMessage: `Kh\xF4ng k\u1EBFt n\u1ED1i \u0111\u01B0\u1EE3c Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`
       };
     }
-    return {
-      ok: false,
-      statusMessage: `Gateway b\xE1o l\u1ED7i (HTTP ${resp.status}): ${data.msg || data.error || "Kh\xF4ng r\xF5 nguy\xEAn nh\xE2n"}`
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      statusMessage: `Kh\xF4ng k\u1EBFt n\u1ED1i \u0111\u01B0\u1EE3c Zalo Gateway (${base}): ${err instanceof Error ? err.message : String(err)}`
-    };
+    if (i < chunks.length - 1) {
+      await new Promise((r) => setTimeout(r, 900));
+    }
   }
+  return {
+    ok: true,
+    statusMessage: chunks.length > 1 ? `${lastOkStatus} (${chunks.length} \u0111o\u1EA1n an to\xE0n)` : lastOkStatus
+  };
 }
 async function getFreshRealtimeSnapshotIfEnabled() {
   const rtCfg = loadRealtimeConfig();
@@ -8934,7 +8992,8 @@ async function runManagementCoachCycle(snapshot, vnNow) {
   const mgmtGname = String(zCfg.targetGroupName || mgmtGid).trim();
   const dataset = selectCurrentDatasetForRealtime(loadDatasets());
   let stateDirty = false;
-  if (snapshot && mgmtGid && coachCfg.alertPillarAbsentEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
+  const inCoachQuietHours = isWithinQuietHours(vnNow, "00:00", "07:30");
+  if (!inCoachQuietHours && snapshot && mgmtGid && coachCfg.alertPillarAbsentEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
     const absRes = detectPillarAbsentAlerts({
       dataset,
       snapshot,
@@ -9067,7 +9126,7 @@ async function runManagementCoachCycle(snapshot, vnNow) {
       stateDirty = true;
     }
   }
-  if (snapshot && mgmtGid && coachCfg.liveStruggleAlertEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
+  if (!inCoachQuietHours && snapshot && mgmtGid && coachCfg.liveStruggleAlertEnabled && Date.now() - lastRealtimeZaloFailTs >= 5 * 6e4) {
     const strRes = detectLiveStruggleAlerts({
       dataset,
       snapshot,

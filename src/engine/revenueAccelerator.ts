@@ -413,14 +413,24 @@ function findCurrentLiveStruggles(params: {
     const xr = byId.get(cid);
     if (!xr) continue; // strictly agency idols only
 
-    const dur = Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
-    const isLowKc = dur >= minMinutes && rec.diamondsToday < maxKc;
-    const isLowViewers = dur >= 30 && rec.viewers < minViewers && rec.diamondsToday < 300;
+    // Cross-midnight safeguard: at 00:00 VN, Port 8080 resets todayLiveMinutes & diamondsToday to 0
+    // while liveDurationMinutes keeps counting from before midnight (e.g. 206p live with 0 KC today!).
+    // Use the smaller of liveDurationMinutes and todayLiveMinutes when todayLiveMinutes < liveDurationMinutes - 10
+    // so overnight sessions that already earned KC before midnight NEVER falsely trigger low_kc at 00:01!
+    const crossedMidnight =
+      rec.liveDurationMinutes > 0 && rec.todayLiveMinutes + 10 < rec.liveDurationMinutes;
+    const durForKc = crossedMidnight
+      ? rec.todayLiveMinutes
+      : Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
+    const durForViewers = Math.max(rec.liveDurationMinutes || 0, rec.todayLiveMinutes || 0);
+    const isLowKc = durForKc >= minMinutes && rec.diamondsToday < maxKc;
+    const isLowViewers =
+      !crossedMidnight && durForViewers >= 30 && rec.viewers < minViewers && rec.diamondsToday < 300;
     if (!isLowKc && !isLowViewers) continue;
 
     struggles.push({
       creatorId: xr.creatorId,
-      liveDurationMinutes: rec.liveDurationMinutes || dur,
+      liveDurationMinutes: rec.liveDurationMinutes || durForViewers,
       todayLiveMinutes: rec.todayLiveMinutes,
       diamondsToday: rec.diamondsToday,
       viewers: rec.viewers,
@@ -458,7 +468,12 @@ export function detectLiveStruggleAlerts(params: {
     nowDate: new Date(nowMs),
   });
   const allStruggles = report.liveStrugglesNow;
-  if (!config.liveStruggleAlertEnabled || allStruggles.length === 0) {
+  // Never fire live_struggle alerts during quiet hours (00:00–07:30 VN)
+  if (
+    !config.liveStruggleAlertEnabled ||
+    allStruggles.length === 0 ||
+    vnNow.minutesSinceMidnight < 7 * 60 + 30
+  ) {
     return { allStruggles, alertsToSend: [] };
   }
 

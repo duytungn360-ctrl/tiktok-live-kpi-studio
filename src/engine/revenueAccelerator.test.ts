@@ -319,6 +319,42 @@ describe('Backstage Tier-Up Audit Fixes + Revenue Accelerator (Features A/B/C/D)
       nowMs: now.getTime(),
     });
     expect(second.alertsToSend).toHaveLength(0);
+
+    // Midnight rollover (00:01 VN): Port 8080 resets todayLiveMinutes=1 & diamondsToday=0 while liveDurationMinutes=206 -> MUST NOT false-alarm!
+    const midnight = new Date('2026-12-26T17:01:35Z'); // 00:01:35 VN Dec 27
+    const midnightSnap: IdolRealtimeFeedSnapshot = {
+      ...snapshot,
+      fetchedAtIso: midnight.toISOString(),
+      fetchedAtTs: midnight.getTime(),
+      records: [
+        {
+          creatorId: 'jennybolero',
+          displayId: 'jennybolero',
+          nickname: 'Jenny',
+          isLive: true,
+          liveDurationMinutes: 202,
+          viewers: 8,
+          todayLiveMinutes: 2,
+          requiredLiveMinutes: 60,
+          diamondsToday: 0,
+          diamondsMonth: 109_310,
+          monthLiveMinutes: 6800,
+          monthLiveDays: 25,
+          lastLiveEndTs: null,
+          offlineText: '',
+        },
+      ],
+    };
+    const atMidnight = detectLiveStruggleAlerts({
+      dataset: ds,
+      snapshot: midnightSnap,
+      config: cfg,
+      state,
+      vnNow: getVnTimeParts(midnight),
+      nowMs: midnight.getTime(),
+    });
+    expect(atMidnight.allStruggles).toHaveLength(0);
+    expect(atMidnight.alertsToSend).toHaveLength(0);
   });
 
   it('Feature B & D: builds Prime-Time Empty Stage + PK Pairing alert and strictly USD-free Daily KC Leaderboard', () => {

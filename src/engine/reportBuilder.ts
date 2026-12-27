@@ -362,7 +362,7 @@ function buildDailyBriefingMessages(
       `💎 Kim cương: ${formatDiamonds(summary.totalDiamonds)} / ${formatDiamonds(summary.diamondBenchmark)} (${summary.benchmarkProgressPct.toFixed(1)}%)${momPct !== null ? ` · MoM ${momPct >= 0 ? '+' : ''}${momPct.toFixed(1)}%` : ''}`
     );
     m1.push(
-      `👥 Đội ngũ: ${summary.activeCreatorsCount}/${summary.totalEligibleCreators} hoạt động · LIVE: ${summary.validLiveRatePct.toFixed(2)}%`
+      `👥 Đội ngũ: ${summary.diamondGeneratingCount}/${summary.totalEligibleCreators} có KC (${summary.activeCreatorsCount} hoạt động) · LIVE: ${summary.validLiveRatePct.toFixed(2)}%`
     );
   }
 
@@ -1253,4 +1253,56 @@ export function buildEveningLiveReminderMessage(
   lines.push(`🤖 TikTok LIVE KPI Studio`);
 
   return lines.join('\n').trim();
+}
+
+/**
+ * Splits a long Zalo message safely along section/line boundaries so EVERY chunk stays strictly
+ * <= maxChars (default 1,800 chars, well below Zalo server's ~2,000–3,000 char "Tham số không hợp lệ" limit)
+ * and NEVER starts with '#' (safe for shared zalo-gateway selfListen).
+ */
+export function splitMessageForZalo(rawText: string, maxChars = 1800): string[] {
+  const sanitized = String(rawText || '').trim().replace(/^#+/, '📊 ');
+  if (!sanitized) return [];
+  const limit = Math.max(400, maxChars);
+  if (sanitized.length <= limit) return [sanitized];
+
+  const bodyLimit = limit - 32;
+  const lines = sanitized.split('\n');
+  const chunks: string[] = [];
+  let current = '';
+
+  const pushChunk = (txt: string) => {
+    const clean = txt.trim().replace(/^#+/, '📊 ');
+    if (clean) chunks.push(clean);
+  };
+
+  for (const line of lines) {
+    const candidate = current ? `${current}\n${line}` : line;
+    if (candidate.length <= bodyLimit) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      pushChunk(current);
+      current = '';
+    }
+    if (line.length <= bodyLimit) {
+      current = line;
+    } else {
+      let rest = line;
+      while (rest.length > bodyLimit) {
+        pushChunk(rest.slice(0, bodyLimit));
+        rest = rest.slice(bodyLimit);
+      }
+      current = rest;
+    }
+  }
+  if (current) pushChunk(current);
+
+  if (chunks.length > 1) {
+    return chunks.map((c, idx) =>
+      idx === 0 ? c : `📌 (Tiếp ${idx + 1}/${chunks.length})\n${c}`
+    );
+  }
+  return chunks;
 }

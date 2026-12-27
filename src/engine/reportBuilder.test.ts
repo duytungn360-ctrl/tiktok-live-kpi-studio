@@ -5,6 +5,7 @@ import {
   buildZaloReportMessage,
   getDefaultZaloConfig,
   maskSecretToken,
+  splitMessageForZalo,
 } from './reportBuilder';
 
 describe('Zalo 08:00 AM Report Builder', () => {
@@ -147,5 +148,25 @@ describe('Zalo 08:00 AM Report Builder', () => {
     expect(maskSecretToken('')).toBe('');
     expect(maskSecretToken('1234')).toBe('••••');
     expect(maskSecretToken('my-super-secret-9876')).toBe('••••9876');
+  });
+
+  it('splits >1800-char Zalo reports cleanly along line boundaries so Zalo never throws "Tham số không hợp lệ"', () => {
+    const longReport = Array.from(
+      { length: 65 },
+      (_, i) => `  ▸ @idol_${i + 1}: 120.00K/200.00K KC — Nhắc đẩy +80.00K KC lên Bậc 3 (+$51.70)`
+    ).join('\n');
+    expect(longReport.length).toBeGreaterThan(3100);
+
+    const chunks = splitMessageForZalo(longReport, 1800);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunks) {
+      expect(c.length).toBeLessThanOrEqual(1800);
+      expect(c.startsWith('#')).toBe(false);
+    }
+    expect(chunks[1]).toContain('(Tiếp 2/');
+
+    // Short message stays intact as 1 chunk
+    const shortChunks = splitMessageForZalo('#Test short msg', 1800);
+    expect(shortChunks).toEqual(['📊 Test short msg']);
   });
 });
